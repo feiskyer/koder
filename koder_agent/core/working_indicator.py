@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 
 # Rich Live renders from a background thread while the scheduler mutates state
-# on the event loop, so all access goes through a lock (same as BuddyRuntime).
+# on the event loop, so all access goes through a lock.
 
 _WORDS = (
     "Brewing",

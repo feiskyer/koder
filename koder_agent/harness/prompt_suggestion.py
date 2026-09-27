@@ -306,7 +306,6 @@ class PromptSuggestionEngine:
             "/usage",
             "/effort",
             "/voice",
-            "/buddy",
             "/env",
             "/add-dir",
             "/init",

@@ -80,9 +80,23 @@ class RuntimeConfigService:
 
     def save(self, config: RuntimeConfig | None = None, *, backup: bool = False) -> None:
         config = config or self._config or RuntimeConfig()
+        data = config.model_dump(exclude_none=False)
+        # The retired buddy fields are opaque user data, not runtime settings.
+        # An unrelated toggle must not erase them from an existing config.
+        source = (
+            read_config_text(self.config_path)
+            if self._source_text is _UNLOADED
+            else self._source_text
+        )
+        previous = yaml.safe_load(source) if isinstance(source, str) else None
+        harness = previous.get("harness") if isinstance(previous, dict) else None
+        if isinstance(harness, dict):
+            for key in ("companion", "companion_muted"):
+                if key in harness:
+                    data["harness"][key] = harness[key]
         self.save_text(
             yaml.safe_dump(
-                config.model_dump(exclude_none=False),
+                data,
                 sort_keys=False,
                 allow_unicode=True,
             ),

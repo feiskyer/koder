@@ -17,7 +17,6 @@ async def _scheduler_with_history(history):
         patch("koder_agent.core.scheduler.get_display_hooks"),
         patch("koder_agent.core.scheduler.ApprovalHooks"),
         patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as session_cls,
-        patch("koder_agent.core.scheduler.get_companion", return_value=None),
     ):
         session = AsyncMock()
         session.session_id = "preflight"

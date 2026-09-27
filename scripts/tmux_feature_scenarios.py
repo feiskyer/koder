@@ -559,6 +559,7 @@ def validate_manifest(manifest: dict[str, Any], *, strict_acceptance: bool = Fal
                     "remember_memory_tool",
                     "init_project_tool",
                     "command_policy_tool",
+                    "statusline_config_tool",
                     "sandbox_shell_tool",
                     "streaming_subagent_tool",
                     "streaming_tool_error",

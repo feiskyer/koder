@@ -14,6 +14,7 @@ import random
 import re
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any
@@ -1190,6 +1191,7 @@ async def create_dev_agent(
     instructions_append: str | None = None,
     model_override: str | None = None,
     extra_mcp_server_configs=None,
+    tool_filter: Callable[[list], list] | None = None,
     _mcp_servers: MCPServerSet | None = None,
 ) -> Agent:
     """Create the main development agent or an overridden subagent with MCP servers."""
@@ -1209,6 +1211,7 @@ async def create_dev_agent(
                 instructions_override=instructions_override,
                 instructions_append=instructions_append,
                 model_override=model_override,
+                tool_filter=tool_filter,
                 _mcp_servers=owner,
             )
         except BaseException:
@@ -1257,6 +1260,10 @@ async def create_dev_agent(
     )
 
     tools = [*tools, *mcp_tools]
+    if tool_filter is not None:
+        # Enforce the definition on the assembled set, including MCP tools,
+        # before anything is published to deferred discovery.
+        tools = tool_filter(tools)
 
     all_deferred = list(tools)  # Regular tools + prefixed MCP tools
     _set_deferred_tools(all_deferred if tool_search_mode != "false" else None)

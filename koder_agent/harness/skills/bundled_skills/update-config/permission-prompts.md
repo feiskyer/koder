@@ -1,10 +1,7 @@
----
-name: fewer-permission-prompts
-description: Propose narrow, read-only shell allow rules when asked to reduce Koder permission prompts.
----
+# Reducing permission prompts
 
 Reduce approval prompts by allowlisting the read-only commands the user runs
-most often. $ARGUMENTS
+most often. Use this workflow only when the user asks to reduce prompts.
 
 Done means the user has approved a ranked list of safe rules, those rules are
 merged into `.koder/settings.json` (or `.koder/settings.local.json` if they
@@ -21,7 +18,7 @@ matches both the bare command and any arguments.
 
 Count `run_shell` commands in the session database at `~/.koder/koder.db`,
 opened read-only; the database is the user's history and is not yours to
-modify. Read `${KODER_SKILL_DIR}/fewer-permission-prompts/history-query.md` for
+modify. Read [history-query.md](history-query.md) for
 the table layout, a ready-made counting script, and how to normalize compound
 and wrapped commands.
 
@@ -67,6 +64,8 @@ a prompt. If the user asks about MCP prompts, explain this instead of writing
 a rule.
 
 ## Proposing and writing
+
+For diagnosis-only requests, stop after the proposal; do not edit settings.
 
 Rank by count, drop anything seen fewer than about 3 times, cap near 20, and
 show the user a table (rule, count, why it is safe) before touching any file.

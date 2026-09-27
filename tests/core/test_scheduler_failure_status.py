@@ -78,7 +78,6 @@ async def test_reported_cost_limit_marks_turn_failed(monkeypatch):
     scheduler._capture_usage = AsyncMock()
     scheduler._check_session_cost_limit = lambda: "session cost limit reached"
     scheduler._runtime_config_service = SimpleNamespace(load=lambda: SimpleNamespace())
-    monkeypatch.setattr("koder_agent.core.scheduler.get_companion", lambda _config: None)
     monkeypatch.setattr(
         "koder_agent.core.scheduler.Runner.run",
         AsyncMock(return_value=SimpleNamespace(final_output="finished")),

@@ -35,7 +35,6 @@ async def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(
         scheduler_module, "ApprovalHooks", lambda *_args, **_kwargs: SimpleNamespace()
     )
-    monkeypatch.setattr(scheduler_module, "get_companion", lambda: None)
     scheduler = scheduler_module.AgentScheduler(session_id="summary-safety", project_root=tmp_path)
     scheduler._auto_compact = AutoCompactManager(50_000, 10_000)
     monkeypatch.setattr(scheduler, "_compact_keep_recent", lambda: 2)

@@ -11,9 +11,9 @@ from koder_agent.harness.skills.bundled import (
 
 
 def test_bundled_skills_count():
-    """Should have at least 9 bundled skills."""
+    """Keep the default catalog deliberate; optional recipes are not bundled."""
     skills = get_bundled_skills()
-    assert len(skills) >= 9
+    assert len(skills) == 11
 
 
 def test_required_skills_exist():
@@ -29,10 +29,8 @@ def test_required_skills_exist():
         "review-spec",
         "run",
         "security-review",
-        "stuck",
         "verify",
         "update-config",
-        "fewer-permission-prompts",
     ]
     for name in required:
         assert name in skills, f"Missing bundled skill: {name}"
@@ -43,13 +41,6 @@ def test_remember_skill():
     s = skills["remember"]
     assert "memory" in s.description.lower() or "remember" in s.description.lower()
     assert s.content  # Has content
-
-
-def test_stuck_skill():
-    skills = get_bundled_skills()
-    s = skills["stuck"]
-    assert "stuck" in s.description.lower() or "debug" in s.description.lower()
-    assert s.content
 
 
 def test_verify_skill():
@@ -97,9 +88,7 @@ def test_user_only_skills_disable_model_invocation():
         "simplify",
         "remember",
         "run",
-        "stuck",
         "update-config",
-        "fewer-permission-prompts",
     ]:
         assert skills[name].disable_model_invocation is False, name
 

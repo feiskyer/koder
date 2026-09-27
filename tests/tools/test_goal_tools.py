@@ -208,7 +208,6 @@ class TestSchedulerIntegration:
             patch("koder_agent.core.scheduler.get_display_hooks"),
             patch("koder_agent.core.scheduler.ApprovalHooks"),
             patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as session_cls,
-            patch("koder_agent.core.scheduler.get_companion", return_value=None),
         ):
             session = AsyncMock()
             session.db_path = str(tmp_path / "koder.db")
@@ -272,7 +271,6 @@ class TestSchedulerIntegration:
             patch("koder_agent.core.scheduler.get_display_hooks"),
             patch("koder_agent.core.scheduler.ApprovalHooks"),
             patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as session_cls,
-            patch("koder_agent.core.scheduler.get_companion", return_value=None),
         ):
             session = AsyncMock()
             session.db_path = str(tmp_path / "koder.db")

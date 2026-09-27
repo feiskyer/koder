@@ -27,7 +27,11 @@ from koder_agent.harness.add_dir_validation import (
     add_dir_help_message,
     validate_directory_for_workspace,
 )
-from koder_agent.harness.agents.definitions import get_agent_definitions, resolve_agent_model
+from koder_agent.harness.agents.definitions import (
+    get_agent_definitions,
+    resolve_agent_definition,
+    resolve_agent_model,
+)
 from koder_agent.harness.agents.service import (
     AgentService,
     agent_definition_matches_record,
@@ -48,7 +52,6 @@ from koder_agent.harness.commands.agents_view import (
     render_agents_overview,
 )
 from koder_agent.harness.commands.brief import run_brief
-from koder_agent.harness.commands.buddy import run_buddy
 from koder_agent.harness.commands.next_view import render_help, render_status_card
 from koder_agent.harness.commands.pr_comments import run_pr_comments
 from koder_agent.harness.commands.registry import CommandRegistry
@@ -359,7 +362,6 @@ class HarnessInteractiveCommandHandler:
             "review": self._execute_review,
             "advisor": self._execute_advisor,
             "brief": self._execute_brief,
-            "buddy": self._execute_buddy,
             "compact": self._execute_compact,
             "branch": self._execute_branch,
             "rewind": self._execute_rewind,
@@ -2593,15 +2595,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
             return "Usage: /brief"
         return await run_brief(config_service=self.config_service)
 
-    async def _execute_buddy(self, _scheduler, _args: list[str]) -> str:
-        action = _args[0] if _args else None
-        if len(_args) > 1:
-            return "Usage: /buddy [status|mute|unmute]"
-        return await run_buddy(
-            config_service=self.config_service,
-            action=action,
-        )
-
     @staticmethod
     async def _replace_runtime_session_items(scheduler, session, items: list[dict]) -> None:
         """Await an exact history replacement for the passed runtime session."""
@@ -3255,6 +3248,10 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 name = _args[1]
                 matches = [agent for agent in definitions.all_agents if agent.agent_type == name]
                 if not matches:
+                    alias = resolve_agent_definition(name, definitions)
+                    if alias is not None:
+                        matches = [alias]
+                if not matches:
                     return f"agents: not found {name}"
                 return render_agent_details(matches, requested_name=name)
             if action in {"summary", "status"}:
@@ -3455,14 +3452,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     plugin_root=self.plugin_root,
                     cli_agents_json=self.cli_agents_json,
                 )
-                selected = next(
-                    (
-                        candidate
-                        for candidate in definitions.active_agents
-                        if candidate.agent_type == agent_type
-                    ),
-                    None,
-                )
+                selected = resolve_agent_definition(agent_type, definitions)
                 if selected is None:
                     return f"peers: unknown agent type {agent_type}"
                 if selected.permission_mode == "plan":
@@ -3873,44 +3863,12 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 f"command: {imported.command}"
             )
 
-        prompt = " ".join(_args).strip()
-        definitions = getattr(scheduler, "agent_definitions", None) or get_agent_definitions(
-            cwd=Path.cwd(),
-            plugin_root=self.plugin_root,
-            cli_agents_json=self.cli_agents_json,
+        skill = self._user_visible_skills().get("update-config")
+        if skill is None:
+            return "statusline: the update-config skill is unavailable. Check whether skills are enabled."
+        return await self._execute_dynamic_skill(
+            skill, scheduler, ["Configure the Koder statusLine:", *_args]
         )
-        selected = next(
-            (
-                agent
-                for agent in definitions.active_agents
-                if agent.agent_type == "statusline-setup"
-            ),
-            None,
-        )
-        if selected is None:
-            return "statusline: setup agent is unavailable."
-
-        seed_items = None
-        if (
-            scheduler is not None
-            and hasattr(scheduler, "session")
-            and hasattr(scheduler.session, "get_items")
-        ):
-            try:
-                seed_items = await scheduler.session.get_items()
-            except Exception:
-                seed_items = None
-
-        try:
-            result = await self.agent_service.run_sync(
-                agent_definition=selected,
-                prompt=prompt,
-                seed_items=seed_items,
-                cwd=Path.cwd(),
-            )
-        except Exception as exc:
-            return f"statusline: setup failed\n{exc}"
-        return f"statusline: setup complete\n{result}"
 
     async def _execute_color(self, scheduler, _args: list[str]) -> str:
         color_list = ", ".join(AGENT_COLORS)
@@ -4312,16 +4270,8 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 plugin_root=self.plugin_root,
                 cli_agents_json=self.cli_agents_json,
             )
-            selected = next(
-                (
-                    candidate
-                    for candidate in definitions.active_agents
-                    if candidate.agent_type == record.profile
-                    and agent_definition_matches_record(record, candidate)
-                ),
-                None,
-            )
-            if selected is None:
+            selected = resolve_agent_definition(record.profile, definitions)
+            if selected is None or not agent_definition_matches_record(record, selected):
                 return (
                     "fork: cannot resume because the original agent definition "
                     f"is missing or changed: {record.profile}"
@@ -4366,22 +4316,14 @@ Koder understands your codebase, edits files with your permission, and runs loca
         selected = None
         prompt = " ".join(args).strip()
         if args:
-            candidate = next(
-                (agent for agent in definitions.active_agents if agent.agent_type == args[0]),
-                None,
-            )
+            candidate = resolve_agent_definition(args[0], definitions)
             if candidate is not None:
                 selected = candidate
                 prompt = " ".join(args[1:]).strip()
+            elif args[0] == "Plan" or args[0] in getattr(definitions, "denied_names", ()):
+                return f"fork: agent is unavailable: {args[0]}"
         if selected is None:
-            selected = next(
-                (
-                    agent
-                    for agent in definitions.active_agents
-                    if agent.agent_type == "general-purpose"
-                ),
-                None,
-            )
+            selected = resolve_agent_definition("general-purpose", definitions)
         if selected is None:
             return "fork: general-purpose agent is unavailable."
         current_main_agent = getattr(_scheduler, "agent_definition", None)
@@ -4753,23 +4695,11 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 )
                 selected = None
                 if skill.agent:
-                    selected = next(
-                        (
-                            agent
-                            for agent in definitions.active_agents
-                            if agent.agent_type == skill.agent
-                        ),
-                        None,
-                    )
+                    selected = resolve_agent_definition(skill.agent, definitions)
+                    if selected is None:
+                        return f"skills: agent is unavailable: {skill.agent}"
                 if selected is None:
-                    selected = next(
-                        (
-                            agent
-                            for agent in definitions.active_agents
-                            if agent.agent_type == "general-purpose"
-                        ),
-                        None,
-                    )
+                    selected = resolve_agent_definition("general-purpose", definitions)
                 if selected is None:
                     return f"skills: no agent available for {skill.name}"
                 seed_items = None

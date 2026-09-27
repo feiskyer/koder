@@ -138,7 +138,6 @@ async def test_scheduler_serializes_concurrent_handle_calls():
         patch("koder_agent.core.scheduler.ApprovalHooks"),
         patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as mock_session_cls,
         patch("koder_agent.core.scheduler.Runner.run", side_effect=fake_run),
-        patch("koder_agent.core.scheduler.get_companion", return_value=None),
     ):
         mock_session = AsyncMock()
         mock_session.session_id = "test-session"

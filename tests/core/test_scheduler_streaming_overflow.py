@@ -111,7 +111,6 @@ def _patched_scheduler_env():
         patch("koder_agent.core.scheduler.get_display_hooks"),
         patch("koder_agent.core.scheduler.ApprovalHooks"),
         patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as mock_session_cls,
-        patch("koder_agent.core.scheduler.get_companion", return_value=None),
     ):
         mock_session = AsyncMock()
         mock_session.session_id = "test"

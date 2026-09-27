@@ -115,7 +115,6 @@ async def test_auto_compact_check_after_response(tmp_path):
         patch("koder_agent.core.scheduler.migrate_legacy_sessions", new_callable=AsyncMock),
         patch("koder_agent.core.scheduler.create_dev_agent", new_callable=AsyncMock) as mock_create,
         patch("koder_agent.core.scheduler.Runner") as mock_runner,
-        patch("koder_agent.core.scheduler.get_companion", return_value=None),
     ):
         # Setup mocks
         mock_session = AsyncMock()
@@ -184,7 +183,6 @@ async def test_session_memory_extraction_check(tmp_path):
         patch("koder_agent.core.scheduler.migrate_legacy_sessions", new_callable=AsyncMock),
         patch("koder_agent.core.scheduler.create_dev_agent", new_callable=AsyncMock) as mock_create,
         patch("koder_agent.core.scheduler.Runner") as mock_runner,
-        patch("koder_agent.core.scheduler.get_companion", return_value=None),
     ):
         # Setup mocks
         mock_session = AsyncMock()

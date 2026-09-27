@@ -25,6 +25,7 @@ from koder_agent.harness.agents.definitions import (
     extract_agent_mention,
     get_agent_definitions,
     get_configured_agent_name,
+    resolve_agent_definition,
 )
 from koder_agent.harness.commands.interactive import HarnessInteractiveCommandHandler
 from koder_agent.harness.commands.next_view import order_menu_commands
@@ -735,14 +736,7 @@ async def _prepare_session_switch_target(
             raise ValueError(
                 f"Session agent '{agent_name}' cannot be resolved without target definitions."
             )
-        agent_definition = next(
-            (
-                definition
-                for definition in agent_definitions.active_agents
-                if definition.agent_type == agent_name
-            ),
-            None,
-        )
+        agent_definition = resolve_agent_definition(agent_name, agent_definitions)
         if agent_definition is None:
             raise ValueError(
                 "Cannot switch sessions because its recorded agent is unavailable: "
@@ -1817,14 +1811,7 @@ async def run_harness_session_flow(
         cli_agents_json=cli_agents_json,
     )
     if selected_agent_name:
-        selected_agent = next(
-            (
-                agent
-                for agent in agent_definitions.active_agents
-                if agent.agent_type == selected_agent_name
-            ),
-            None,
-        )
+        selected_agent = resolve_agent_definition(selected_agent_name, agent_definitions)
         if selected_agent is None:
             print_reflowable(
                 console,
@@ -2181,14 +2168,7 @@ async def run_harness_session_flow(
         )
 
         async def _run_explicit_agent(agent_name: str, agent_prompt: str) -> str:
-            agent = next(
-                (
-                    candidate
-                    for candidate in scheduler_state.agent_definitions.active_agents
-                    if candidate.agent_type == agent_name
-                ),
-                None,
-            )
+            agent = resolve_agent_definition(agent_name, scheduler_state.agent_definitions)
             if agent is None:
                 return f"Unknown agent mention: {agent_name}"
             if agent.background:

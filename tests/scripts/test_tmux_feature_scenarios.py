@@ -956,55 +956,6 @@ def test_brief_scenario_is_acceptance_backed_by_persisted_config_toggle():
     ]
 
 
-def test_buddy_scenario_is_acceptance_backed_by_persisted_companion_state():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["buddy"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {
-        "KODER_BUDDY_SEED": "scenario-buddy",
-        "KODER_BUDDY_FINAL_MARKER": "buddy-final-config",
-    }
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert scenario["turns"][0] == {
-        "send": "/buddy status",
-        "expect_all": ["buddy: no companion hatched yet."],
-    }
-    assert scenario["turns"][1] == {"send": "/clear", "expect_all": ["Cleared · new session"]}
-    hatch_turn = scenario["turns"][2]
-    assert hatch_turn["send"] == "/buddy"
-    for expected in ["buddy: hatched", "name:", "species:", "rarity:", "personality:"]:
-        assert expected in hatch_turn["expect_all"]
-    config_turn = scenario["turns"][3]
-    assert config_turn["send"] == '!cat "$HOME/.koder/config.yaml"'
-    assert "companion_muted: false" in config_turn["expect_all"]
-    pet_turn = scenario["turns"][4]
-    assert pet_turn["send"] == "/buddy"
-    assert "buddy: pet" in pet_turn["expect_all"]
-    assert "reaction:" in pet_turn["expect_all"]
-    assert any(
-        turn.get("send") == "/buddy mute" and "buddy: muted" in turn.get("expect_all", [])
-        for turn in scenario["turns"]
-    )
-    assert any(
-        turn.get("send") == "/buddy unmute" and "buddy: unmuted" in turn.get("expect_all", [])
-        for turn in scenario["turns"]
-    )
-    assert scenario["turns"][-1]["send"].startswith("!grep -F 'companion_muted: false'")
-    assert "KODER_BUDDY_FINAL_MARKER" in scenario["turns"][-1]["send"]
-    assert "companion_muted: false" in scenario["turns"][-1]["expect_all"]
-    assert "buddy-final-config" in scenario["turns"][-1]["expect_all"]
-    assert scenario["post_assertions"] == [
-        {
-            "file_contains": [
-                "$HOME/.koder/config.yaml",
-                ["companion:", "name:", "personality:", "companion_muted: false"],
-            ]
-        }
-    ]
-
-
 def test_feedback_scenario_is_acceptance_backed_by_redacted_local_event():
     manifest = _load_manifest(DEFAULT_MANIFEST)
     scenario = manifest["slash_commands"]["feedback"]
@@ -3316,6 +3267,7 @@ def test_skills_slash_scenario_is_acceptance_backed_by_source_precedence_and_plu
     hidden_listing = scenario["turns"][5]
     assert hidden_listing["send"] == "/skills"
     assert "- [plugin] demo-plugin:plugin-skill" in hidden_listing["expect_not"]
+    assert hidden_listing["resize"] == {"width": 160, "height": 26}
     assert scenario["turns"][-3] == {
         "send": "/plugin enable demo-plugin",
         "expect_all": ["Enabled demo-plugin"],

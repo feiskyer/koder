@@ -557,126 +557,6 @@
         }
       ]
     },
-    "buddy": {
-      "validation_level": "acceptance",
-      "purpose": "Inspect companion empty state, hatch and persist a deterministic companion, pet it, and mute/unmute it.",
-      "env": {
-        "KODER_BUDDY_SEED": "scenario-buddy",
-        "KODER_BUDDY_FINAL_MARKER": "buddy-final-config"
-      },
-      "acceptance_criteria": [
-        "status reports no companion before hatch",
-        "prompt history is cleared before hatch to keep command echo unambiguous",
-        "/buddy hatches a deterministic companion profile",
-        "config.yaml persists the companion and unmuted state",
-        "petting an existing companion returns a reaction without creating a new profile",
-        "status reports the persisted companion as ready",
-        "mute and unmute commands update visible state"
-      ],
-      "acceptance_artifacts": [
-        "empty status capture",
-        "clear capture",
-        "hatch capture",
-        "config.yaml capture",
-        "pet capture",
-        "ready status capture",
-        "mute/unmute captures",
-        "final config grep capture",
-        "persisted config.yaml"
-      ],
-      "turns": [
-        {
-          "send": "/buddy status",
-          "expect_all": [
-            "buddy: no companion hatched yet."
-          ]
-        },
-        {
-          "send": "/clear",
-          "expect_all": [
-            "Cleared · new session"
-          ]
-        },
-        {
-          "send": "/buddy",
-          "expect_all": [
-            "buddy: hatched",
-            "name:",
-            "species:",
-            "rarity:",
-            "personality:"
-          ]
-        },
-        {
-          "send": "!cat \"$HOME/.koder/config.yaml\"",
-          "expect_all": [
-            "harness:",
-            "companion:",
-            "name:",
-            "personality:",
-            "companion_muted: false"
-          ]
-        },
-        {
-          "send": "/buddy",
-          "expect_all": [
-            "buddy: pet",
-            "name:",
-            "reaction:"
-          ]
-        },
-        {
-          "send": "/buddy status",
-          "expect_all": [
-            "buddy: ready",
-            "name:",
-            "species:",
-            "rarity:",
-            "personality:"
-          ]
-        },
-        {
-          "send": "/buddy mute",
-          "expect_all": [
-            "buddy: muted"
-          ]
-        },
-        {
-          "send": "/buddy status",
-          "expect_all": [
-            "buddy: muted",
-            "name:"
-          ]
-        },
-        {
-          "send": "/buddy unmute",
-          "expect_all": [
-            "buddy: unmuted"
-          ]
-        },
-        {
-          "send": "!grep -F 'companion_muted: false' \"$HOME/.koder/config.yaml\" && grep -F 'name:' \"$HOME/.koder/config.yaml\" && echo \"$KODER_BUDDY_FINAL_MARKER\"",
-          "expect_all": [
-            "companion_muted: false",
-            "name:",
-            "buddy-final-config"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$HOME/.koder/config.yaml",
-            [
-              "companion:",
-              "name:",
-              "personality:",
-              "companion_muted: false"
-            ]
-          ]
-        }
-      ]
-    },
     "channels": {
       "validation_level": "acceptance",
       "purpose": "Launch Koder with server, plugin, and development channel entries, then verify /channels state and CLI UX.",
@@ -4532,7 +4412,11 @@
           "expect_not": [
             "- [plugin] demo-plugin:plugin-skill",
             "User duplicate should be hidden"
-          ]
+          ],
+          "resize": {
+            "width": 160,
+            "height": 26
+          }
         },
         {
           "send": "/plugin enable demo-plugin",
@@ -16380,6 +16264,207 @@
         }
       ]
     },
+    "builtin-catalog-cleanup": {
+      "validation_level": "acceptance",
+      "purpose": "Inspect the reduced catalogs and preserve inert companion data across an unrelated setting update.",
+      "prelaunch_files": [
+        {
+          "path": "$HOME/.koder/config.yaml",
+          "content": "harness:\n  companion:\n    name: Legacy\n    personality: curious\n    hatched_at: 123\n  companion_muted: false\n"
+        }
+      ],
+      "acceptance_criteria": [
+        "only the three active built-in profiles appear in the catalog",
+        "Plan remains inspectable as an alias of Explore",
+        "the reduced skill catalog loads without the retired entries",
+        "brief-mode changes preserve obsolete companion data without reactivating it"
+      ],
+      "acceptance_artifacts": ["catalog captures", "persisted config verification"],
+      "turns": [
+        {
+          "send": "/agents",
+          "expect_all": ["Built-in agents", "Explore", "general-purpose", "verification"],
+          "expect_not": ["statusline-setup", "- Plan", "Legacy"]
+        },
+        {
+          "send": "/agents show Plan",
+          "expect_all": ["alias_for: Explore", "permission_mode: plan"]
+        },
+        {
+          "send": "/skills",
+          "expect_all": ["[bundled] update-config", "[bundled] verify"],
+          "expect_not": ["[bundled] stuck:", "[bundled] fewer-permission-prompts:"]
+        },
+        {
+          "send": "/brief",
+          "expect_all": ["Brief-only mode enabled"]
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" catalog",
+          "expect_all": ["builtin-cleanup-evidence-ok mode=catalog"]
+        }
+      ],
+      "post_assertions": [
+        {
+          "file_contains": [
+            "$HOME/.koder/config.yaml",
+            ["name: Legacy", "companion_muted: false", "brief_mode_enabled: true"]
+          ]
+        }
+      ]
+    },
+    "builtin-explore-readonly": {
+      "validation_level": "acceptance",
+      "purpose": "Resolve the old --agent Plan selection and execute a real read-only model/tool roundtrip.",
+      "cli_args": ["--agent", "Plan"],
+      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-profile-key"},
+      "fake_openai": {
+        "port": 0,
+        "scenario": "streaming_tool_queue",
+        "response": "explore-readonly-complete",
+        "log_file": "$HOME/profile.log",
+        "ready_file": "$HOME/profile.ready"
+      },
+      "acceptance_criteria": [
+        "a main session selected with Plan uses the consolidated Explore profile",
+        "actual provider schemas contain read/search tools only",
+        "the tool result contains observed file content and the file is unchanged"
+      ],
+      "acceptance_artifacts": ["read roundtrip log", "file witness", "terminal captures"],
+      "turns": [
+        {
+          "send": "Inspect sample.txt and propose a plan without changing files.",
+          "expect_all": ["explore-readonly-complete"],
+          "timeout": 45
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" profile --log \"$HOME/profile.log\"",
+          "expect_all": ["builtin-cleanup-evidence-ok mode=profile"]
+        }
+      ],
+      "post_assertions": [
+        {"file_contains": ["$REPO/sample.txt", "initial\nchanged\n"]},
+        {"file_contains": ["$HOME/profile.log", ["\"type\": \"function_call_output\"", "read_file"]]}
+      ]
+    },
+    "plan-fork-alias": {
+      "validation_level": "acceptance",
+      "purpose": "Run /fork Plan against a local synthetic provider and verify canonical persisted identity.",
+      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-fork-profile-key"},
+      "fake_openai": {
+        "port": 0,
+        "scenario": "streaming_tool_queue",
+        "response": "explore-readonly-complete",
+        "log_file": "$HOME/profile-fork.log",
+        "ready_file": "$HOME/profile-fork.ready"
+      },
+      "acceptance_criteria": [
+        "Plan launches the actual Explore background executor",
+        "the completed record stores Explore and built-in provenance",
+        "the provider receives only read/search tools and returns a correlated real read"
+      ],
+      "acceptance_artifacts": ["completed agent record", "provider log", "terminal captures"],
+      "turns": [
+        {
+          "send": "/fork Plan inspect sample.txt and propose changes",
+          "expect_all": ["fork: launched background subagent", "agent_type: Explore", "permission_mode: plan"]
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" profile --log \"$HOME/profile-fork.log\" --wait-for-agent",
+          "expect_all": ["builtin-cleanup-evidence-ok mode=profile"],
+          "timeout": 30
+        }
+      ],
+      "post_assertions": [
+        {"file_glob_contains": ["$HOME/.koder/agents/agent-*.json", ["\"profile\": \"Explore\"", "\"state\": \"completed\""]]},
+        {"file_contains": ["$REPO/sample.txt", "initial\nchanged\n"]}
+      ]
+    },
+    "statusline-config-skill": {
+      "validation_level": "acceptance",
+      "purpose": "Configure a status line via update-config using real file tools while preserving existing settings.",
+      "env": {
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-statusline-key",
+        "KODER_PERMISSION_MODE": "bypass"
+      },
+      "prelaunch_files": [
+        {
+          "path": "$HOME/.koder/settings.json",
+          "content": "{\"human\":\"keep\",\"permissions\":{\"deny\":[\"run_shell(rm *)\"]}}\n"
+        }
+      ],
+      "fake_openai": {
+        "port": 0,
+        "scenario": "statusline_config_tool",
+        "response": "statusline-configured-via-skill",
+        "log_file": "$HOME/statusline-skill.log",
+        "ready_file": "$HOME/statusline-skill.ready"
+      },
+      "acceptance_criteria": [
+        "the natural-language command uses the update-config prompt",
+        "the configuration and linked status-line reference are actually read",
+        "the settings update preserves the human field and deny rules",
+        "output-style resolves the new command and the terminal stays usable"
+      ],
+      "acceptance_artifacts": ["correlated file tool receipts", "merged settings", "terminal captures"],
+      "turns": [
+        {
+          "send": "/statusline display cleanup-statusline-ready",
+          "expect_all": ["statusline-configured-via-skill"],
+          "timeout": 45
+        },
+        {
+          "send": "/output-style",
+          "expect_all": ["statusline: printf cleanup-statusline-ready"]
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" statusline --log \"$HOME/statusline-skill.log\"",
+          "expect_all": ["builtin-cleanup-evidence-ok mode=statusline"]
+        }
+      ],
+      "post_assertions": [
+        {"file_contains": ["$HOME/.koder/settings.json", ["\"human\": \"keep\"", "run_shell(rm *)", "printf cleanup-statusline-ready"]]},
+        {"file_contains": ["$HOME/statusline-skill.log", ["Update Koder configuration", "call_statusline_write", "\"type\": \"function_call_output\""]]}
+      ]
+    },
+    "optional-stuck-skill": {
+      "validation_level": "acceptance",
+      "purpose": "Install the optional stuck recipe with its reference and invoke it through the ordinary skill path.",
+      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-stuck-key"},
+      "fake_openai": {
+        "port": 0,
+        "scenario": "streaming_tool_queue",
+        "response": "optional-stuck-executed",
+        "log_file": "$HOME/stuck.log",
+        "ready_file": "$HOME/stuck.ready"
+      },
+      "acceptance_criteria": [
+        "copying the full example folder creates a discoverable project skill",
+        "its explicit invocation reaches the model and real read tool",
+        "the installed reference path resolves inside the project skill"
+      ],
+      "acceptance_artifacts": ["installed example", "reference file", "provider tool receipt"],
+      "turns": [
+        {
+          "send": "!cp -R \"$KODER_SCENARIO_SOURCE_ROOT/examples/skills/stuck\" .koder/skills/stuck && printf '%s%s\\n' stuck- installed",
+          "expect_all": ["stuck-installed"]
+        },
+        {
+          "send": "/skills",
+          "expect_all": ["[project] stuck"]
+        },
+        {
+          "send": "/stuck inspect the failed fixture assumption",
+          "expect_all": ["optional-stuck-executed"],
+          "timeout": 45
+        }
+      ],
+      "post_assertions": [
+        {"file_contains": ["$REPO/.koder/skills/stuck/references/rationalizations.md", "Red-flag rationalizations"]},
+        {"file_contains": ["$HOME/stuck.log", ["/.koder/skills/stuck/references/rationalizations.md", "\"type\": \"function_call_output\""]]}
+      ]
+    },
     "retired-command-errors": {
       "validation_level": "acceptance",
       "purpose": "Retired native command names fail clearly rather than returning placeholder success.",
@@ -16392,6 +16477,18 @@
         "unchanged workspace sample"
       ],
       "turns": [
+        {
+          "send": "/buddy",
+          "expect_all": ["Unknown command 'buddy'"]
+        },
+        {
+          "send": "/stuck",
+          "expect_all": ["Unknown command 'stuck'"]
+        },
+        {
+          "send": "/fewer-permission-prompts",
+          "expect_all": ["Unknown command 'fewer-permission-prompts'"]
+        },
         {
           "send": "/commit",
           "expect_all": [

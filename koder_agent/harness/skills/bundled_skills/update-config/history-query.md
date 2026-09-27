@@ -36,3 +36,7 @@ Token handling: strip wrapper prefixes (`sudo`, `timeout`, `env VAR=x ...`),
 split compound commands on `&&`, `;`, `|`, and count each part's leading
 command plus first subcommand. Discard junk tokens that are obviously heredoc
 or script content rather than commands.
+
+This normalization is only a frequency estimate, not a permission decision.
+Inspect the original full commands, executable paths, wrappers, and flags
+before proposing rules; a normalized name is not evidence that a command is safe.

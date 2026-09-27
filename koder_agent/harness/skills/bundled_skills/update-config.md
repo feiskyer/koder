@@ -1,6 +1,6 @@
 ---
 name: update-config
-description: Change or diagnose Koder settings, permissions, or event hooks when requested.
+description: Change or diagnose Koder settings, status line, permissions, or event hooks when requested.
 argument_hint: "<setting to change>"
 ---
 
@@ -11,6 +11,18 @@ For diagnosis-only requests, inspect and report without editing.
 Done means the right file at the right scope contains the change, merged into
 what was already there, the file still parses, and the user knows what changed
 and whether a restart or new session is needed.
+
+## Task-specific references
+
+- Status line requests, including `/statusline <description>`: read
+  `${KODER_SKILL_DIR}/update-config/statusline.md` for the stdin payload,
+  settings shape, and single-line output contract.
+- Reducing approval prompts: read
+  `${KODER_SKILL_DIR}/update-config/permission-prompts.md` before proposing
+  rules. Keep rules narrow and get the user's confirmation before changing
+  permissions. Read history only for this requested workflow.
+
+Load only the reference needed for the current request.
 
 ## Events need hooks, not memory
 

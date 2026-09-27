@@ -28,6 +28,7 @@ _TOOL_SCENARIOS = (
     "remember_memory_tool",
     "init_project_tool",
     "command_policy_tool",
+    "statusline_config_tool",
 )
 _RETRY_SCENARIOS = {
     "streaming_tool_retry_429": 429,
@@ -1440,6 +1441,7 @@ class _Handler(BaseHTTPRequestHandler):
             "streaming_tool_queue",
             "init_project_tool",
             "command_policy_tool",
+            "statusline_config_tool",
         }:
             self._handle_command_responses(body)
             return
@@ -1452,7 +1454,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._handle_subagent_tool_scenario(body)
                 return
             if (
-                self.scenario in {"remember_memory_tool", "init_project_tool"}
+                self.scenario
+                in {"remember_memory_tool", "init_project_tool", "statusline_config_tool"}
                 and _ux_tool_rounds(body.get("messages")) == 1
             ):
                 if body.get("stream"):
@@ -1509,7 +1512,9 @@ class _Handler(BaseHTTPRequestHandler):
         rounds = _ux_tool_rounds(chat["messages"])
         if not body.get("tools") or (
             self._request_has_tool_output(chat)
-            and not (self.scenario == "init_project_tool" and rounds == 1)
+            and not (
+                self.scenario in {"init_project_tool", "statusline_config_tool"} and rounds == 1
+            )
         ):
             self._send_response(body)
             return
@@ -2405,6 +2410,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._remember_tool_calls(body)
         if self.scenario == "init_project_tool":
             return self._init_project_tool_calls(body)
+        if self.scenario == "statusline_config_tool":
+            return self._statusline_tool_calls(body)
         if self.scenario == "command_policy_tool":
             return [
                 self._function_tool_call("call_policy_read", "read_file", {"path": "sample.txt"}),
@@ -2417,6 +2424,54 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._eight_subagents(body):
             return [self._tool_call_payload(body)]
         return self._eight_tool_call_payloads(self._subagent_child(body))
+
+    @classmethod
+    def _statusline_tool_calls(cls, body: dict[str, Any]) -> list[dict[str, Any]]:
+        """Read the actual config/reference, then merge only statusLine."""
+        messages = body.get("messages") or []
+        # The fake provider and the app have separate isolated HOME directories.
+        # Resolve this path at the application's tool boundary, not on the server.
+        settings_path = "~/.koder/settings.json"
+        if _ux_tool_rounds(messages) == 0:
+            reference = re.search(
+                r"`([^`]+/update-config/statusline\.md)`", _ux_user_text(messages)
+            )
+            if reference is None:
+                raise ValueError("statusline fixture requires the configuration skill reference")
+            return [
+                cls._function_tool_call(
+                    "call_statusline_settings", "read_file", {"path": settings_path}
+                ),
+                cls._function_tool_call(
+                    "call_statusline_reference", "read_file", {"path": reference.group(1)}
+                ),
+            ]
+        latest_user = max(
+            (i for i, message in enumerate(messages) if message.get("role") == "user"),
+            default=-1,
+        )
+        results = {
+            message.get("tool_call_id"): str(message.get("content", ""))
+            for message in messages[latest_user + 1 :]
+            if message.get("role") == "tool"
+        }
+        if "single-line" not in results.get("call_statusline_reference", ""):
+            raise ValueError("statusline fixture requires a successful reference read")
+        raw = results.get("call_statusline_settings", "")
+        text = "\n".join(
+            match.group(1)
+            for line in raw.splitlines()
+            if (match := re.match(r"^\s*\d+\|(.*)$", line))
+        )
+        settings = json.loads(text)
+        settings["statusLine"] = {"type": "command", "command": "printf cleanup-statusline-ready"}
+        return [
+            cls._function_tool_call(
+                "call_statusline_write",
+                "write_file",
+                {"path": settings_path, "content": json.dumps(settings, indent=2) + "\n"},
+            )
+        ]
 
     @classmethod
     def _eight_tool_call_payloads(cls, child: str | None) -> list[dict[str, Any]]:

@@ -74,7 +74,6 @@ async def test_handle_passes_multimodal_list_to_runner_run(tmp_path):
     try:
         with (
             patch("koder_agent.core.scheduler.Runner.run", side_effect=fake_run),
-            patch("koder_agent.core.scheduler.get_companion", return_value=None),
         ):
             await scheduler.handle("describe this", render_output=False, multimodal_input=mm)
     finally:
@@ -101,7 +100,6 @@ async def test_handle_plain_text_path_passes_string_to_runner_run():
     try:
         with (
             patch("koder_agent.core.scheduler.Runner.run", side_effect=fake_run),
-            patch("koder_agent.core.scheduler.get_companion", return_value=None),
         ):
             await scheduler.handle("just text", render_output=False)
     finally:
@@ -136,8 +134,7 @@ async def test_streaming_path_passes_multimodal_list_to_run_streamed(tmp_path):
     scheduler._handle_streaming = fake_handle_streaming
 
     try:
-        with patch("koder_agent.core.scheduler.get_companion", return_value=None):
-            await scheduler.handle("look", render_output=False, multimodal_input=mm)
+        await scheduler.handle("look", render_output=False, multimodal_input=mm)
     finally:
         await scheduler.cleanup()
 

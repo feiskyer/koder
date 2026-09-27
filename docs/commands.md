@@ -7,7 +7,7 @@ user-invocable skills; compatibility spellings resolve to the same handlers
 without adding duplicate menu rows. Some diagnostic commands are hidden from
 the menu but remain callable.
 
-Runtime slash commands: `59`. CLI subcommands are separate entrypoints.
+Runtime slash commands: `58`. CLI subcommands are separate entrypoints.
 
 ## Runtime Commands
 
@@ -20,7 +20,6 @@ Runtime slash commands: `59`. CLI subcommands are separate entrypoints.
 | `/branch` | `/branch` | Inspect or create working branches |
 | `/brief` | `/brief` | Toggle brief-only assistant responses |
 | `/btw` | `/btw` | Ask a quick side question using session context |
-| `/buddy` | `/buddy` | Manage the local buddy companion state |
 | `/channels` | `/channels` | Inspect configured MCP/plugin channels |
 | `/clear` | `/clear` | Clear current workflow state |
 | `/color` | `/color` | Set the current session color |
@@ -121,15 +120,13 @@ invoked; they are not offered for automatic model selection.
 | `batch` | Manual only | Coordinate a large code change across independent workers, then integrate and verify their results. |
 | `code-review` | Manual or model | Review a diff, branch, PR, or working tree for correctness bugs. Use for bug review, not style cleanup. |
 | `debug` | Manual only | Diagnose failures in Koder's sessions, tools, configuration, providers, or MCP connections. |
-| `fewer-permission-prompts` | Manual or model | Propose narrow, read-only shell allow rules when asked to reduce Koder permission prompts. |
 | `init` | Manual only | Create or refresh AGENTS.md from verified repository commands, architecture, and constraints. |
 | `remember` | Manual or model | Save durable facts, preferences, or corrections to Koder memory when the user asks to remember or establishes lasting guidance. |
 | `review-spec` | Manual or model | Review a diff against its originating requirements and the repository's documented conventions. |
 | `run` | Manual or model | Launch and exercise the project's app when asked to run, demo, or check its runtime behavior. |
 | `security-review` | Manual or model | Review changed code for newly introduced, high-confidence exploitable vulnerabilities. |
 | `simplify` | Manual or model | Simplify changed code without changing behavior. Use for requested cleanup, not bug review. |
-| `stuck` | Manual or model | Get unstuck after repeated failures by diagnosing assumptions and choosing an evidence-backed alternative. |
-| `update-config` | Manual or model | Change or diagnose Koder settings, permissions, or event hooks when requested. |
+| `update-config` | Manual or model | Change or diagnose settings, status line, permissions, or event hooks. |
 | `verify` | Manual or model | Verify a change through the running app when runtime or manual acceptance is requested. |
 
 `init` runs through `/init`; `init-explore` remains an alias. The review
@@ -138,8 +135,33 @@ command only. Verifier scaffolding is available as an
 [optional project skill](../examples/skills/init-verifiers/SKILL.md), not
 as an automatically installed native command.
 
+The [optional stuck skill](../examples/skills/stuck/SKILL.md) can be installed
+by copying its entire folder to `.koder/skills/stuck/`. Permission-prompt
+reduction is part of `update-config`, which proposes narrow rules and requires
+confirmation before editing permissions. `/statusline <description>` also uses
+`update-config`; no-argument shell-prompt import and `clear` remain local operations.
+
 Legacy `.koder/commands/*.md` files are loaded as explicit-only skills.
 Native skills win on name collisions; no user files are migrated or deleted.
+
+## Built-in agents
+
+The default profiles are `general-purpose`, `Explore`, and `verification`.
+`Explore` handles both code exploration and implementation planning using
+read/search tools only, without shell execution, writes, delegation, or mode
+switches. `verification` keeps shell access for authorized tests but excludes
+Koder's native file-editing tools.
+
+The old `Plan` name resolves to built-in `Explore` without appearing as a
+separate profile. Exact custom definitions take precedence. A denied `Plan`
+name stays denied, and the alias cannot bypass a denied or overridden `Explore`.
+Known old built-in Plan/Explore records can resume with the tighter definition;
+custom or unrecognized provenance changes still fail closed. `/plan` remains
+the interactive permission mode.
+
+The built-in `statusline-setup` agent and `/buddy` feature have been removed.
+User-defined agents/skills are unchanged. Existing companion config fields are
+ignored at runtime and preserved during unrelated runtime-config updates.
 
 ## CLI Subcommands
 

@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -54,11 +55,13 @@ from koder_agent.tools.todo import (
     reset_todo_context,
     set_todo_context,
 )
+from koder_agent.tools.tool_search import deferred_tool_scope
 from koder_agent.utils.async_tasks import await_owned_task, run_sync_owned
 from koder_agent.utils.atomic_file import write_text_atomic
 from koder_agent.utils.client import get_model_client_snapshot
 
 from .definitions import (
+    BUILTIN_AGENT_DEFINITIONS,
     AgentDefinition,
     build_agent_system_prompt,
     filter_tools_for_agent_definition,
@@ -188,11 +191,47 @@ def agent_definition_provenance(agent_definition: AgentDefinition) -> dict[str, 
 
 
 def agent_definition_matches_record(record: AgentRecord, agent_definition: AgentDefinition) -> bool:
-    """Return whether a definition is exactly the one recorded for a run."""
+    """Match exact provenance, or the known read-only built-in migration."""
     provenance = record.definition_provenance
-    return isinstance(provenance, dict) and provenance == agent_definition_provenance(
-        agent_definition
+    if not isinstance(provenance, dict):
+        return False
+    if provenance == agent_definition_provenance(agent_definition):
+        return True
+    if (
+        agent_definition.source != "built-in"
+        or agent_definition.agent_type != "Explore"
+        or record.profile not in {"Plan", "Explore"}
+    ):
+        return False
+    current = next(a for a in BUILTIN_AGENT_DEFINITIONS if a.agent_type == "Explore")
+    for field in ("when_to_use", "system_prompt", "tools", "disallowed_tools", "permission_mode"):
+        if getattr(agent_definition, field) != getattr(current, field):
+            return False
+    # Reconstruct only the fields changed by the built-in consolidation. The
+    # hash still checks all other fields, including model/isolation overrides;
+    # changed custom definitions never receive this compatibility exception.
+    planning = record.profile == "Plan"
+    legacy = replace(
+        agent_definition,
+        agent_type=record.profile,
+        when_to_use=(
+            "Software architect agent for designing implementation plans."
+            if planning
+            else "Fast agent specialized for exploring codebases. Use this when you need to "
+            "quickly find files, search code, or answer codebase questions."
+        ),
+        system_prompt=(
+            "You are a software architect and planning specialist for Koder. "
+            "This is a read-only planning task for exploring the codebase and designing implementation plans."
+            if planning
+            else "You are a file search specialist for Koder. This is a read-only exploration "
+            "task for searching and analyzing existing code."
+        ),
+        tools=None,
+        disallowed_tools=["AgentTool", "ExitPlanMode", "Edit", "Write"],
+        permission_mode=None,
     )
+    return provenance == agent_definition_provenance(legacy)
 
 
 def resolve_agent_record_origin(record: AgentRecord) -> Path:
@@ -324,6 +363,7 @@ async def _execute_agent_run(
             ),
             model_override=resolve_agent_model(agent_definition),
             extra_mcp_server_configs=resolve_agent_mcp_server_configs(agent_definition),
+            tool_filter=partial(filter_tools_for_agent_definition, agent_definition),
         )
         session = EnhancedSQLiteSession(session_id=session_id)
         if seed_items:
@@ -873,7 +913,11 @@ class AgentService:
             )
             if effective_permission_mode == "plan":
                 scoped_service.enter_plan_mode(permission_mode="plan")
-            with plan_service_scope(scoped_service), agent_service_scope(self):
+            with (
+                plan_service_scope(scoped_service),
+                agent_service_scope(self),
+                deferred_tool_scope(),
+            ):
                 session_id = f"subagent-sync-{uuid.uuid4().hex[:8]}"
                 display_identity = _sync_display_identity(
                     agent_definition,
@@ -968,6 +1012,8 @@ class AgentService:
         with self._record_transaction(agent_id) as latest:
             updated = replace(
                 latest,
+                profile=agent_definition.agent_type,
+                definition_provenance=agent_definition_provenance(agent_definition),
                 prompt=prompt,
                 worktree_path=worktree_path,
                 worktree_branch=worktree_branch,
@@ -1077,7 +1123,11 @@ class AgentService:
             if effective_permission_mode == "plan":
                 scoped_service.enter_plan_mode(permission_mode="plan")
             outputs: list[str] = []
-            with plan_service_scope(scoped_service), agent_service_scope(self):
+            with (
+                plan_service_scope(scoped_service),
+                agent_service_scope(self),
+                deferred_tool_scope(),
+            ):
                 initial_prompt: str | None = prompt
                 for _ in range(32):
                     if self._closing:

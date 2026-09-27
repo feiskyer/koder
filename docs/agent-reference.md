@@ -140,7 +140,7 @@ koder_agent/
 │   ├── worktree/      #   Git worktree management for parallel development
 │   └── *.py           #   runtime, session_flow, bootstrap, checkpoint (/rewind), diagnostics (doctor),
 │                      #     review_flow, upgrade, pr_status, managed_settings, onboarding, paths,
-│                      #     magic_docs, code_intelligence, buddy, prompt_suggestion, version_info
+│                      #     magic_docs, code_intelligence, prompt_suggestion, version_info
 ├── litellm_cost_map.py # Local cost-map mode and explicit model-boundary SDK initialization
 ├── mcp/               # MCP server integration: stdio/SSE/HTTP transports, OAuth, reconnection,
 │                      #   server factory/manager, elicitation, prompts, serve mode
@@ -177,7 +177,7 @@ initialize the SDK and publish the vendored map before model/pricing use.
 - **OAuth Providers**: `auth/providers/` implements OAuth for Google, Claude, ChatGPT, and Antigravity. GitHub Copilot subscription access uses device login in `auth/github_copilot.py`, built on the installed LiteLLM SDK's Copilot endpoints and cache contract rather than an `auth/providers/` class. Tokens stored under `~/.koder/tokens/`.
 - **RetryingLitellmModel**: `agentic/agent.py` wraps LiteLLM with exponential backoff retry (3-5 attempts) for rate limits and transient errors.
 - **Progressive Disclosure Skills**: `tools/skill.py` loads skill metadata at startup (Level 1) and full content on demand (Level 2), saving 90%+ tokens.
-- **Bundled Skills**: `harness/skills/bundled_skills/` ships 13 built-in skills: `batch`, `code-review`, `debug`, `fewer-permission-prompts`, `init`, `remember`, `review-spec`, `run`, `security-review`, `simplify`, `stuck`, `update-config`, `verify`. `/loop` is a runtime command, not a skill. Legacy `.koder/commands/*.md` files use the skill loader and policy as explicit-only skills.
+- **Bundled Skills**: `harness/skills/bundled_skills/` ships 11 built-in skills: `batch`, `code-review`, `debug`, `init`, `remember`, `review-spec`, `run`, `security-review`, `simplify`, `update-config`, `verify`. `/loop` is a runtime command, not a skill. Legacy `.koder/commands/*.md` files use the skill loader and policy as explicit-only skills. Status-line setup and permission-prompt reduction are on-demand `update-config` references; `stuck` is an optional example under `examples/skills/`.
 - **Skill Restrictions**: `tools/skill_context.py` and `agentic/skill_guardrail.py` limit tool access when restricted skills are active.
 - **Goals System**: `core/goals.py` provides persistent session objectives with optional token budgets. Tools (`tools/goal.py`) create/update/query goals; `core/goal_runtime.py` manages lifecycle.
 - **Hooks System**: `harness/hooks/runtime.py` dispatches command hooks for the 27 events in `HOOK_EVENTS`: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `UserPromptSubmit`, `SessionStart`, `SessionEnd`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `PermissionRequest`, `PermissionDenied`, `Setup`, `ConfigChange`, `TaskCreated`, `TaskCompleted`, `TeammateIdle`, `WorktreeCreate`, `WorktreeRemove`, `CwdChanged`, `InstructionsLoaded`, `FileChanged`, `Elicitation`, `ElicitationResult`. Hooks are configured in `.koder/settings.json`.
@@ -192,7 +192,6 @@ initialize the SDK and publish the vendored map before model/pricing use.
 - **Channels**: `harness/channels/` enables MCP servers and plugins to push real-time events into running sessions.
 - **Plugin System**: `harness/plugins/` manages plugin lifecycle, discovery, marketplace integration, and manifest validation.
 - **Code Intelligence**: `harness/code_intelligence.py` provides LSP-style operations (document symbols, workspace symbols, definition, references, diagnostics).
-- **Buddy Companion**: `harness/buddy.py` implements an interactive companion personality with rarities and speech bubbles.
 - **Status Line**: `core/status_line.py` renders a rich interactive status bar showing model, session, tokens, cost, and PR status.
 
 ### Subsystem Invariants
@@ -307,7 +306,7 @@ The CLI loads `AGENTS.md` from the working directory as project-specific context
 
 Skills are loaded from three sources:
 
-1. **Bundled** — `koder_agent/harness/skills/bundled_skills/` (13 built-in skills)
+1. **Bundled** — `koder_agent/harness/skills/bundled_skills/` (11 built-in skills)
 2. **Project** — `.koder/skills/` (project-specific skills)
 3. **User** — `~/.koder/skills/` (user-level skills)
 

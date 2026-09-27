@@ -12,6 +12,7 @@ import uuid
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -70,13 +71,6 @@ from ..harness.agents.runtime_context import (
     reset_agent_session,
     set_agent_service_provider,
     set_agent_session,
-)
-from ..harness.buddy import (
-    COMPANION_ASSISTANT_GUIDANCE,
-    BuddyLiveLayout,
-    buddy_runtime,
-    get_companion,
-    observe_turn,
 )
 from ..harness.config.service import RuntimeConfigService
 from ..harness.memory.auto_compact import AutoCompactManager
@@ -751,17 +745,20 @@ class AgentScheduler:
                 model_override = resolve_agent_model(self.agent_definition)
             else:
                 instructions_override = self.instructions_override
-            append_segments = [segment for segment in [self.instructions_append] if segment]
-            append_segments.append(COMPANION_ASSISTANT_GUIDANCE)
             with plugin_root_scope(self.plugin_root):
                 dev_agent = await create_dev_agent(
                     self.tools,
                     name=name,
                     instructions_override=instructions_override,
-                    instructions_append="\n\n".join(append_segments) if append_segments else None,
+                    instructions_append=self.instructions_append,
                     model_override=model_override,
                     extra_mcp_server_configs=(
                         resolve_agent_mcp_server_configs(self.agent_definition)
+                        if self.agent_definition is not None
+                        else None
+                    ),
+                    tool_filter=(
+                        partial(filter_tools_for_agent_definition, self.agent_definition)
                         if self.agent_definition is not None
                         else None
                     ),
@@ -921,7 +918,7 @@ class AgentScheduler:
         input (a ``list[TResponseInputItem]`` carrying image blocks plus text)
         that is sent to the model for the FIRST turn only. The plain
         ``user_input`` string is still used for all bookkeeping (memory,
-        title, goal accounting, magic docs, companion). Hidden goal
+        title, goal accounting, magic docs). Hidden goal
         continuations never carry images.
         """
         async with self._turn_lock:
@@ -1017,17 +1014,13 @@ class AgentScheduler:
         try:
             async with escape_listener(on_escape=handle_escape, enabled=esc_enabled):
                 async with _GoalTurnLifecycle(self) as goal_turn:
-                    buddy_runtime.mark_task_start()
-                    try:
-                        return await self._run_turn_unlocked(
-                            user_input,
-                            render_output=render_output,
-                            streaming_ui=streaming_ui,
-                            multimodal_input=multimodal_input,
-                            goal_turn=goal_turn,
-                        )
-                    finally:
-                        buddy_runtime.mark_task_complete()
+                    return await self._run_turn_unlocked(
+                        user_input,
+                        render_output=render_output,
+                        streaming_ui=streaming_ui,
+                        multimodal_input=multimodal_input,
+                        goal_turn=goal_turn,
+                    )
         except asyncio.CancelledError:
             if cancellation_scope.is_cancelled:
                 self._last_turn_cancelled = True
@@ -1053,7 +1046,7 @@ class AgentScheduler:
         When ``multimodal_input`` is provided it becomes the actual model
         ``input`` (image blocks + text) for this turn, while the plain
         ``user_input`` string continues to drive all bookkeeping (title,
-        memory, goal accounting, magic docs, companion). Only the first turn
+        memory, goal accounting, magic docs). Only the first turn
         carries images; goal continuations always pass ``None``.
         """
         if goal_turn is None:
@@ -1176,10 +1169,6 @@ class AgentScheduler:
             status_console.print()
             status_console.print("[dim]thinking...[/dim]")
 
-        # Run the agent with session - history is managed automatically.
-        companion_config = self._runtime_config_service.load()
-        companion = get_companion(companion_config)
-
         async def _run_once() -> str:
             # Re-runs on a context-overflow retry use the SAME run_input so the
             # multimodal (image blocks + text) payload is preserved across the
@@ -1291,15 +1280,6 @@ class AgentScheduler:
             if render_output:
                 print_reflowable(console, Text(cost_error, style="red"))
             return cost_error
-
-        if companion is not None and not companion_config.harness.companion_muted:
-            reaction = observe_turn(
-                companion=companion,
-                user_input=user_input,
-                assistant_output=response,
-            )
-            if reaction:
-                buddy_runtime.mark_observer(reaction)
 
         # History is automatically saved by the session
         # No manual save needed!
@@ -1619,13 +1599,6 @@ class AgentScheduler:
             status = working_indicator.status_text(esc_hint=esc_enabled)
             return Group(body, Text(status, style="dim"))
 
-        live_renderable = None
-        if render_console:
-            live_renderable = BuddyLiveLayout(
-                body_getter=_body_with_indicator,
-                config_getter=self._runtime_config_service.load,
-            )
-
         def refresh_external_display():
             if semantic_ui is not None:
                 _observe_presentation(semantic_ui.update_sections, display_manager)
@@ -1782,7 +1755,6 @@ class AgentScheduler:
                                             event.item.raw_item, ResponseFunctionToolCall
                                         )
                                     ):
-                                        buddy_runtime.mark_tool_call(event.item.raw_item.name)
                                         working_indicator.set_activity(event.item.raw_item.name)
                                         should_update = display_manager.handle_tool_called(
                                             event.item
@@ -1802,7 +1774,6 @@ class AgentScheduler:
                                 elif event.name == "message_output_created":
                                     pass
                                 elif event.name == "handoff_requested":
-                                    buddy_runtime.mark_tool_call("agent_handoff")
                                     working_indicator.set_activity("agent_handoff")
                                     if semantic_ui is not None:
                                         should_update = display_manager.handle_notice(
@@ -1858,7 +1829,7 @@ class AgentScheduler:
                 if render_console:
                     # Use Rich Live for proper formatting during streaming.
                     with Live(
-                        live_renderable,
+                        get_renderable=_body_with_indicator,
                         console=console,
                         refresh_per_second=8,
                         transient=True,

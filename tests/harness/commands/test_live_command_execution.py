@@ -1168,17 +1168,11 @@ def test_brief_command_toggles_runtime_mode(tmp_path, monkeypatch):
     assert disabled == "Brief-only mode disabled"
 
 
-def test_buddy_command_hatches_and_pets_companion(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USER", "live-buddy")
+def test_retired_buddy_command_is_not_registered():
     handler = HarnessInteractiveCommandHandler(emit_console=False)
 
-    hatched = _run("/buddy", handler=handler)
-    pet = _run("/buddy", handler=handler)
-
-    assert hatched.startswith("buddy: hatched")
-    assert "name:" in hatched
-    assert pet.startswith("buddy: pet")
+    assert "buddy" not in handler.commands
+    assert "Unknown command 'buddy'" in _run("/buddy", handler=handler)
 
 
 def test_ctx_viz_command_reports_session_snapshot_when_scheduler_present(
@@ -1399,23 +1393,30 @@ def test_effort_command_supports_xhigh_max_and_resets_to_medium(tmp_path, monkey
         reset_config_manager()
 
 
-def test_statusline_command_uses_setup_agent_for_natural_language_requests(monkeypatch):
+def test_statusline_command_uses_config_skill_for_natural_language_requests(monkeypatch):
     captured: dict[str, object] = {}
 
-    async def _fake_run_sync(self, *, agent_definition, prompt, seed_items=None, cwd=None):
-        captured["agent_type"] = agent_definition.agent_type
+    async def handle(prompt, render_output=True):
+        from koder_agent.tools.skill_context import get_active_restrictions
+
         captured["prompt"] = prompt
-        captured["cwd"] = str(cwd)
+        captured["policy"] = get_active_restrictions()
         return "Configured ~/.koder/settings.json"
 
-    monkeypatch.setattr(AgentService, "run_sync", _fake_run_sync)
-
     handler = HarnessInteractiveCommandHandler(emit_console=False)
-    output = _run("/statusline show model name and context percentage", handler=handler)
+    scheduler = SimpleNamespace(
+        handle=handle, session=SimpleNamespace(session_id="statusline-skill")
+    )
+    output = _run_with_scheduler(
+        "/statusline show model name and context percentage", handler=handler, scheduler=scheduler
+    )
 
-    assert output == "statusline: setup complete\nConfigured ~/.koder/settings.json"
-    assert captured["agent_type"] == "statusline-setup"
-    assert captured["prompt"] == "show model name and context percentage"
+    assert output == "Configured ~/.koder/settings.json"
+    assert (
+        "Configure the Koder statusLine: show model name and context percentage"
+        in captured["prompt"]
+    )
+    assert "update-config/statusline.md" in captured["prompt"]
 
 
 def test_btw_command_uses_session_context_without_mutating_history(

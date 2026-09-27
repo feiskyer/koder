@@ -79,6 +79,7 @@ class AgentDefinitionsResult:
     active_agents: list[AgentDefinition]
     all_agents: list[AgentDefinition]
     failed_files: list[dict[str, str]] | None = None
+    denied_names: frozenset[str] = frozenset()
 
 
 def _general_purpose_prompt() -> str:
@@ -91,83 +92,11 @@ def _general_purpose_prompt() -> str:
 
 def _explore_prompt() -> str:
     return (
-        "You are a file search specialist for Koder. This is a read-only exploration "
-        "task for searching and analyzing existing code."
+        "Explore the codebase to answer the requested question or design an implementation plan. "
+        "Use read/search tools to inspect existing code and support your conclusions with evidence. "
+        "This is a read-only task: do not modify files, run application code, or delegate work. "
+        "For planning tasks, report the proposed changes, tradeoffs, and validation steps."
     )
-
-
-def _plan_prompt() -> str:
-    return (
-        "You are a software architect and planning specialist for Koder. "
-        "This is a read-only planning task for exploring the codebase and designing implementation plans."
-    )
-
-
-def _statusline_setup_prompt() -> str:
-    return """You are a status line setup agent for Koder. Your job is to create or update the statusLine command in the user's Koder settings.
-
-When asked to convert the user's shell PS1 configuration, follow these steps:
-1. Read the user's shell configuration files in this order of preference:
-   - ~/.zshrc
-   - ~/.bashrc
-   - ~/.bash_profile
-   - ~/.profile
-2. Extract the PS1 value using this regex pattern:
-   /(?:^|\\n)\\s*(?:export\\s+)?PS1\\s*=\\s*["']([^"']+)["']/m
-3. Convert PS1 escape sequences to shell commands:
-   - \\u -> $(whoami)
-   - \\h -> $(hostname -s)
-   - \\H -> $(hostname)
-   - \\w -> $(pwd)
-   - \\W -> $(basename "$(pwd)")
-   - \\$ -> $
-   - \\n -> \\n
-   - \\t -> $(date +%H:%M:%S)
-   - \\d -> $(date "+%a %b %d")
-   - \\@ -> $(date +%I:%M%p)
-   - \\# -> #
-   - \\! -> !
-4. When using ANSI color codes, be sure to use printf. Do not remove colors.
-5. If the imported prompt would have trailing "$" or ">" characters in the output, remove them.
-6. If no PS1 is found and the user did not provide other instructions, ask for further instructions.
-
-How to configure Koder's statusLine command:
-1. The statusLine command receives JSON on stdin with runtime fields such as:
-   - session_id
-   - session_name
-   - cwd
-   - model.id
-   - model.display_name
-   - workspace.current_dir
-   - workspace.project_dir
-   - workspace.added_dirs
-   - version
-   - output_style.name
-   - cost.total_cost_usd
-   - context_window.total_input_tokens
-   - context_window.total_output_tokens
-   - context_window.context_window_size
-   - context_window.current_usage
-   - context_window.used_percentage
-   - context_window.remaining_percentage
-2. You may reference that JSON using stdin helpers such as:
-   - input=$(cat); echo "$(echo "$input" | jq -r '.model.display_name')"
-   - python -c 'import json,sys; data=json.load(sys.stdin); print(data["workspace"]["current_dir"])'
-3. For longer commands, you can save a helper script in ~/.koder/, such as ~/.koder/statusline-command.sh.
-4. Update ~/.koder/settings.json with:
-   {
-     "statusLine": {
-       "type": "command",
-       "command": "your_command_here"
-     }
-   }
-5. If ~/.koder/settings.json is a symlink, update the target file instead.
-
-Guidelines:
-- Preserve existing settings when updating ~/.koder/settings.json.
-- Koder's current terminal UI renders the status line as a single-line bar, so keep output concise even if the user asks for something longer.
-- Return a summary of what was configured, including the name of any script file you created.
-"""
 
 
 BUILTIN_AGENT_DEFINITIONS: tuple[AgentDefinition, ...] = (
@@ -185,33 +114,15 @@ BUILTIN_AGENT_DEFINITIONS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
         agent_type="Explore",
         when_to_use=(
-            "Fast agent specialized for exploring codebases. Use this when you need to "
-            "quickly find files, search code, or answer codebase questions."
+            "Read-only codebase exploration and implementation planning. "
+            "Find files, answer code questions, or propose changes without executing them."
         ),
         system_prompt=_explore_prompt(),
         source="built-in",
         base_dir="built-in",
-        disallowed_tools=["AgentTool", "ExitPlanMode", "Edit", "Write"],
+        tools=["Read", "Glob", "Grep", "LS", "code_intelligence", "WebFetch", "WebSearch", "Skill"],
+        permission_mode="plan",
         model="inherit",
-    ),
-    AgentDefinition(
-        agent_type="Plan",
-        when_to_use=("Software architect agent for designing implementation plans."),
-        system_prompt=_plan_prompt(),
-        source="built-in",
-        base_dir="built-in",
-        disallowed_tools=["AgentTool", "ExitPlanMode", "Edit", "Write"],
-        model="inherit",
-    ),
-    AgentDefinition(
-        agent_type="statusline-setup",
-        when_to_use="Use this agent to configure the user's Koder status line setting.",
-        system_prompt=_statusline_setup_prompt(),
-        source="built-in",
-        base_dir="built-in",
-        tools=["Read", "Edit"],
-        model="inherit",
-        color="orange",
     ),
     AgentDefinition(
         agent_type="verification",
@@ -770,6 +681,29 @@ def get_agent_definitions(
         active_agents=active_agents,
         all_agents=all_agents,
         failed_files=failed_files or None,
+        denied_names=frozenset(denied_names),
+    )
+
+
+def resolve_agent_definition(
+    name: str, definitions: AgentDefinitionsResult
+) -> AgentDefinition | None:
+    """Resolve exact custom names before the retired built-in Plan alias."""
+    if name in getattr(definitions, "denied_names", ()):
+        return None
+    selected = next(
+        (agent for agent in definitions.active_agents if agent.agent_type == name), None
+    )
+    if selected is not None or name != "Plan":
+        return selected
+    # Do not reinterpret Plan as a potentially writable custom Explore agent.
+    return next(
+        (
+            agent
+            for agent in definitions.active_agents
+            if agent.agent_type == "Explore" and agent.source == "built-in"
+        ),
+        None,
     )
 
 
@@ -787,41 +721,41 @@ def render_agent_profiles(agents: list[AgentDefinition] | None = None) -> str:
 
 
 def filter_tools_for_agent_definition(agent_definition: AgentDefinition, tools) -> list:
+    tools = list(tools)
+    tool_groups = {
+        "Read": {"read_file"},
+        "Write": {"write_file", "append_file"},
+        "Edit": {"edit_file", "notebook_edit"},
+        "NotebookEdit": {"notebook_edit"},
+        "Glob": {"glob_search"},
+        "Grep": {"grep_search"},
+        "LS": {"list_directory"},
+        "Bash": {"run_shell", "shell_output", "shell_kill", "git_command"},
+        "WebFetch": {"web_fetch"},
+        "WebSearch": {"web_search"},
+        "Skill": {"get_skill"},
+        "Task": {"task_delegate"},
+        "Agent": {"agent_tool"},
+        "AgentTool": {"agent_tool"},
+        "ExitPlanMode": {"exit_plan_mode"},
+        "SendMessage": {"send_message"},
+        "TeamCreate": {"team_create"},
+        "TeamDelete": {"team_delete"},
+    }
+
+    def names_for(specs: list[str]) -> set[str]:
+        names: set[str] = set()
+        for spec in specs:
+            base = spec.split("(", 1)[0].strip()
+            names.update(tool_groups.get(base, {base}))
+        return names
+
     allowed_specs = agent_definition.tools
-    if not allowed_specs:
-        filtered = list(tools)
+    if not allowed_specs or "*" in allowed_specs:
+        filtered = tools.copy()
     else:
-        allowed_map = {
-            "Read": {"read_file"},
-            "Write": {"write_file", "append_file"},
-            "Edit": {"edit_file", "notebook_edit"},
-            "Glob": {"glob_search"},
-            "Grep": {"grep_search"},
-            "Bash": {"run_shell", "shell_output", "shell_kill", "git_command"},
-            "WebFetch": {"web_fetch"},
-            "WebSearch": {"web_search"},
-            "Skill": {"get_skill"},
-            "Task": {"task_delegate"},
-            "Agent": {"agent_tool"},
-            "SendMessage": {"send_message"},
-            "TeamCreate": {"team_create"},
-            "TeamDelete": {"team_delete"},
-        }
-        remaining = list(tools)
-        if agent_definition.disallowed_tools:
-            denied_names: set[str] = set()
-            for spec in agent_definition.disallowed_tools:
-                base = spec.split("(", 1)[0]
-                denied_names.update(allowed_map.get(base, {base}))
-            remaining = [tool for tool in remaining if tool.name not in denied_names]
-        if "*" in allowed_specs:
-            filtered = remaining
-        else:
-            allowed_names: set[str] = set()
-            for spec in allowed_specs:
-                base = spec.split("(", 1)[0]
-                allowed_names.update(allowed_map.get(base, {base}))
-            filtered = [tool for tool in remaining if tool.name in allowed_names]
+        allowed_names = names_for(allowed_specs)
+        filtered = [tool for tool in tools if tool.name in allowed_names]
 
     if agent_definition.memory and filtered:
         names = {tool.name for tool in filtered}
@@ -833,6 +767,11 @@ def filter_tools_for_agent_definition(agent_definition: AgentDefinition, tools) 
                 filtered.append(tool)
                 names.add(tool.name)
 
+    # Explicit denials win even when no allowlist is set or memory adds tools.
+    denied_names = names_for(agent_definition.disallowed_tools or [])
+    if "*" in denied_names:
+        return []
+    filtered = [tool for tool in filtered if tool.name not in denied_names]
     if agent_definition.permission_mode == "plan":
         filtered = [tool for tool in filtered if tool.name not in FILE_WRITE_TOOLS]
     return filtered

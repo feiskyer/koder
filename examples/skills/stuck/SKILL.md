@@ -34,7 +34,7 @@ plan, tweaked flag, one more log line), not an alternative. Useful axes:
   instead of inferring behavior; add instrumentation instead of reasoning about state.
 - Different decomposition: reduce to a minimal reproduction; do the change by
   hand once to learn its shape before automating it.
-- Fresh eyes: delegate a focused investigation via task_delegate with a
+- Fresh eyes: if delegation is authorized, delegate a focused investigation via task_delegate with a
   self-contained prompt, so the subagent is not anchored on your failed attempts.
 
 Choose the one that best attacks the diagnosed assumption, say in a sentence
@@ -51,5 +51,5 @@ information you need from them. "It doesn't work" is not a blocker report.
 
 If you notice yourself reasoning "one more retry", "probably a flake", "just
 one more small edit", or "the tool must be wrong", read
-`${KODER_SKILL_DIR}/stuck/rationalizations.md`; those thoughts usually mean
+`${KODER_SKILL_DIR}/references/rationalizations.md`; those thoughts usually mean
 you are still stuck.

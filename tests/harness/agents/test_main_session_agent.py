@@ -173,6 +173,19 @@ def test_main_session_agent_persists_on_resume(monkeypatch, tmp_path):
     assert _FakeScheduler.last_agent.agent_type == "reviewer"
 
 
+def test_old_plan_name_resolves_for_cli_and_saved_main_session(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _patch_runtime(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for argv in (
+        ["--session", "saved-plan", "--agent", "Plan", "-p", "/session"],
+        ["--resume", "saved-plan", "-p", "/session"],
+    ):
+        assert asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=argv)) == 0
+        assert _FakeScheduler.last_agent.agent_type == "Explore"
+        assert _FakeScheduler.last_agent.permission_mode == "plan"
+
+
 def test_startup_resume_restores_target_project_before_agent_resolution(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     _patch_runtime(monkeypatch)

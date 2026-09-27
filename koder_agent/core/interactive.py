@@ -34,7 +34,6 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
 
 from ..config import get_config
-from ..harness.buddy import build_prompt_toolkit_text, get_companion
 from ..harness.config.service import RuntimeConfigService
 from ..harness.voice.service import VoiceDictationController, should_start_voice_shortcut
 from ..ui.copy import PRESS_CTRL_C_AGAIN
@@ -114,7 +113,6 @@ MIN_STATUS_LINE_ROWS = 7
 INPUT_FRAME_ROWS = 3
 STATUS_LINE_HEIGHT = 1
 BOTTOM_PADDING_ROWS = 1
-COMPACT_BUDDY_HEIGHT = 1
 VOICE_RECORDING_MESSAGE = "[voice] Recording... Press Space or Enter to stop."
 VOICE_TRANSCRIBING_MESSAGE = "[voice] Transcribing..."
 NEXT_PROMPT = "› "
@@ -1002,10 +1000,6 @@ class InteractivePrompt:
         )
         response_window = _create_input_window(response_control)
 
-        def _buddy_visible() -> bool:
-            config = host.chrome_config
-            return get_companion(config) is not None and not config.harness.companion_muted
-
         def _input_reserved_rows() -> int:
             return min(MAX_INPUT_VISIBLE_LINES, max(1, buffer.document.line_count))
 
@@ -1015,18 +1009,6 @@ class InteractivePrompt:
                 if _should_show_bottom_padding(rows=_get_terminal_size()[1])
                 else 0
             )
-
-        buddy_compact_window = Window(
-            content=FormattedTextControl(
-                lambda: build_prompt_toolkit_text(
-                    host.chrome_config,
-                    columns=_get_terminal_size()[0],
-                    show_reaction=True,
-                )
-            ),
-            height=Dimension.exact(COMPACT_BUDDY_HEIGHT),
-            dont_extend_height=True,
-        )
 
         def _queued_lines_text():
             lines = queue_manager.visible_lines()
@@ -1568,7 +1550,6 @@ class InteractivePrompt:
                         input_window,
                         filter=Condition(lambda: host.state.interaction is None),
                     ),
-                    ConditionalContainer(buddy_compact_window, filter=Condition(_buddy_visible)),
                     search_toolbar,
                     ConditionalContainer(
                         DynamicCompletionsMenu(

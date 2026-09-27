@@ -20,14 +20,6 @@ from .task_delegate_limits import (
 )
 
 
-class HarnessCompanionConfig(BaseModel):
-    """Persisted companion soul for the local /buddy runtime."""
-
-    name: str
-    personality: str
-    hatched_at: int
-
-
 class HarnessRuntimeConfig(BaseModel):
     """Runtime-owned harness settings."""
 
@@ -36,8 +28,6 @@ class HarnessRuntimeConfig(BaseModel):
     last_release_notes_seen: str | None = Field(default=None)
     advisor_model: str | None = Field(default=None)
     brief_mode_enabled: bool = Field(default=False)
-    companion: HarnessCompanionConfig | None = Field(default=None)
-    companion_muted: bool = Field(default=False)
     reasoning_display: ReasoningDisplayMode = Field(default="off")
     auto_dream_write_mode: Literal["off", "review", "automatic"] = Field(default="review")
     task_delegate_max_batch_size: int = Field(

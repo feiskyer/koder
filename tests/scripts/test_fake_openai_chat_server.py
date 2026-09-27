@@ -186,6 +186,48 @@ def test_init_fixture_reads_manifests_before_writing_and_preserves_human_guide()
         handler._tool_call_payloads(body)
 
 
+def test_statusline_fixture_requires_reference_and_merges_observed_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    handler = _handler()
+    handler.scenario = "statusline_config_tool"
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": "Read `/installed/update-config/statusline.md` for this setup.",
+            }
+        ]
+    }
+    reads = handler._tool_call_payloads(body)
+    assert [call["function"]["name"] for call in reads] == ["read_file", "read_file"]
+    assert json.loads(reads[0]["function"]["arguments"])["path"] == "~/.koder/settings.json"
+    settings = {"human": "keep", "permissions": {"deny": ["run_shell(rm *)"]}}
+    body["messages"].extend(
+        [
+            {"role": "assistant", "tool_calls": reads},
+            {
+                "role": "tool",
+                "tool_call_id": "call_statusline_settings",
+                "content": "     1|" + json.dumps(settings),
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_statusline_reference",
+                "content": "     1|Keep a single-line bar.",
+            },
+        ]
+    )
+    writes = handler._tool_call_payloads(body)
+    assert len(writes) == 1
+    assert writes[0]["function"]["name"] == "write_file"
+    changed = json.loads(json.loads(writes[0]["function"]["arguments"])["content"])
+    assert {k: changed[k] for k in settings} == settings
+    assert changed["statusLine"]["command"] == "printf cleanup-statusline-ready"
+    body["messages"][-1]["content"] = "not found"
+    with pytest.raises(ValueError, match="successful reference read"):
+        handler._tool_call_payloads(body)
+
+
 def _request(prompt, tool):
     return {
         "messages": [{"role": "user", "content": prompt}],

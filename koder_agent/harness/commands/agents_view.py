@@ -77,6 +77,8 @@ def render_agent_details(matches: list[AgentDefinition], *, requested_name: str)
     for index, agent in enumerate(matches):
         if index:
             lines.append("")
+        if requested_name != agent.agent_type:
+            lines.append(f"alias_for: {agent.agent_type}")
         lines.append(f"source: {agent.source}")
         file_path = _agent_file_path(agent)
         if file_path:

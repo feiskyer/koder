@@ -106,9 +106,8 @@ def test_builtin_subagents_default_to_inherit_main_model():
     builtin_by_type = {agent.agent_type: agent for agent in BUILTIN_AGENT_DEFINITIONS}
 
     assert builtin_by_type["Explore"].model == "inherit"
-    assert builtin_by_type["Plan"].model == "inherit"
-    assert builtin_by_type["statusline-setup"].model == "inherit"
     assert builtin_by_type["verification"].model == "inherit"
+    assert set(builtin_by_type) == {"general-purpose", "Explore", "verification"}
 
 
 def test_get_active_agents_from_list_prefers_flag_then_project_then_user_then_plugin_then_builtin():

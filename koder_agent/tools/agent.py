@@ -64,6 +64,7 @@ async def _agent_tool_impl(
     """Core implementation for the agent tool."""
     from koder_agent.harness.agents.definitions import (
         get_agent_definitions,
+        resolve_agent_definition,
         resolve_agent_model,
     )
 
@@ -84,10 +85,7 @@ async def _agent_tool_impl(
     effective_type = subagent_type or (
         resumed_record.profile if resumed_record else "general-purpose"
     )
-    selected = next(
-        (a for a in definitions.active_agents if a.agent_type == effective_type),
-        None,
-    )
+    selected = resolve_agent_definition(effective_type, definitions)
     if selected is None:
         available = [a.agent_type for a in definitions.active_agents]
         return json.dumps(

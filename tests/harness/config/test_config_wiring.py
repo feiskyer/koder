@@ -147,8 +147,6 @@ class TestNoDeadConfig:
             "last_release_notes_seen",
             "advisor_model",
             "brief_mode_enabled",
-            "companion",
-            "companion_muted",
             "reasoning_display",
             "auto_dream_write_mode",
             "task_delegate_max_batch_size",

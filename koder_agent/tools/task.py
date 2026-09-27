@@ -5,6 +5,7 @@ import logging
 import os
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import Annotated, List, Union
 
 from agents import RunConfig, Runner
@@ -24,6 +25,7 @@ from ..harness.config.task_delegate_limits import (
 from ..harness.execution_context import get_execution_cwd
 from .compat import function_tool
 from .skill_context import skill_run_scope
+from .tool_search import deferred_tool_scope
 
 TASK_DELEGATE_CHILD_RESULT_MAX_CHARS = 10_000
 TASK_DELEGATE_AGGREGATE_MAX_CHARS = 30_000
@@ -231,6 +233,10 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
         display_group_id = f"task-delegate-{uuid.uuid4().hex}"
 
         async def run_single_task(index: int, task: TaskModel) -> tuple[str, str]:
+            with deferred_tool_scope():
+                return await run_scoped_task(index, task)
+
+        async def run_scoped_task(index: int, task: TaskModel) -> tuple[str, str]:
             """Run a single task and return (description, result)."""
             description = display_descriptions[index]
             result_budget = result_budgets[index]
@@ -263,6 +269,7 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                             build_agent_system_prompt,
                             filter_tools_for_agent_definition,
                             get_agent_definitions,
+                            resolve_agent_definition,
                             resolve_agent_mcp_server_configs,
                             resolve_agent_model,
                         )
@@ -289,13 +296,8 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                         )
                         selected_agent = None
                         if task.agent_type:
-                            selected_agent = next(
-                                (
-                                    agent
-                                    for agent in agent_definitions.active_agents
-                                    if agent.agent_type == task.agent_type
-                                ),
-                                None,
+                            selected_agent = resolve_agent_definition(
+                                task.agent_type, agent_definitions
                             )
                             if selected_agent is None:
                                 return description, _bounded_report_text(
@@ -327,6 +329,11 @@ Return your findings or results directly without unnecessary explanation."""
                             model_override=resolve_agent_model(selected_agent),
                             extra_mcp_server_configs=(
                                 resolve_agent_mcp_server_configs(selected_agent)
+                                if selected_agent is not None
+                                else None
+                            ),
+                            tool_filter=(
+                                partial(filter_tools_for_agent_definition, selected_agent)
                                 if selected_agent is not None
                                 else None
                             ),

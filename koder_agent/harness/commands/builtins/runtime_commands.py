@@ -9,7 +9,6 @@ RUNTIME_COMMAND_SPECS = {
     },
     "brief": {"help_text": "Toggle brief-only assistant responses"},
     "btw": {"help_text": "Ask a quick side question using session context"},
-    "buddy": {"help_text": "Manage the local buddy companion state"},
     "color": {"help_text": "Set the current session color"},
     "feedback": {"help_text": "Capture feedback with repository context", "aliases": ("bug",)},
     "fork": {"help_text": "Launch or resume a background subagent"},
