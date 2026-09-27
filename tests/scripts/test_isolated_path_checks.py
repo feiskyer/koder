@@ -119,6 +119,8 @@ def policy(tmp_path):
     "relative",
     [
         ".koder/config.yaml",
+        ".agents/AGENTS.md",
+        ".agents/skills/example/SKILL.md",
         ".askllm/config",
         ".aws/credentials",
         ".ssh/id_example",
@@ -134,9 +136,12 @@ def test_private_user_paths_remain_blocked(policy, relative):
         runner._check_private_path(Path(policy["home"]) / relative, [policy])
 
 
-def test_project_private_settings_remain_blocked(policy):
+@pytest.mark.parametrize("directory", [".koder", ".agents"])
+def test_project_private_settings_remain_blocked(policy, directory):
     with pytest.raises(PermissionError):
-        runner._check_private_path(Path(policy["repository"]) / ".koder/settings.json", [policy])
+        runner._check_private_path(
+            Path(policy["repository"]) / directory / "settings.json", [policy]
+        )
 
 
 @pytest.mark.parametrize("name", [".koder-other", ".aws-old", ".envrc", "public-file"])
@@ -144,7 +149,7 @@ def test_component_boundaries_do_not_block_unrelated_names(policy, name):
     runner._check_private_path(Path(policy["home"]) / name, [policy])
 
 
-@pytest.mark.parametrize("name", [".env", ".env.local", ".koder/config.yaml"])
+@pytest.mark.parametrize("name", [".env", ".env.local", ".koder/config.yaml", ".agents/AGENTS.md"])
 def test_wholly_owned_synthetic_profile_is_allowed(policy, name):
     runner._check_private_path(Path(policy["workspace"]) / name, [policy])
 

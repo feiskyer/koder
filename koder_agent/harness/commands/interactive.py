@@ -1328,16 +1328,28 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return total
 
     def _estimate_instruction_tokens(self) -> tuple[int, list[str]]:
+        from koder_agent.harness.instructions import instruction_paths
+
         instruction_files: list[str] = []
         total = 0
-        agents_md = Path.cwd() / "AGENTS.md"
-        if agents_md.exists():
+        cwd = Path.cwd()
+        seen: set[Path] = set()
+        for agents_md in instruction_paths(cwd):
+            try:
+                resolved = agents_md.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if not agents_md.exists() or resolved in seen:
+                continue
+            seen.add(resolved)
             try:
                 text = agents_md.read_text(encoding="utf-8", errors="ignore")
             except Exception:
                 text = agents_md.name
             total += estimate_text_tokens(text[:20000])
-            instruction_files.append("AGENTS.md")
+            instruction_files.append(
+                str(agents_md.relative_to(cwd)) if agents_md.is_relative_to(cwd) else str(agents_md)
+            )
         return total, instruction_files
 
     @staticmethod
@@ -4291,7 +4303,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 agent_type=selected.agent_type,
                 permission_mode=effective_permission_mode,
             )
-        definitions = getattr(_scheduler, "agent_definitions", None) or get_agent_definitions(
+        definitions = get_agent_definitions(
             cwd=Path.cwd(),
             plugin_root=self.plugin_root,
             cli_agents_json=self.cli_agents_json,

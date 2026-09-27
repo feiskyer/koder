@@ -4,7 +4,9 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 
-def discover_skills_for_paths(paths: list[str], known_dirs: set[str]) -> list[Path]:
+def discover_skills_for_paths(
+    paths: list[str], known_dirs: set[str], *, config_dir: str = ".koder"
+) -> list[Path]:
     """
     Scan file paths for new skill directories not already in known_dirs.
 
@@ -15,9 +17,10 @@ def discover_skills_for_paths(paths: list[str], known_dirs: set[str]) -> list[Pa
     Args:
         paths: List of file paths to scan
         known_dirs: Set of already-known skill directory paths (as strings)
+        config_dir: Configuration directory containing skills, such as .koder or .agents
 
     Returns:
-        List of newly discovered Path objects to .koder/skills/ directories
+        List of newly discovered skill directory Path objects
     """
     if not paths:
         return []
@@ -31,7 +34,7 @@ def discover_skills_for_paths(paths: list[str], known_dirs: set[str]) -> list[Pa
         path = Path(file_path).resolve()
         parent = path if path.is_dir() else path.parent
         while True:
-            skills_dir = parent / ".koder" / "skills"
+            skills_dir = parent / config_dir / "skills"
             if skills_dir.is_dir():
                 skills_dir_resolved = skills_dir.resolve()
                 if skills_dir_resolved not in known_resolved:

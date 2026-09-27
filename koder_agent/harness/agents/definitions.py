@@ -22,6 +22,7 @@ from koder_agent.harness.permissions.modes import FILE_WRITE_TOOLS
 from koder_agent.harness.plugins.context import get_plugin_root, normalize_plugin_root
 from koder_agent.mcp.server_config import MCPServerConfig, MCPServerScope, MCPServerType
 from koder_agent.mcp.server_manager import MCPServerManager
+from koder_agent.utils.definition_files import definition_files
 
 AgentSource = Literal[
     "built-in",
@@ -284,7 +285,11 @@ def parse_agent_markdown_file(
             if execution_cwd is not None
             else project_root_path
         )
-        file_path = MCPServerManager.validate_project_source_path(file_path, project_root_path)
+        # Reading a linked agent definition is allowed. Preserve its lexical
+        # entry path so project MCP approval can still reject symlink sources.
+        file_path = Path(os.path.abspath(file_path.expanduser()))
+        if not file_path.is_relative_to(project_root_path):
+            raise ValueError(f"Agent definition is outside project root: {file_path}")
         resolved_project_root = str(project_root_path)
         resolved_execution_cwd = str(execution_cwd_path)
     raw = file_path.read_text(encoding="utf-8")
@@ -318,7 +323,7 @@ def parse_agent_markdown_file(
         source=source,
         filename=file_path.stem,
         base_dir=str(base_dir),
-        source_path=str(file_path.resolve()),
+        source_path=str(file_path if source == "projectSettings" else file_path.resolve()),
         project_root=resolved_project_root,
         execution_cwd=resolved_execution_cwd,
         plugin=plugin_name,
@@ -573,7 +578,11 @@ def _load_markdown_agents_from_dir(
     if not directory.exists():
         return agents, failed
 
-    for file_path in sorted(directory.rglob("*.md")):
+    try:
+        files = sorted(definition_files(directory, "*.md"))
+    except OSError as exc:
+        return [], [{"path": str(directory), "error": str(exc)}]
+    for file_path in files:
         try:
             agent = parse_agent_markdown_file(
                 file_path,
@@ -781,17 +790,23 @@ def build_agent_system_prompt(agent_definition: AgentDefinition, *, cwd: str | P
     parts = [agent_definition.system_prompt.strip()]
 
     if agent_definition.skills:
-        from koder_agent.tools.skill import SkillLoader
+        from koder_agent.tools.skill import SkillLoader, discover_shared_skills
 
         project_dir = Path(cwd) / ".koder" / "skills"
         user_dir = Path.home() / ".koder" / "skills"
         merged: dict[str, str] = {}
+
+        def content_with_paths(skill) -> str:
+            return skill.content.replace("${KODER_SKILL_DIR}", str(skill.base_dir))
+
         if user_dir.exists():
             for skill in SkillLoader(user_dir).discover_skills():
-                merged[skill.name] = skill.content
+                merged[skill.name] = content_with_paths(skill)
         if project_dir.exists():
             for skill in SkillLoader(project_dir).discover_skills():
-                merged[skill.name] = skill.content
+                merged[skill.name] = content_with_paths(skill)
+        for name, skill in discover_shared_skills(cwd).items():
+            merged.setdefault(name, content_with_paths(skill))
         loaded = [merged[name] for name in agent_definition.skills if name in merged]
         if loaded:
             parts.append("Preloaded skills:\n\n" + "\n\n".join(loaded))

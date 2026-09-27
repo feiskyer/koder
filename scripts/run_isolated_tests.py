@@ -126,11 +126,13 @@ def _policy_paths(workspace: str, home: str, repository: str):
     home_path = Path(home)
     private_roots = (
         home_path / ".koder",
+        home_path / ".agents",
         home_path / ".askllm",
         home_path / ".aws",
         home_path / ".ssh",
         home_path / ".config/gcloud",
         Path(repository) / ".koder",
+        Path(repository) / ".agents",
     )
     return (
         _path_key(Path(workspace)),

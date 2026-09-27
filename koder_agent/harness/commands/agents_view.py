@@ -17,6 +17,8 @@ SOURCE_LABELS = {source: label for source, label in DISPLAY_SOURCE_GROUPS}
 
 
 def _agent_file_path(agent: AgentDefinition) -> str | None:
+    if agent.source_path and agent.source != "plugin":
+        return agent.source_path
     if not agent.filename or not agent.base_dir:
         return None
     return str(Path(agent.base_dir) / f"{agent.filename}.md")

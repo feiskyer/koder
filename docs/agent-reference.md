@@ -300,15 +300,29 @@ SQLite at `~/.koder/koder.db` stores:
 
 ### Project Context
 
-The CLI loads `AGENTS.md` from the working directory as project-specific context for the agent. The `@` mention system supports referencing files and directories for inline context.
+`harness/instructions.py` loads the working-directory `AGENTS.md`, then
+`~/.koder/AGENTS.md`, `~/.agents/AGENTS.md`, `.koder/AGENTS.md`, and
+`.agents/AGENTS.md`. Missing paths are skipped, symlinks are followed, and
+duplicate real files are read once. `InstructionsLoaded` can block each source.
+The shared session dispatcher prefixes this context to the first user request
+of an empty session, not to the system prompt; resumed history and bare mode
+are not prefixed. The `@` mention system supports referencing files and
+directories inside the user's request.
 
 ### Skills System
 
-Skills are loaded from three sources:
+Primary skills are loaded from these sources:
 
 1. **Bundled** — `koder_agent/harness/skills/bundled_skills/` (11 built-in skills)
 2. **Project** — `.koder/skills/` (project-specific skills)
 3. **User** — `~/.koder/skills/` (user-level skills)
+
+Configured directories, additional workspaces and plugins keep their existing
+precedence. Shared `~/.agents/skills/` and project `.agents/skills/` are fallback
+sources only; existing names win, and shared project names beat shared global
+names. `utils/definition_files.py` provides cycle-safe linked-directory
+traversal for skills and agent definitions. Skill discovery and cache signatures
+use the same paths, including resolved link targets.
 
 Each skill has a `SKILL.md` (or `<name>.md` for bundled) with YAML frontmatter defining `name`, `description`, and optional `allowed_tools`.
 

@@ -114,8 +114,8 @@ searching the working directory for dotenv files during import. When asserting
 exact program output through `uv run --no-project`, make the uv launcher quiet
 so its own startup diagnostics are not confused with the program's stderr.
 
-Python audit checks reject accesses to the original Koder/credential directories,
-project-local `.koder`, and dotenv files outside the owned workspace. They also
+Python audit checks reject accesses to the original Koder/shared-agent/credential
+directories, project-local `.koder` and `.agents`, and dotenv files outside the owned workspace. They also
 reject remote socket connections/DNS and direct native Keychain/UI helpers.
 Loopback connections remain available for controlled local fixtures. These are
 accidental-access checks for trusted tests, **not an OS sandbox**: arbitrary native

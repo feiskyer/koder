@@ -2517,7 +2517,13 @@ def test_fork_command_respects_main_agent_spawn_allowlist(tmp_path):
         agent_definition=coordinator,
         agent_definitions=SimpleNamespace(active_agents=[coordinator, worker, reviewer]),
     )
-    handler = HarnessInteractiveCommandHandler(agent_service=service)
+    handler = HarnessInteractiveCommandHandler(
+        agent_service=service,
+        cli_agents_json={
+            agent.agent_type: {"description": agent.when_to_use, "prompt": agent.system_prompt}
+            for agent in (coordinator, worker, reviewer)
+        },
+    )
 
     import koder_agent.harness.agents.service as agent_service_module
 

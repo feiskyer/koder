@@ -142,7 +142,8 @@ confirmation before editing permissions. `/statusline <description>` also uses
 `update-config`; no-argument shell-prompt import and `clear` remain local operations.
 
 Legacy `.koder/commands/*.md` files are loaded as explicit-only skills.
-Native skills win on name collisions; no user files are migrated or deleted.
+Primary skills win on name collisions; shared `.agents/skills` remain fallback-only.
+No user files are migrated or deleted.
 
 ## Built-in agents
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -22,6 +23,7 @@ from koder_agent.harness.paths import harness_home_dir
 from koder_agent.harness.plugins.context import get_plugin_root, normalize_plugin_root
 from koder_agent.harness.skills.bundled import get_bundled_skills
 from koder_agent.harness.skills.discovery import discover_skills_for_paths
+from koder_agent.utils.definition_files import definition_files
 
 from .compat import function_tool
 
@@ -359,7 +361,10 @@ class SkillLoader:
     ) -> Optional[Skill]:
         try:
             raw = skill_path.read_text(encoding="utf-8")
-        except OSError as exc:
+            # Resources belong to the real definition, including when SKILL.md
+            # itself (rather than just its directory) is a shared-file symlink.
+            base_dir = skill_path.resolve().parent
+        except (OSError, RuntimeError) as exc:
             logger.warning("Failed to read skill file %s: %s", skill_path, exc)
             return None
 
@@ -420,7 +425,6 @@ class SkillLoader:
         extra_meta = extra if extra else None
 
         body = body.lstrip("\n")
-        base_dir = skill_path.parent
         body = self._resolve_paths(body, base_dir)
         argument_hint_value = meta.get("argument-hint")
         if isinstance(argument_hint_value, list):
@@ -482,7 +486,7 @@ class SkillLoader:
             return []
 
         # Load SKILL.md files (standard skills format)
-        for skill_file in self.skills_dir.rglob("SKILL.md"):
+        for skill_file in definition_files(self.skills_dir, "SKILL.md"):
             skill = self.load_skill(skill_file, source=source, plugin_name=plugin_name)
             if not skill:
                 continue
@@ -537,8 +541,10 @@ class SkillLoader:
             self.discover_skills()
 
 
-def _bounded_find_koder_skills(root: Path, max_depth: int = 3) -> list[Path]:
-    """Walk up to *max_depth* levels below *root* looking for .koder/skills dirs.
+def _bounded_find_skills(
+    root: Path, max_depth: int = 3, *, config_dir: str = ".koder"
+) -> list[Path]:
+    """Walk up to *max_depth* levels below *root* looking for skill directories.
 
     This replaces an unbounded ``rglob(".koder/skills")`` which is prohibitively
     slow on large monorepos.
@@ -556,7 +562,7 @@ def _bounded_find_koder_skills(root: Path, max_depth: int = 3) -> list[Path]:
         for entry in entries:
             if not entry.is_dir():
                 continue
-            if entry.name == ".koder":
+            if entry.name == config_dir:
                 candidate = entry / "skills"
                 if candidate.is_dir():
                     results.append(candidate.resolve())
@@ -570,12 +576,12 @@ def _bounded_find_koder_skills(root: Path, max_depth: int = 3) -> list[Path]:
     return results
 
 
-def _project_skill_dirs(cwd: Path) -> list[Path]:
+def _project_skill_dirs(cwd: Path, *, config_dir: str = ".koder") -> list[Path]:
     dirs: list[Path] = []
     current = cwd.resolve()
     home = Path.home().resolve()
     while True:
-        candidate = current / ".koder" / "skills"
+        candidate = current / config_dir / "skills"
         if candidate.is_dir():
             dirs.append(candidate)
         if current == home or current.parent == current:
@@ -585,7 +591,7 @@ def _project_skill_dirs(cwd: Path) -> list[Path]:
         current = current.parent
 
     nested = sorted(
-        _bounded_find_koder_skills(cwd.resolve(), max_depth=3),
+        _bounded_find_skills(cwd.resolve(), max_depth=3, config_dir=config_dir),
         key=lambda path: (len(path.parts), str(path)),
     )
     for path in nested:
@@ -595,7 +601,7 @@ def _project_skill_dirs(cwd: Path) -> list[Path]:
     # Dynamically discover new skill directories from file paths
     try:
         known_dirs = {str(d) for d in dirs}
-        discovered = discover_skills_for_paths([str(cwd)], known_dirs)
+        discovered = discover_skills_for_paths([str(cwd)], known_dirs, config_dir=config_dir)
         for new_dir in discovered:
             if new_dir not in dirs:
                 dirs.append(new_dir)
@@ -650,10 +656,12 @@ def _plugin_skill_dirs(plugin_root: Path):
         yield dirs
 
 
-def _additional_skill_dirs(additional_dirs: list[Path]) -> list[Path]:
+def _additional_skill_dirs(
+    additional_dirs: list[Path], *, config_dir: str = ".koder"
+) -> list[Path]:
     dirs: list[Path] = []
     for directory in additional_dirs:
-        candidate = directory / ".koder" / "skills"
+        candidate = directory / config_dir / "skills"
         if candidate.is_dir():
             dirs.append(candidate.resolve())
     return dirs
@@ -764,6 +772,39 @@ def _merge_skill(merged: dict[str, Skill], skill: Skill) -> None:
     merged[skill.name] = skill
 
 
+def _shared_skill_dirs(
+    cwd: Path, additional_dirs: list[Path] | None = None
+) -> list[tuple[Path, str]]:
+    """Keep discovery and cache invalidation on the same .agents search roots."""
+    candidates = [
+        (Path.home() / ".agents" / "skills", "user"),
+        *((path, "project") for path in _project_skill_dirs(cwd, config_dir=".agents")),
+        *(
+            (path, "additional")
+            for path in _additional_skill_dirs(additional_dirs or [], config_dir=".agents")
+        ),
+    ]
+    seen: set[Path] = set()
+    result: list[tuple[Path, str]] = []
+    for path, source in candidates:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            result.append((path, source))
+    return result
+
+
+def discover_shared_skills(
+    cwd: str | Path, *, additional_dirs: list[Path] | None = None
+) -> dict[str, Skill]:
+    """Shared .agents skills; callers retain existing Koder definitions on collisions."""
+    merged: dict[str, Skill] = {}
+    for directory, source in _shared_skill_dirs(Path(cwd), additional_dirs):
+        for skill in SkillLoader(directory).discover_skills(source=source):
+            _merge_skill(merged, skill)
+    return merged
+
+
 def discover_merged_skills(
     *,
     cwd: str | Path | None = None,
@@ -820,6 +861,11 @@ def discover_merged_skills(
             ):
                 _merge_skill(merged, skill)
 
+    for name, skill in discover_shared_skills(
+        current_cwd, additional_dirs=resolved_additional_dirs
+    ).items():
+        merged.setdefault(name, skill)
+
     return merged
 
 
@@ -832,7 +878,7 @@ _merged_skills_key: Optional[tuple] = None
 _merged_skills_lock = threading.RLock()
 
 
-def _skill_dir_signature(path: Path) -> tuple[tuple[str, int, int, int, int, int], ...]:
+def _skill_dir_signature(path: Path) -> tuple[tuple[str, str, int, int, int, int, int], ...]:
     """Track every discoverable skill's path, identity and filesystem version.
 
     A directory-wide maximum timestamp misses changes to other files, including
@@ -840,15 +886,21 @@ def _skill_dir_signature(path: Path) -> tuple[tuple[str, int, int, int, int, int
     bodies or nested reference files on every cache lookup.
     """
     entries = []
-    candidates = set(path.rglob("SKILL.md")) | set(path.glob("*.md"))
+    candidates = set(definition_files(path, "SKILL.md")) | set(path.glob("*.md"))
     for skill_file in sorted(candidates):
         try:
             version = skill_file.stat()
-        except FileNotFoundError:
-            continue  # A removed file must disappear from the signature.
+            resolved = str(skill_file.resolve())
+        except OSError as exc:
+            if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                continue  # Missing or cyclic links cannot retain cached instructions.
+            raise
+        except RuntimeError:
+            continue  # Path.resolve reports symlink loops this way on Python 3.11.
         entries.append(
             (
                 skill_file.relative_to(path).as_posix(),
+                resolved,
                 version.st_dev,
                 version.st_ino,
                 version.st_size,
@@ -882,6 +934,9 @@ def _compute_merged_skills_cache_key(
     scanned_dirs.extend(_project_skill_dirs(Path(cwd)))
     scanned_dirs.extend(Path(p) for p in additional)
     scanned_dirs.extend(_additional_skill_dirs([Path(p) for p in additional]))
+    scanned_dirs.extend(
+        path for path, _source in _shared_skill_dirs(Path(cwd), [Path(p) for p in additional])
+    )
 
     # Record each scanned directory, keyed by resolved path so duplicates
     # collapse and ordering is stable.

@@ -517,10 +517,16 @@ Skills provide specialized knowledge and guidance that Koder can load on-demand.
 
 ### Directory Structure
 
-Skills are loaded from two locations (project skills take priority):
+Primary personal/project skills come from these locations (project skills take priority):
 
 1. **Project skills**: `.koder/skills/` in your current directory
 2. **User skills**: `~/.koder/skills/` for personal skills
+
+After the existing sources, Koder also searches `~/.agents/skills/` and
+project `.agents/skills/`. These fallback skills never replace an existing
+definition; project `.agents` skills override global `.agents` skills.
+Files and directories may be symlinks. See [discovery and instruction context](extensions.md)
+for boundaries, caching, and the ordered AGENTS.md context files.
 
 Each skill lives in its own directory with a `SKILL.md` file:
 

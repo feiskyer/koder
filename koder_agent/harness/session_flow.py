@@ -69,6 +69,7 @@ class _SchedulerBuilder:
     wire_approver: Callable[[Any], None] | None = None
     agent_service: Any = None
     initial_queue_factory: Callable[[str], Any] | None = None
+    load_project_context: bool = False
 
     def build(self, session_id: str, *, target: "_SessionSwitchTarget | None" = None):
         if target is None:
@@ -191,6 +192,7 @@ class _SchedulerState:
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("Scheduler state is closed")
+            prompt, kwargs = await self._with_initial_context(prompt, kwargs)
             if (
                 self.ui_stream_factory is not None
                 and "streaming_ui" not in kwargs
@@ -230,7 +232,37 @@ class _SchedulerState:
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("Scheduler state is closed")
+            prompt, kwargs = await self._with_initial_context(prompt, kwargs)
             return await self._scheduler.handle_stream_json(prompt, **kwargs)
+
+    async def _with_initial_context(self, prompt: str, kwargs: dict) -> tuple[str, dict]:
+        """Seed each actual empty session, after admission selects its owning cwd."""
+        if not getattr(self.builder, "load_project_context", False):
+            return prompt, kwargs
+        if await self._scheduler.session.get_items():
+            return prompt, kwargs
+        context = await load_context()
+        if not context:
+            return prompt, kwargs
+        prefix = f"Context:\n{context}\n\nUser request: "
+        multimodal = kwargs.get("multimodal_input")
+        if isinstance(multimodal, list):
+            items = list(multimodal)
+            for index, item in enumerate(items):
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = item.get("content")
+                    if isinstance(content, list):
+                        content = [{"type": "input_text", "text": prefix}, *content]
+                    elif isinstance(content, str):
+                        content = prefix + content
+                    else:
+                        continue
+                    items[index] = {**item, "content": content}
+                    break
+            else:
+                items.insert(0, {"role": "user", "content": prefix})
+            kwargs = {**kwargs, "multimodal_input": items}
+        return prefix + prompt, kwargs
 
     async def handle(self, prompt: str, **kwargs) -> str:
         """Scheduler-compatible entry point for interactive command producers."""
@@ -1231,27 +1263,9 @@ async def _resolve_resume_value(candidate: str) -> Optional[str]:
 
 
 async def load_context() -> str:
-    context_info = [f"Working directory: {os.getcwd()}"]
-    agents_md_path = Path(os.getcwd()) / "AGENTS.md"
-    if agents_md_path.exists():
-        try:
-            agents_content = agents_md_path.read_text("utf-8", errors="ignore")
-            hook_result = dispatch_command_hooks(
-                cwd=Path.cwd(),
-                event_name="InstructionsLoaded",
-                match_value="session_start",
-                payload={
-                    "event": "InstructionsLoaded",
-                    "reason": "session_start",
-                    "file_path": str(agents_md_path.resolve()),
-                },
-            )
-            update_watch_paths(hook_result.watch_paths)
-            if not hook_result.blocked:
-                context_info.append(f"AGENTS.md content:\n{agents_content}")
-        except Exception as exc:  # pragma: no cover - defensive runtime guard
-            context_info.append(f"Error reading AGENTS.md: {exc}")
-    return "\n\n".join(context_info)
+    from koder_agent.harness.instructions import load_instruction_context
+
+    return await run_sync_owned(load_instruction_context, Path.cwd())
 
 
 def _read_piped_stdin() -> Optional[str]:
@@ -1869,8 +1883,6 @@ async def run_harness_session_flow(
 
         return await handle_mcp_subcommand(args)
 
-    context = "" if bare_mode else await load_context()
-
     from koder_agent.ui.selection import RendererMode, resolve_renderer
 
     # The interactive TUI collapses setup recommendations into its startup
@@ -1996,6 +2008,7 @@ async def run_harness_session_flow(
         cli_agents_json=cli_agents_json,
         wire_approver=_wire_interactive_approver,
         agent_service=app_agent_service,
+        load_project_context=not bare_mode,
     )
     scheduler_state = _SchedulerState.create(scheduler_builder, args.session)
     scheduler = scheduler_state.scheduler
@@ -2168,7 +2181,12 @@ async def run_harness_session_flow(
         )
 
         async def _run_explicit_agent(agent_name: str, agent_prompt: str) -> str:
-            agent = resolve_agent_definition(agent_name, scheduler_state.agent_definitions)
+            definitions = get_agent_definitions(
+                cwd=Path.cwd(),
+                plugin_root=effective_plugin_root,
+                cli_agents_json=cli_agents_json,
+            )
+            agent = resolve_agent_definition(agent_name, definitions)
             if agent is None:
                 return f"Unknown agent mention: {agent_name}"
             if agent.background:
@@ -2400,8 +2418,6 @@ async def run_harness_session_flow(
                 await command_handler.handle_slash_input(initial_agent_prompt, scheduler_state)
             else:
                 seeded_prompt = initial_agent_prompt
-                if context:
-                    seeded_prompt = f"Context:\n{context}\n\nUser request: {seeded_prompt}"
                 await scheduler_state.dispatch_handle(
                     seeded_prompt,
                     render_output=getattr(args, "output_format", "text") == "text",
@@ -2521,8 +2537,6 @@ async def run_harness_session_flow(
             else:
                 if json_schema is not None:
                     prompt = _augment_prompt_for_json_schema(prompt, json_schema)
-                if context:
-                    prompt = f"Context:\n{context}\n\nUser request: {prompt}"
                 poll_file_change_hooks(Path.cwd())
                 submit_result = dispatch_command_hooks(
                     cwd=Path.cwd(),

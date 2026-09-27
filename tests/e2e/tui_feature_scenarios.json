@@ -16264,6 +16264,159 @@
         }
       ]
     },
+    "shared-definition-paths": {
+      "validation_level": "acceptance",
+      "purpose": "Load shared and linked definitions, verify first-user context placement, and exercise precedence and retargeting.",
+      "env": {
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-shared-paths-key"
+      },
+      "fake_openai": {
+        "port": 0,
+        "scenario": "streaming_tool_queue",
+        "response": "shared-paths-model-ok",
+        "log_file": "$HOME/shared-paths.log",
+        "ready_file": "$HOME/shared-paths.ready"
+      },
+      "acceptance_criteria": [
+        "file, root-directory and nested-directory symlinks expose shared skills without cycling",
+        "existing Koder skills win over global and project shared names",
+        "AGENTS files enter the first user request in the declared order and never enter system instructions",
+        "later requests and resumed history do not repeat the instruction context",
+        "retargeting a skill link changes its invoked body",
+        "headless stream-json preserves explicit system override and append flags"
+      ],
+      "acceptance_artifacts": ["wire log and correlated read results", "linked definition files", "headless JSONL", "terminal captures"],
+      "turns": [
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" setup",
+          "expect_all": ["shared-paths-setup-ok"]
+        },
+        {
+          "send": "/model gpt-4.1",
+          "expect_all": ["agent_reloaded: True"]
+        },
+        {
+          "send": "/skills",
+          "expect_all": ["[user] shared-global", "[project] shared-project", "[project] path-priority"]
+        },
+        {
+          "send": "SHARED_FIRST_REQUEST inspect sample.txt",
+          "expect_all": ["shared-paths-model-ok"],
+          "timeout": 45
+        },
+        {
+          "send": "SHARED_SECOND_REQUEST continue briefly",
+          "expect_all": ["shared-paths-model-ok"],
+          "timeout": 45
+        },
+        {
+          "send": "/path-priority check",
+          "expect_all": ["shared-paths-model-ok"],
+          "timeout": 45
+        },
+        {
+          "send": "/shared-project before",
+          "expect_all": ["shared-paths-model-ok"],
+          "timeout": 45
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" retarget",
+          "expect_all": ["shared-paths-retarget-ok"]
+        },
+        {
+          "send": "/shared-project after",
+          "expect_all": ["shared-paths-model-ok"],
+          "timeout": 45
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync koder --session shared-headless --system-prompt SYS_OVERRIDE --append-system-prompt SYS_APPEND --output-format stream-json --verbose -p HEADLESS_SHARED_REQUEST > \"$HOME/headless-shared.jsonl\" && uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync koder --resume shared-headless -p RESUMED_SHARED_REQUEST",
+          "expect_all": ["shared-paths-model-ok"],
+          "timeout": 60
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" check --log \"$HOME/shared-paths.log\"",
+          "expect_all": ["shared-paths-wire-ok"]
+        }
+      ],
+      "post_assertions": [
+        {"file_contains": ["$HOME/shared-paths.log", ["SHARED_BODY_ONE", "SHARED_BODY_TWO", "KODER_WINNER_BODY", "\"type\": \"function_call_output\""]]},
+        {"file_contains": ["$HOME/headless-shared.jsonl", ["\"type\": \"result\"", "shared-paths-model-ok"]]},
+        {"file_contains": ["$REPO/.agents/AGENTS.md", "PROJECT_AGENTS_MARKER"]}
+      ]
+    },
+    "linked-agent-definition": {
+      "validation_level": "acceptance",
+      "purpose": "Inspect and run an agent reached through a linked nested definition directory.",
+      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-linked-agent-key"},
+      "fake_openai": {
+        "port": 0, "scenario": "streaming_tool_queue", "response": "linked-agent-model-ok",
+        "log_file": "$HOME/linked-agent.log", "ready_file": "$HOME/linked-agent.ready"
+      },
+      "acceptance_criteria": [
+        "the linked project agent is discoverable and reports its actual entry path",
+        "the real child request contains its definition prompt and restricted tool set",
+        "isolated children retain task isolation rather than inheriting main-session context"
+      ],
+      "acceptance_artifacts": ["agent definition path", "completed agent record", "child wire log"],
+      "turns": [
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" setup",
+          "expect_all": ["shared-paths-setup-ok"]
+        },
+        {
+          "send": "/agents show shared-linked",
+          "expect_all": ["agents: shared-linked", "shared-library/linked.md", "LINKED_AGENT_PROMPT"]
+        },
+        {
+          "send": "/fork shared-linked LINKED_AGENT_REQUEST inspect sample.txt",
+          "expect_all": ["fork: launched background subagent", "agent_type: shared-linked"]
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" check-agent --log \"$HOME/linked-agent.log\"",
+          "expect_all": ["shared-paths-agent-ok"],
+          "timeout": 30
+        }
+      ],
+      "post_assertions": [
+        {"file_glob_contains": ["$HOME/.koder/agents/agent-*.json", ["\"profile\": \"shared-linked\"", "\"state\": \"completed\""]]},
+        {"file_contains": ["$HOME/linked-agent.log", ["LINKED_AGENT_PROMPT", "\"type\": \"function_call_output\""]]}
+      ]
+    },
+    "shared-context-bare": {
+      "validation_level": "acceptance",
+      "purpose": "Keep bare mode free of automatic shared instructions and skill discovery.",
+      "cli_args": ["--bare"],
+      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-bare-shared-key"},
+      "fake_openai": {
+        "port": 0, "scenario": "streaming_tool_queue", "response": "bare-shared-model-ok",
+        "log_file": "$HOME/bare-shared.log", "ready_file": "$HOME/bare-shared.ready"
+      },
+      "acceptance_criteria": [
+        "shared linked files may exist without being auto-injected in bare mode",
+        "the actual user and system request fields contain none of their instruction bodies"
+      ],
+      "acceptance_artifacts": ["linked fixtures", "bare request log", "terminal captures"],
+      "turns": [
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" setup",
+          "expect_all": ["shared-paths-setup-ok"]
+        },
+        {
+          "send": "BARE_SHARED_REQUEST inspect sample.txt",
+          "expect_all": ["bare-shared-model-ok"],
+          "timeout": 45
+        },
+        {
+          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" check-bare --log \"$HOME/bare-shared.log\"",
+          "expect_all": ["shared-paths-bare-ok"]
+        }
+      ],
+      "post_assertions": [
+        {"file_not_contains": ["$HOME/bare-shared.log", "GLOBAL_KODER_MARKER"]},
+        {"file_not_contains": ["$HOME/bare-shared.log", "GLOBAL_AGENTS_MARKER"]}
+      ]
+    },
     "builtin-catalog-cleanup": {
       "validation_level": "acceptance",
       "purpose": "Inspect the reduced catalogs and preserve inert companion data across an unrelated setting update.",

@@ -6,12 +6,27 @@ Koder can be extended with skills, plugins, MCP servers, session channels, and M
 
 Skills are local instruction bundles loaded with progressive disclosure. At startup Koder loads skill names and descriptions; full content is loaded only when the skill is invoked or selected by the agent.
 
-Skill search order:
+Primary skill sources:
 
-1. `.koder/skills/` in the current project
-2. `~/.koder/skills/`
-3. Installed plugins
-4. Bundled runtime skills
+- `.koder/skills/` in the current project
+- `~/.koder/skills/`
+- Installed plugins
+- Bundled runtime skills
+
+Koder also searches `~/.agents/skills/` and project `.agents/skills/` as
+fallback sources. Existing sources, including configured directories, plugins
+and legacy `.koder/commands/`, win on name collisions. Within the fallback
+sources, project skills override global skills. Project discovery uses the
+same repository/home boundary and bounded nested search as `.koder/skills/`;
+additional workspace directories can also contain `.agents/skills/`.
+
+Skill files and directories may be symlinks, including nested linked skill
+collections. Discovery avoids directory-link cycles and skips dangling links.
+The model-side cache tracks resolved targets as well as file identity, so
+retargeting a link refreshes its instructions and relative reference paths.
+Agent definitions in existing agent directories support linked files and
+directories too. This does not relax plugin installation/snapshot rules or
+project MCP's executable-source approval requirements.
 
 Create a project skill:
 
@@ -46,7 +61,7 @@ through the configured model and normal tool permissions; it is not a prompt pre
 Legacy `~/.koder/commands/*.md` and `.koder/commands/*.md` files remain supported
 as explicit-only skills. They share argument expansion and tool-policy
 enforcement with native skills. Project command files override user command
-files; native skills take precedence over legacy commands with the same name.
+files; primary skills take precedence over legacy commands with the same name.
 No user files are moved or rewritten during discovery.
 
 Subsequent `get_skill` calls refresh the merged cache when discovered skill files
@@ -61,6 +76,30 @@ activated in an ongoing invocation. Later invocations load the current policy.
 The `paths` frontmatter field is retained as metadata; the runtime does not
 currently use it to automatically load a skill or activate its hooks or tool
 restrictions. Explicit/model-selected skill loading remains the activation path.
+
+## Project Instruction Context
+
+For a session without history, Koder prepends the working directory and
+available instruction files to the first model-facing user request as
+`Context: ... User request: ...`. They are not appended to the system prompt.
+The existing working-directory `AGENTS.md` remains first, followed by:
+
+1. `~/.koder/AGENTS.md`
+2. `~/.agents/AGENTS.md`
+3. `.koder/AGENTS.md`
+4. `.agents/AGENTS.md`
+
+Missing files are skipped. File and directory symlinks are followed; aliases
+of the same real file are included only once. Every successfully read source
+passes through `InstructionsLoaded`, and a blocking hook excludes that source.
+Read errors are identified in the context rather than silently presented as
+loaded instructions.
+
+The same first-request path covers interactive chat, inline slash skills,
+print mode, stream-json and image input. Existing session history is not
+prefixed again; a fresh session reads the current project's files. `--bare`
+skips automatic instruction loading. Instructions are not reread on every
+ordinary turn.
 
 ## Verifier Skills
 

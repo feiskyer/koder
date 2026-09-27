@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import logging
-import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -40,20 +39,9 @@ async def load_context() -> str:
     Returns:
         str: The loaded context information.
     """
-    context_info = []
-    current_dir = os.getcwd()
-    context_info.append(f"Working directory: {current_dir}")
-    koder_md_path = Path(current_dir) / "AGENTS.md"
-    if koder_md_path.exists():
-        try:
-            from .utils.prompts import resolve_includes
+    from .harness.instructions import load_instruction_context
 
-            koder_content = koder_md_path.read_text("utf-8", errors="ignore")
-            koder_content = resolve_includes(koder_content, base_dir=koder_md_path.parent)
-            context_info.append(f"AGENTS.md content:\n{koder_content}")
-        except Exception as e:
-            context_info.append(f"Error reading AGENTS.md: {e}")
-    return "\n\n".join(context_info)
+    return load_instruction_context(Path.cwd(), expand_includes=True, instruction_hooks=False)
 
 
 def create_mcp_subparsers(subparsers):
