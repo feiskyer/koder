@@ -8,6 +8,8 @@ import time
 import uuid
 from pathlib import Path
 
+from tests.e2e.tmux_prompt import prompt_ready, uv_env_prefix
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 UV = shutil.which("uv") or "uv"
 
@@ -38,7 +40,7 @@ def _wait_for_prompt(session: str, *, timeout: float = 20.0) -> str:
     while time.time() < deadline:
         last_output = _capture(session)
         trailing_lines = "\n".join(last_output.splitlines()[-8:])
-        if "⚡ Koder" in trailing_lines and "│>" in trailing_lines:
+        if prompt_ready(trailing_lines):
             return last_output
         time.sleep(0.5)
     return last_output
@@ -76,7 +78,7 @@ def test_tmux_pr_comments_uses_local_gh_backed_markdown_contract(tmp_path):
             shlex.quote(str(PROJECT_ROOT)),
             "&&",
             "PATH=" + shlex.quote(f"{fake_bin}:{os.environ.get('PATH', '')}"),
-            "HOME=" + shlex.quote(str(home)),
+            uv_env_prefix(home),
             "PYTHONPATH=" + shlex.quote(str(PROJECT_ROOT)),
             "KODER_MODEL=gpt-4.1",
             shlex.quote(UV),

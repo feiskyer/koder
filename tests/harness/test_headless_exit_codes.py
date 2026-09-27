@@ -1,7 +1,7 @@
 """Automation must not receive successful exit codes for failed work."""
 
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -199,3 +199,87 @@ async def test_failed_session_switch_is_not_json_success(monkeypatch, capsys, mo
     payload = json.loads(capsys.readouterr().out)
     assert payload["result"] == "cannot restore"
     assert payload["is_error"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["json", "stream-json", "verbose-stream-json"])
+async def test_startup_notices_use_stderr_without_polluting_json(monkeypatch, capsys, mode):
+    from types import SimpleNamespace
+
+    import koder_agent.harness.onboarding as onboarding
+
+    monkeypatch.setattr(
+        onboarding,
+        "check_onboarding_state",
+        lambda *_args, **_kwargs: SimpleNamespace(completed=False),
+    )
+    monkeypatch.setattr(
+        onboarding, "get_onboarding_steps", lambda _state: ["Synthetic setup notice"]
+    )
+    hooks = Mock(wraps=session_flow.dispatch_command_hooks)
+    monkeypatch.setattr(session_flow, "dispatch_command_hooks", hooks)
+    _set_turn_result(monkeypatch, status="success", response="headless answer")
+    output_format = "stream-json" if mode == "verbose-stream-json" else mode
+    argv = ["--output-format", output_format, "--print", "request"]
+    if mode == "verbose-stream-json":
+        argv.append("--verbose")
+
+    assert await session_flow.run_harness_session_flow(first_arg=None, argv=argv) == 0
+
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["result"] == "headless answer"
+    assert "Synthetic setup notice" in captured.err
+    assert sum(call.kwargs["event_name"] == "Setup" for call in hooks.call_args_list) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["json", "stream-json"])
+async def test_early_json_argument_error_is_a_stderr_diagnostic(capsys, mode):
+    code = await session_flow.run_harness_session_flow(
+        first_arg=None,
+        argv=["--output-format", mode, "--agents", "{", "--print", "request"],
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    assert "Invalid --agents JSON" in captured.err
+
+
+@pytest.mark.asyncio
+async def test_verbose_json_provider_failure_finishes_protocol_after_partial_event(
+    monkeypatch, capsys
+):
+    async def failing_stream(_self, _prompt, *, on_event, **_kwargs):
+        on_event({"type": "stream_event", "event": {"text": "partial fixture"}})
+        raise RuntimeError("synthetic provider failed")
+
+    monkeypatch.setattr(_FakeScheduler, "handle_stream_json", failing_stream, raising=False)
+    code = await session_flow.run_harness_session_flow(
+        first_arg=None,
+        argv=["--bare", "--output-format", "stream-json", "--verbose", "--print", "request"],
+    )
+
+    assert code == 1
+    payloads = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [item["type"] for item in payloads] == ["stream_event", "error", "result"]
+    assert payloads[0]["event"]["text"] == "partial fixture"
+    assert "synthetic provider failed" in payloads[1]["error"]
+    assert payloads[2]["is_error"] is True and payloads[2]["exit_code"] == 1
+    assert _FakeScheduler.instances[-1].cleanup_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_verbose_json_broken_writer_does_not_attempt_error_output(monkeypatch):
+    async def stream(_self, _prompt, *, on_event, **_kwargs):
+        on_event({"type": "stream_event"})
+
+    write = Mock(side_effect=BrokenPipeError("fixture pipe closed"))
+    monkeypatch.setattr(session_flow, "_write_json_line", write)
+    monkeypatch.setattr(_FakeScheduler, "handle_stream_json", stream, raising=False)
+    with pytest.raises(BrokenPipeError):
+        await session_flow.run_harness_session_flow(
+            first_arg=None,
+            argv=["--bare", "--output-format", "stream-json", "--verbose", "--print", "request"],
+        )
+    write.assert_called_once()
+    assert _FakeScheduler.instances[-1].cleanup_calls == 1

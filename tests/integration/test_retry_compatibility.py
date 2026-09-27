@@ -81,8 +81,18 @@ def test_retry_imports_need_no_deprecated_api_or_global_patch(
     source = textwrap.dedent(f"""\
         import asyncio
         import inspect
+        import sys
         import warnings
 
+        if {remove_legacy_api!r} and sys.version_info < (3, 13):
+            # The installed SDK's Starlette branch intentionally imports the
+            # still-supported asyncio API on older Python. Load external
+            # dependencies normally before simulating its future removal;
+            # Koder's retry consumers must still be genuinely cold imports.
+            import agents
+            import litellm
+        assert "koder_agent.agentic.agent" not in sys.modules
+        assert "koder_agent.utils.client" not in sys.modules
         if {remove_legacy_api!r} and hasattr(asyncio, "iscoroutinefunction"):
             del asyncio.iscoroutinefunction
         original = getattr(asyncio, "iscoroutinefunction", None)

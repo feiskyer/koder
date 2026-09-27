@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from agents import Agent, RunContextWrapper, RunHooks, Tool
@@ -39,6 +40,7 @@ class ApprovalHooks(RunHooks):
         self,
         wrapped_hooks: RunHooks,
         permission_service: PermissionService | None = None,
+        tool_call_journal: Callable[[str, str, str], Awaitable[None]] | None = None,
     ):
         """Initialize approval hooks.
 
@@ -47,9 +49,13 @@ class ApprovalHooks(RunHooks):
             permission_service: Optional permission service for tool-level checks.
                 When provided, tool calls are evaluated against the active
                 permission mode before execution.
+            tool_call_journal: Optional ``(call_id, name, arguments)`` recorder
+                awaited for each admitted call before it executes, so an
+                interrupted process leaves a stored, non-replayed trace.
         """
         self.wrapped_hooks = wrapped_hooks
         self._permission_service = permission_service
+        self._tool_call_journal = tool_call_journal
         # Tracks whether the previous agent completion was blocked by a Stop
         # hook. Initialized here (and reset in on_agent_start) so a one-time
         # block cannot permanently wedge the scheduler for its entire lifetime.
@@ -139,6 +145,17 @@ class ApprovalHooks(RunHooks):
                 # log and allow so the existing interactive approval flow
                 # (if any) still works.
                 logger.info("Tool %s requires approval: %s", tool.name, result.reason)
+
+        call_id = getattr(context, "tool_call_id", None)
+        if self._tool_call_journal is not None and isinstance(call_id, str) and call_id:
+            arguments = getattr(context, "tool_arguments", None)
+            try:
+                await self._tool_call_journal(
+                    call_id, tool.name, arguments if isinstance(arguments, str) else "{}"
+                )
+            except Exception:
+                # Journalling is best-effort evidence; never block the tool.
+                logger.debug("Failed to journal started tool call %s", call_id, exc_info=True)
 
         if self.wrapped_hooks:
             await self.wrapped_hooks.on_tool_start(context, agent, tool)

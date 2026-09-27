@@ -1,4 +1,4 @@
-"""Provider-backed voice dictation services."""
+"""Import-light voice controls with provider dependencies resolved on use."""
 
 from __future__ import annotations
 
@@ -10,16 +10,9 @@ import logging
 import os
 import wave
 from dataclasses import dataclass
+from importlib import import_module as _import_module
 from typing import Callable, Optional
 from urllib.parse import urlsplit, urlunsplit
-
-import httpx
-from openai import AsyncAzureOpenAI, AsyncOpenAI
-
-from koder_agent.auth.client_integration import get_provider_auth_info
-from koder_agent.config import get_config
-from koder_agent.harness.voice.keyterms import get_all_keyterms
-from koder_agent.utils.client import get_provider_api_env_var
 
 SUPPORTED_VOICE_PROVIDERS = {"openai", "chatgpt", "google", "gemini", "azure"}
 DOUBLE_SPACE_WINDOW_SECONDS = 0.35
@@ -29,6 +22,41 @@ TRANSCRIPTION_PROMPT = (
     "Generate a transcript of the spoken audio. Return only the spoken words as plain text."
 )
 logger = logging.getLogger(__name__)
+
+# Keep the original module symbols available to callers and test patches, but
+# do not initialize SDKs, auth, configuration, or project scanning just to
+# construct the editor's idle controller.
+_DEPENDENCIES = {
+    "AsyncAzureOpenAI": ("openai", "AsyncAzureOpenAI"),
+    "AsyncOpenAI": ("openai", "AsyncOpenAI"),
+    "get_provider_auth_info": ("koder_agent.auth.client_integration", "get_provider_auth_info"),
+    "get_config": ("koder_agent.config", "get_config"),
+    "get_all_keyterms": ("koder_agent.harness.voice.keyterms", "get_all_keyterms"),
+    "get_provider_api_env_var": ("koder_agent.utils.client", "get_provider_api_env_var"),
+    "httpx": ("httpx", None),
+}
+
+
+def _dependency(name: str):
+    # LOAD_GLOBAL does not call a module's __getattr__. Operation code must use
+    # this accessor explicitly, including when a caller has patched the symbol.
+    if name in globals():
+        return globals()[name]
+    module_name, attribute = _DEPENDENCIES[name]
+    module = _import_module(module_name)
+    value = getattr(module, attribute) if attribute is not None else module
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str):
+    if name not in _DEPENDENCIES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _dependency(name)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_DEPENDENCIES))
 
 
 class VoiceDictationError(RuntimeError):
@@ -102,9 +130,9 @@ def _extract_gemini_text(payload: dict) -> str:
 
 
 def resolve_voice_credentials(provider: str) -> tuple[str, dict[str, str], Optional[str]]:
-    api_key, extra_headers, _ = get_provider_auth_info(provider)
+    api_key, extra_headers, _ = _dependency("get_provider_auth_info")(provider)
     headers = dict(extra_headers or {})
-    config = get_config()
+    config = _dependency("get_config")()
 
     if config.voice.api_key:
         return config.voice.api_key, headers, _resolve_provider_base_url(provider, config)
@@ -113,7 +141,7 @@ def resolve_voice_credentials(provider: str) -> tuple[str, dict[str, str], Optio
         return api_key, headers, _resolve_provider_base_url(provider, config)
 
     provider_lower = provider.lower()
-    family_env_vars = [get_provider_api_env_var(provider_lower)]
+    family_env_vars = [_dependency("get_provider_api_env_var")(provider_lower)]
     if provider_lower in {"chatgpt", "openai"}:
         family_env_vars.append("OPENAI_API_KEY")
     if provider_lower == "azure":
@@ -287,17 +315,17 @@ class ProviderVoiceTranscriber:
 
     async def _transcribe_openai_family(self, audio_bytes: bytes, provider: str) -> str:
         api_key, headers, base_url = resolve_voice_credentials(provider)
-        config = get_config()
+        config = _dependency("get_config")()
         if provider == "azure":
             azure_endpoint, api_version = _resolve_azure_endpoint_and_api_version(config)
-            client = AsyncAzureOpenAI(
+            client = _dependency("AsyncAzureOpenAI")(
                 api_key=api_key,
                 azure_endpoint=azure_endpoint,
                 api_version=api_version,
                 default_headers=headers or None,
             )
         else:
-            client = AsyncOpenAI(
+            client = _dependency("AsyncOpenAI")(
                 api_key=api_key,
                 base_url=base_url,
                 default_headers=headers or None,
@@ -309,7 +337,7 @@ class ProviderVoiceTranscriber:
         # Get keyterms for better technical vocabulary recognition
         try:
             cwd = os.getcwd()
-            keyterms = get_all_keyterms(cwd)
+            keyterms = _dependency("get_all_keyterms")(cwd)
             prompt_hint = ", ".join(keyterms[:50])  # Limit to first 50 terms
         except Exception:
             prompt_hint = None
@@ -342,7 +370,7 @@ class ProviderVoiceTranscriber:
         on_partial: Optional[Callable[[str], None]] = None,
     ) -> str:
         api_key, headers, base_url = resolve_voice_credentials(provider)
-        model = resolve_voice_model(get_config(), provider)
+        model = resolve_voice_model(_dependency("get_config")(), provider)
         payload = {
             "contents": [
                 {
@@ -377,7 +405,7 @@ class ProviderVoiceTranscriber:
             if text:
                 return text
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with _dependency("httpx").AsyncClient(timeout=60.0) as client:
             response = await client.post(
                 f"{url_base}:generateContent",
                 headers=request_headers,
@@ -400,7 +428,7 @@ class ProviderVoiceTranscriber:
         on_partial: Callable[[str], None],
     ) -> str:
         accumulated = ""
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with _dependency("httpx").AsyncClient(timeout=60.0) as client:
             async with client.stream(
                 "POST",
                 url,
@@ -541,3 +569,8 @@ class VoiceDictationController:
         if task is not None and not task.done():
             task.cancel()
         self._cancel_recorder(recorder)
+
+
+# An explicit wildcard import historically requested the dependency symbols too.
+# Preserve that surface without resolving them during an ordinary module import.
+__all__ = [name for name in globals() if not name.startswith("_")] + list(_DEPENDENCIES)

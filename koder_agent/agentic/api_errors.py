@@ -20,7 +20,7 @@ class ApiErrorCategory(Enum):
     UNKNOWN = "unknown"
 
 
-# Categories that should trigger retry
+# Retry eligibility only; the owning runtime decides whether replay is safe.
 _RETRYABLE = {
     ApiErrorCategory.RATE_LIMIT,
     ApiErrorCategory.OVERLOADED,
@@ -30,8 +30,8 @@ _RETRYABLE = {
 }
 
 _USER_MESSAGES = {
-    ApiErrorCategory.RATE_LIMIT: "Rate limit exceeded. Waiting before retrying...",
-    ApiErrorCategory.OVERLOADED: "API is overloaded (529). Waiting before retrying...",
+    ApiErrorCategory.RATE_LIMIT: "Rate limit exceeded.",
+    ApiErrorCategory.OVERLOADED: "API is overloaded (529).",
     ApiErrorCategory.AUTH: "Authentication failed. Check your API key (KODER_API_KEY or provider-specific key).",
     ApiErrorCategory.GITHUB_COPILOT_AUTH: (
         "GitHub Copilot authentication expired or failed. Run "
@@ -39,9 +39,9 @@ _USER_MESSAGES = {
         "then retry the Copilot model."
     ),
     ApiErrorCategory.CONTEXT_OVERFLOW: "Context window exceeded. Try /compact to reduce conversation size.",
-    ApiErrorCategory.TIMEOUT: "Request timed out. Retrying...",
+    ApiErrorCategory.TIMEOUT: "Request timed out.",
     ApiErrorCategory.CONNECTION: "Connection failed. Check your network and API endpoint.",
-    ApiErrorCategory.SERVER: "Server error. Retrying...",
+    ApiErrorCategory.SERVER: "Server error.",
     ApiErrorCategory.MODEL_NOT_FOUND: "Model not found. Check your KODER_MODEL setting. Use 'sonnet', 'opus', or 'haiku' for Claude models.",
     ApiErrorCategory.CONTENT_FILTER: "Request rejected by content filter.",
     ApiErrorCategory.UNKNOWN: "An unexpected error occurred.",
@@ -61,7 +61,7 @@ def classify_api_error(
     error: Exception,
     status_code: int | None = None,
 ) -> ClassifiedError:
-    """Classify an API error and return a user-friendly message."""
+    """Describe the failure; retry eligibility is not a scheduled-attempt receipt."""
     msg = str(error).lower()
 
     if "github_copilot" in msg and (

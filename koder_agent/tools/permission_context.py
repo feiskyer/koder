@@ -23,6 +23,7 @@ invocation). Enforcement only reads, so it is unaffected.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ from koder_agent.harness.permissions.tool_arguments import (
 from koder_agent.harness.sandbox.backend import SandboxExecutionRequirement
 
 if TYPE_CHECKING:
+    from koder_agent.core.queued_input import ApprovalBroker, ApprovalRequester
     from koder_agent.harness.permissions.results import PermissionEvaluationResult
     from koder_agent.harness.permissions.service import PermissionService
 
@@ -78,12 +80,16 @@ _ENFORCE_APPROVAL_ENV = "KODER_ENFORCE_TOOL_APPROVAL"
 #   * ``bool``            — True allow-once, False deny (legacy contract, still supported)
 #   * ``"deny"``          — deny the call
 #   * ``"allow"`` / ``"allow_once"`` — allow only this call
+#   * ``"session"`` / ``"allow_session"`` — allow this call AND record the same
+#     scope ``approval_rule_for`` previews as an in-memory rule for the session
+#     that was active when the request was shown (§13.2; never persisted).
 #   * ``"always"`` / ``"allow_always"`` — allow this call AND persist a generalized
 #     allow rule via ``PermissionService.add_approval_rule`` so equivalent calls
 #     are auto-approved in this and future sessions.
 Approver = Callable[[str, dict, "PermissionEvaluationResult"], Awaitable["bool | str"]]
 
 _ALLOW_ONCE_RESULTS = frozenset({True, "allow", "allow_once", "yes"})
+_ALLOW_SESSION_RESULTS = frozenset({"session", "allow_session"})
 _ALLOW_ALWAYS_RESULTS = frozenset({"always", "allow_always", "always_allow"})
 
 
@@ -157,7 +163,17 @@ def set_tool_permission_context(
 
 
 def reset_tool_permission_context(token: Token) -> None:
-    """Restore the previous permission context."""
+    """Restore the previous permission context.
+
+    Leaving a subagent scope retires its routing approver: requests the child
+    still has pending are denied and leave the shared queue.
+    """
+    current = _tool_permission_ctx.get()
+    if current is not None and isinstance(current.approver, RoutingApprover):
+        try:
+            current.approver.retire()
+        except Exception:
+            logger.debug("Failed to retire subagent approval requests", exc_info=True)
     try:
         _tool_permission_ctx.reset(token)
     except (ValueError, LookupError):
@@ -170,23 +186,103 @@ def get_tool_permission_context() -> Optional[ToolPermissionContext]:
     return _tool_permission_ctx.get()
 
 
+class RoutingApprover:
+    """A subagent's approver: forwards to the main session's managed queue (§13.3).
+
+    The requester identity is bound here, from the child's own spawn context,
+    and never read from the arguments of the call being approved. Requests
+    share the main session's single serialized broker queue. When the scope
+    ends (the child finished, failed or was cancelled) every request it still
+    has pending is denied and dropped; a late answer then matches no request.
+    """
+
+    def __init__(self, parent: Approver, broker: "ApprovalBroker", requester: "ApprovalRequester"):
+        self._parent = parent
+        self._broker = broker
+        self.requester = requester
+
+    async def __call__(self, tool_name: str, arguments: dict, decision) -> "bool | str":
+        return await self._parent(tool_name, arguments, decision, requester=self.requester)
+
+    async def approve_by_name(self, tool_name: str, decision) -> bool:
+        """Name-level approval (no arguments): only "once" can allow."""
+        try:
+            verdict = await self._parent(
+                tool_name, {}, decision, requester=self.requester, name_only=True
+            )
+        except Exception:
+            logger.debug("Name-level approver raised for %s", tool_name, exc_info=True)
+            return False
+        return verdict in _ALLOW_ONCE_RESULTS
+
+    def retire(self) -> None:
+        self._broker.deny_owned(self.requester.owner)
+
+
+def _subagent_channel(approver: Optional[Approver]):
+    """``(parent approver, managed broker)`` when children may route, else ``None``."""
+    if isinstance(approver, RoutingApprover):
+        approver = approver._parent
+    channel = getattr(approver, "subagent_channel", None)
+    if approver is None or not callable(channel):
+        return None
+    from koder_agent.core.queued_input import ApprovalBroker
+
+    try:
+        broker = channel()
+    except Exception:
+        return None
+    # Only a real broker is a channel: anything else (a mock, a coroutine,
+    # a truthy stand-in) keeps the child on the deny approver.
+    if asyncio.iscoroutine(broker):
+        broker.close()
+    return (approver, broker) if isinstance(broker, ApprovalBroker) else None
+
+
 def subagent_permission_scope(
     permission_service: "PermissionService | None" = None,
     deny_approver: Optional[Approver] = None,
+    *,
+    requester_label: str | None = None,
+    requester_id: str = "",
+    background: bool = False,
 ) -> Token:
-    """Set up a deny-only permission scope for a subagent run.
+    """Set up the permission scope for a subagent run.
 
     Resolves the effective service from the explicit argument or the inherited
-    context, pairs it with the given deny approver, and publishes it.  Returns
-    a token for :func:`reset_tool_permission_context`.
+    context. When the inherited approver has a managed approval channel (the
+    next renderer's host broker) and the caller names the child
+    (``requester_label``), the child gets a :class:`RoutingApprover`; otherwise
+    (headless, non-TTY, plain ``-p`` stdin prompts: D4) it keeps ``deny_approver``.
+    Returns a token for :func:`reset_tool_permission_context`, which also
+    retires the routing approver's pending requests.
     """
+    import uuid
+
     inherited = get_tool_permission_context()
     effective = (
         permission_service
         if permission_service is not None
         else (inherited.permission_service if inherited is not None else None)
     )
-    return set_tool_permission_context(effective, approver=deny_approver)
+    approver = deny_approver
+    route = _subagent_channel(inherited.approver if inherited is not None else None)
+    if route is not None and requester_label is not None and effective is not None:
+        from koder_agent.core.queued_input import ApprovalRequester
+
+        parent, broker = route
+        approver = RoutingApprover(
+            parent,
+            broker,
+            ApprovalRequester(
+                label=requester_label,
+                agent_id=requester_id,
+                background=background,
+                owner=uuid.uuid4().hex,
+                generation=broker.activation_generation,
+            ),
+        )
+    return set_tool_permission_context(effective, approver=approver)
 
 
 def _enforce_approval_when_unattended() -> bool:
@@ -327,11 +423,32 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
             if behavior == "deny":
                 return _deny(hook_decision.get("message") or decision.reason)
         if ctx.approver is not None:
+            # Bind the session the request is shown for before awaiting: a
+            # session answer applies to that session only, whatever happens
+            # while the prompt is pending.
+            from koder_agent.harness.permissions.rule_sources import (
+                current_permission_session_id,
+            )
+
+            request_session_id = current_permission_session_id()
             try:
                 verdict = await ctx.approver(tool_name, arguments, decision)
             except Exception:
                 logger.debug("Tool approver raised for %s", tool_name, exc_info=True)
                 verdict = False
+            if isinstance(verdict, str) and verdict in _ALLOW_SESSION_RESULTS:
+                # The rule is the very scope the prompt displayed (same
+                # derivation, same arguments); without a session or a scope
+                # this approves the call once and records nothing.
+                try:
+                    rule = ctx.permission_service.approval_rule_for(tool_name, arguments)
+                    if request_session_id and rule:
+                        ctx.permission_service.add_session_rule(request_session_id, tool_name, rule)
+                except Exception:
+                    logger.debug(
+                        "Failed to record session allow rule for %s", tool_name, exc_info=True
+                    )
+                return None
             if verdict in _ALLOW_ALWAYS_RESULTS:
                 # Persist a generalized allow rule so equivalent calls stop
                 # prompting (this session and future ones). Never let a
@@ -393,6 +510,21 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
     return None
 
 
+async def _ask_once_only(approver: Approver, tool_name: str, arguments: dict, decision):
+    """Ask an interactive approver for a one-off consent (no session/always choices)."""
+    from koder_agent.harness.permissions.interactive_approver import InteractiveApprover
+
+    if isinstance(approver, RoutingApprover):
+        parent = approver._parent
+        if isinstance(parent, InteractiveApprover):
+            return await parent(
+                tool_name, arguments, decision, requester=approver.requester, once_only=True
+            )
+    if isinstance(approver, InteractiveApprover):
+        return await approver(tool_name, arguments, decision, once_only=True)
+    return await approver(tool_name, arguments, decision)
+
+
 async def approve_sandbox_degradation(
     tool_name: str,
     arguments: dict,
@@ -441,8 +573,9 @@ async def approve_sandbox_degradation(
         if behavior == "deny":
             return False
     try:
-        verdict = await ctx.approver(tool_name, arguments, decision)
+        verdict = await _ask_once_only(ctx.approver, tool_name, arguments, decision)
     except Exception:
         logger.debug("Sandbox degradation approver raised for %s", tool_name, exc_info=True)
         return False
-    return verdict in (_ALLOW_ONCE_RESULTS | _ALLOW_ALWAYS_RESULTS)
+    # A degraded run is its own one-off consent: no answer records a rule here.
+    return verdict in (_ALLOW_ONCE_RESULTS | _ALLOW_SESSION_RESULTS | _ALLOW_ALWAYS_RESULTS)

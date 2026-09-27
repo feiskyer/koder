@@ -6,7 +6,9 @@ import asyncio
 import logging
 import math
 import weakref
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar, Token
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -17,6 +19,8 @@ from rich.panel import Panel
 from rich.text import Text
 
 from koder_agent.harness.execution_context import get_execution_cwd
+from koder_agent.ui.interactions import InputPort
+from koder_agent.ui.panels.approvals import choice_prompt, confirm_prompt
 from koder_agent.utils.async_tasks import await_owned_task
 
 logger = logging.getLogger(__name__)
@@ -44,10 +48,35 @@ class ElicitationHandler:
     task cancellation joins the active input reader before propagating.
     """
 
-    def __init__(self, console: Console | None = None) -> None:
+    def __init__(
+        self, console: Console | None = None, *, input_port: InputPort | None = None
+    ) -> None:
         self._console = console or Console()
+        self._input_port = input_port
+        self._retired = False
+        self._reader_override: ContextVar[Callable[..., Awaitable[str]] | None] = ContextVar(
+            "mcp_elicitation_reader", default=None
+        )
+
+    def bind_input_port(self, port: InputPort) -> None:
+        """Bind future calls; in-flight forms retain their entry-time binding."""
+        self._check_active()
+        if port is None:
+            raise TypeError("A bound input port cannot be cleared")
+        self._input_port = port
+
+    def _check_active(self) -> None:
+        if self._retired:
+            raise EOFError("Elicitation handler is retired")
+
+    def retire(self) -> None:
+        """Retire this callback identity without borrowing a replacement host."""
+        self._retired = True
 
     async def __call__(self, context: Any, params: ElicitRequestParams) -> ElicitResult:
+        # Hooks and lock acquisition may suspend; never borrow a newer binding
+        # halfway through a request or fall back when this captured port closes.
+        input_port = self._input_port
         source = "client"
         if not isinstance(params, ElicitRequestFormParams):
             result = ElicitResult(action="decline")
@@ -60,12 +89,14 @@ class ElicitationHandler:
                 result = await self._try_hook_auto_response(params)
                 if result is not None:
                     source = "hook"
-                elif not self._console.is_terminal:
+                elif self._retired or (input_port is None and not self._console.is_terminal):
                     result = ElicitResult(action="cancel")
                 else:
                     source = "user"
-                    async with _input_lock():
+                    async with self._form_input(input_port, context=self._form_context(params)):
+                        self._check_active()
                         result = await self._handle_form(params)
+                        self._check_active()
                 if result.action == "accept":
                     validator.validate(result.content if result.content is not None else {})
                 else:
@@ -80,7 +111,44 @@ class ElicitationHandler:
         await self._dispatch_result_hook(params, result, source)
         return result
 
-    async def _read_input(self, label: str, *, default: str = "") -> str:
+    @asynccontextmanager
+    async def _form_input(
+        self, port: InputPort | None, *, context: str = ""
+    ) -> AsyncIterator[None]:
+        if port is None:
+            async with _input_lock():
+                yield
+        else:
+            async with port.session("elicitation") as lease:
+
+                async def read(label: str, *, default: str = "", feedback: str = "") -> str:
+                    return await lease.read(
+                        label,
+                        default=default,
+                        context=f"{feedback}\n\n{context}" if feedback else context,
+                    )
+
+                token = self._reader_override.set(read)
+                try:
+                    yield
+                finally:
+                    self._reader_override.reset(token)
+
+    async def _read_input(self, label: str, *, default: str = "", feedback: str = "") -> str:
+        self._check_active()
+        reader = self._reader_override.get()
+        if reader is not None:
+            value = await reader(label, default=default, feedback=feedback)
+        elif self._input_port is not None:
+            # Even direct/private callers may not turn a retired port binding
+            # into an independent terminal reader.
+            raise EOFError("Bound input requires an active form session")
+        else:
+            value = await self._read_terminal_input(label, default=default)
+        self._check_active()
+        return value
+
+    async def _read_terminal_input(self, label: str, *, default: str = "") -> str:
         from prompt_toolkit import PromptSession
 
         prompt = PromptSession(
@@ -106,9 +174,16 @@ class ElicitationHandler:
                 await await_owned_task(task)
             raise
 
+    def _print(self, renderable: Any) -> None:
+        """Plain terminal output; a bound host shows the same in its context."""
+        if self._input_port is None:
+            self._console.print(renderable)
+
     async def _confirm(self, label: str, *, default: bool = True) -> bool:
+        feedback = ""
+        prompt = confirm_prompt(f"{label} [y/n]: ", question=label, default=default)
         while True:
-            raw = await self._read_input(f"{label} [y/n]: ", default="y" if default else "n")
+            raw = await self._read_input(prompt, default="y" if default else "n", feedback=feedback)
             choice = raw.strip().lower()
             if choice in {"y", "yes"}:
                 return True
@@ -116,7 +191,26 @@ class ElicitationHandler:
                 return False
             if not choice:
                 return default
-            self._console.print("Enter yes or no.")
+            feedback = "Enter yes or no."
+            self._print(feedback)
+
+    @staticmethod
+    def _form_context(params: ElicitRequestFormParams) -> str:
+        """A request-owned snapshot, including choices before any consent."""
+        schema = params.model_dump(by_alias=True)["requestedSchema"]
+        required = schema.get("required", [])
+        lines = ["MCP Server Request · Ctrl+O request details", params.message]
+        for name, field in schema.get("properties", {}).items():
+            lines.extend(("", name + (" * (required)" if name in required else "")))
+            for key in ("title", "description"):
+                if field.get(key):
+                    lines.append(str(field[key]))
+            lines.append(f"Type: {field.get('type', 'string')}")
+            if "default" in field:
+                lines.append(f"Default: {field['default']}")
+            for index, value in enumerate(field.get("enum", []), 1):
+                lines.append(f"  {index}. {value}")
+        return "\n".join(lines)
 
     async def _handle_form(self, params: ElicitRequestFormParams) -> ElicitResult:
         schema = params.model_dump(by_alias=True)["requestedSchema"]
@@ -124,9 +218,7 @@ class ElicitationHandler:
             raise ValueError("form must describe an object")
         properties = schema.get("properties", {})
         required_fields = schema.get("required", [])
-        self._console.print(
-            Panel(Text(params.message), title="MCP Server Request", border_style="cyan")
-        )
+        self._print(Panel(Text(params.message), title="MCP Server Request", border_style="cyan"))
         if not properties:
             return ElicitResult(action="accept" if await self._confirm("Accept?") else "decline")
 
@@ -152,9 +244,9 @@ class ElicitationHandler:
         description = schema.get("description")
         label = name + (f" ({description})" if description else "") + (" *" if required else "")
         if enum_values:
-            self._console.print(Text(label))
+            self._print(Text(label))
             for index, value in enumerate(enum_values, 1):
-                self._console.print(Text(f"  {index}. {value}"))
+                self._print(Text(f"  {index}. {value}"))
         elif field_type == "boolean":
             return await self._confirm(
                 label, default=bool(default) if default is not None else False
@@ -163,15 +255,24 @@ class ElicitationHandler:
         default_text = (
             ", ".join(default)
             if field_type == "array" and isinstance(default, list)
-            else str(default)
-            if default is not None
-            else ""
+            else (str(default) if default is not None else "")
         )
-        while True:
-            raw = await self._read_input(
-                f"{label}{' (comma-separated)' if field_type == 'array' else ''}: ",
-                default=default_text,
+        field_label = f"{label}{' (comma-separated)' if field_type == 'array' else ''}: "
+        if enum_values:
+            # The answer strings are exactly what the parsing below accepts:
+            # a string value matches itself, anything else answers by position.
+            field_label = choice_prompt(
+                field_label,
+                question=name + (" *" if required else ""),
+                choices=[
+                    (str(value), value if isinstance(value, str) else str(index))
+                    for index, value in enumerate(enum_values, 1)
+                ],
+                default_index=enum_values.index(default) if default in enum_values else 0,
             )
+        feedback = ""
+        while True:
+            raw = await self._read_input(field_label, default=default_text, feedback=feedback)
             if not raw:
                 raw = default_text
             if not raw and not required:
@@ -197,7 +298,8 @@ class ElicitationHandler:
                     return raw
             except (TypeError, ValueError):
                 pass
-            self._console.print("Enter a valid value for this field.")
+            feedback = "Enter a valid value for this field."
+            self._print(feedback)
 
     @staticmethod
     async def _dispatch_result_hook(
@@ -253,10 +355,45 @@ class ElicitationHandler:
 
 
 _handler: ElicitationHandler | None = None
+_scoped_handler: ContextVar[ElicitationHandler | None] = ContextVar(
+    "mcp_elicitation_handler", default=None
+)
+
+
+def bind_elicitation_handler(handler: ElicitationHandler) -> Token:
+    """Bind an explicitly owned callback for child connection creation."""
+    handler._check_active()
+    return _scoped_handler.set(handler)
+
+
+def reset_elicitation_handler(token: Token) -> None:
+    _scoped_handler.reset(token)
+
+
+@contextmanager
+def elicitation_handler_scope(
+    console: Console | None = None, *, input_port: InputPort | None = None
+) -> Iterator[ElicitationHandler]:
+    """Own a fresh handler without owning the host's input port lifetime.
+
+    Inherited task contexts keep this handler after exit, but it is retired:
+    late human requests fail closed instead of borrowing the legacy singleton.
+    Hooks may still answer without human input. The host must close its port.
+    """
+    handler = ElicitationHandler(console=console, input_port=input_port)
+    token = _scoped_handler.set(handler)
+    try:
+        yield handler
+    finally:
+        handler.retire()
+        _scoped_handler.reset(token)
 
 
 def get_elicitation_handler(console: Console | None = None) -> ElicitationHandler:
-    """Return the legacy console handler; active prompt ownership is per call."""
+    """Prefer the current scope, retaining the legacy fallback outside it."""
+    scoped = _scoped_handler.get()
+    if scoped is not None:
+        return scoped
     global _handler
     if _handler is None:
         _handler = ElicitationHandler(console=console)

@@ -12,6 +12,7 @@ from rich.text import Text
 from ..core.display_context import (
     SubagentDisplayEvent,
     SubagentDisplayIdentity,
+    console_output_enabled,
     emit_subagent_display_event,
 )
 
@@ -74,7 +75,7 @@ class ToolDisplayHooks(RunHooks):
         if self.subagent_identity is not None:
             self._emit_subagent_event("started")
             return
-        if self.streaming_mode:
+        if self.streaming_mode or not console_output_enabled():
             return
 
         agent_text = Text()
@@ -98,7 +99,7 @@ class ToolDisplayHooks(RunHooks):
         if self.subagent_identity is not None:
             self._emit_subagent_event("tool_finished", tool_name=tool.name)
             return
-        if self.streaming_mode:
+        if self.streaming_mode or not console_output_enabled():
             return
 
         tool_text = Text()

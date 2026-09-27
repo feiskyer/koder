@@ -236,6 +236,7 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
             result_budget = result_budgets[index]
             async with semaphore:
                 delegated_agent = None
+                delegated_session = None
                 display_hooks = None
                 display_status = "failed"
                 display_detail = None
@@ -257,6 +258,7 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                 try:
                     try:
                         from ..agentic import create_dev_agent, get_subagent_display_hooks
+                        from ..core.session import EnhancedSQLiteSession
                         from ..harness.agents.definitions import (
                             build_agent_system_prompt,
                             filter_tools_for_agent_definition,
@@ -264,10 +266,12 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                             resolve_agent_mcp_server_configs,
                             resolve_agent_model,
                         )
+                        from ..harness.agents.runtime_context import agent_session_scope
                         from ..harness.agents.service import (
                             _cleanup_agent_mcp_servers,
                             _deny_approver,
                         )
+                        from ..utils.async_tasks import run_sync_owned
                         from . import get_all_tools
                         from .permission_context import (
                             reset_tool_permission_context,
@@ -327,8 +331,21 @@ Return your findings or results directly without unnecessary explanation."""
                                 else None
                             ),
                         )
+                        # Each delegate starts a fresh model conversation. Its
+                        # file-read evidence must belong to that conversation,
+                        # never the parent binding inherited by asyncio tasks.
+                        delegated_session = EnhancedSQLiteSession(
+                            session_id=f"task-{uuid.uuid4().hex}",
+                            db_path=":memory:",
+                        )
 
-                        permission_token = subagent_permission_scope(deny_approver=_deny_approver)
+                        # Routed to the main session's approval queue only on
+                        # a managed channel (next renderer); otherwise denied.
+                        permission_token = subagent_permission_scope(
+                            deny_approver=_deny_approver,
+                            requester_label=description,
+                            requester_id=f"{display_group_id}:{index}",
+                        )
                         parent_identity = get_todo_store().identity
                         todo_token = set_todo_context(
                             TodoStore(
@@ -348,10 +365,14 @@ Return your findings or results directly without unnecessary explanation."""
                                 max_turns = selected_agent.max_turns
                             else:
                                 max_turns = get_max_turns()
-                            with skill_run_scope(display_hooks) as run_hooks:
+                            with (
+                                agent_session_scope(delegated_session),
+                                skill_run_scope(display_hooks) as run_hooks,
+                            ):
                                 result = await Runner.run(
                                     delegated_agent,
                                     task.prompt,
+                                    session=delegated_session,
                                     max_turns=max_turns,
                                     run_config=RunConfig(),
                                     hooks=run_hooks,
@@ -380,15 +401,40 @@ Return your findings or results directly without unnecessary explanation."""
                     raise
                 finally:
                     try:
-                        if todo_token is not None:
-                            reset_todo_context(todo_token)
-                        if permission_token is not None:
-                            reset_tool_permission_context(permission_token)
-                        if delegated_agent is not None:
-                            await _cleanup_agent_mcp_servers(
-                                delegated_agent,
-                                propagate_cancellation=primary_error is None,
+                        cleanup_error: BaseException | None = None
+                        try:
+                            if todo_token is not None:
+                                reset_todo_context(todo_token)
+                            if permission_token is not None:
+                                reset_tool_permission_context(permission_token)
+                            if delegated_agent is not None:
+                                await _cleanup_agent_mcp_servers(
+                                    delegated_agent,
+                                    propagate_cancellation=primary_error is None,
+                                )
+                        except BaseException as exc:
+                            cleanup_error = exc
+                        try:
+                            if delegated_session is not None:
+                                await run_sync_owned(delegated_session.close)
+                        except BaseException as exc:
+                            if cleanup_error is None:
+                                raise
+                            if isinstance(cleanup_error, Exception) and not isinstance(
+                                exc, Exception
+                            ):
+                                # A newly requested cancellation/exit outranks
+                                # an ordinary earlier cleanup failure.
+                                raise exc from cleanup_error
+                            logger.debug(
+                                "Suppressed delegated-session close failure while preserving %s",
+                                type(cleanup_error).__name__,
+                                exc_info=True,
                             )
+                        if cleanup_error is not None:
+                            # A first cancellation from MCP cleanup must not
+                            # become a normal error or a later cancellation.
+                            raise cleanup_error
                     except BaseException as exc:
                         if primary_error is not None:
                             logger.debug(
@@ -417,13 +463,36 @@ Return your findings or results directly without unnecessary explanation."""
             for index, task in enumerate(task_list)
         ]
         try:
-            results = await asyncio.gather(*child_tasks)
+            # Unlike gather(), a child whose own run was cancelled does not
+            # cancel its siblings or leak a CancelledError into a parent that
+            # is not itself being cancelled; it is reported as cancelled.
+            pending = set(child_tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+                for child_task in done:
+                    if not child_task.cancelled() and child_task.exception() is not None:
+                        raise child_task.exception()
         except BaseException:
             for child_task in child_tasks:
                 if not child_task.done() and child_task.cancelling() == 0:
                     child_task.cancel()
             await _drain_child_tasks(child_tasks)
             raise
+        results = [
+            (
+                (
+                    display_descriptions[index],
+                    _bounded_report_text(
+                        "Cancelled: the delegated task was cancelled before it finished.",
+                        result_budgets[index],
+                        label="task result",
+                    ),
+                )
+                if child_task.cancelled()
+                else child_task.result()
+            )
+            for index, child_task in enumerate(child_tasks)
+        ]
 
         if len(results) == 1:
             description, result = results[0]

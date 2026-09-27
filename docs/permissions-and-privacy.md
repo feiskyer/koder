@@ -28,6 +28,28 @@ Inspect the active policy:
 /sandbox status
 ```
 
+Session approvals granted with `s` (see below):
+
+```bash
+/permissions session        # list this session's rules, numbered
+/permissions revoke <n>     # remove rule <n>
+```
+
+### Approval choices
+
+When a tool call needs approval, the prompt names the action, the target and every choice's exact scope:
+
+| Key | Choice | Effect |
+|---|---|---|
+| `y` | Yes, once | Runs this call only. |
+| `s` | Yes, for this session: `tool(rule)` | Adds an in-memory allow rule for the current session. It is never written to disk, stops applying after `/clear` (new session), applies again if you `/resume` back to that session, and disappears when Koder exits. |
+| `a` | Yes, always: `tool(rule)` | Saves the rule to `permissions.json` for future sessions. |
+| `n` / `Esc` | No | Denies the call; tell Koder what to do instead. |
+
+`s` and `a` are offered — and accepted — only when the prompt shows the exact rule that would be recorded; the rule is never wider than what you read. Any deny rule still wins over a session or saved allow, plan mode still denies writes regardless of session rules, and a cancelled, timed-out or unreadable answer is always a denial. One-off consents such as running outside a degraded sandbox only offer once or deny.
+
+**Sub-agent requests.** Tool calls made by delegated agents (`task_delegate`, `agent_tool`, in-process teammates) that need approval appear in the same prompt queue as the main session's, one at a time, marked `Requested by agent: <label>` (`background` for background agents). Session and saved rules apply to them as well. If the parent turn or the child is cancelled, or Koder exits, their pending requests are denied and dropped. In headless (`-p`) and non-TTY runs, sub-agent calls that need approval are denied. tmux teammates are separate processes and keep their own approvals.
+
 Change sandbox policy:
 
 ```bash

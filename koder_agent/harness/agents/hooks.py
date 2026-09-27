@@ -200,6 +200,16 @@ class SubagentLifecycleHooks(RunHooks):
         )
         await _run_command_hooks_async(stop_rules, payload, self.cwd)
 
+    @staticmethod
+    async def _approve_by_name(tool_name: str, result: Any) -> bool:
+        from ...tools.permission_context import RoutingApprover, get_tool_permission_context
+
+        ctx = get_tool_permission_context()
+        approver = ctx.approver if ctx is not None else None
+        if not isinstance(approver, RoutingApprover):
+            return False
+        return await approver.approve_by_name(tool_name, result)
+
     async def on_tool_start(self, context: RunContextWrapper, agent: Agent, tool: Tool) -> None:
         from ...tools.permission_context import GUARDED_TOOLS
 
@@ -213,9 +223,14 @@ class SubagentLifecycleHooks(RunHooks):
                 tool_name=tool.name,
                 arguments={},
             )
-            # These tools have no argument-level approval path and subagents
-            # cannot prompt: pending approval is not permission to proceed.
-            if not result.allowed or result.requires_approval:
+            # These tools have no argument-level approval path: pending
+            # approval is not permission to proceed. A deny always wins; an
+            # approval is asked of the main session only through a routing
+            # approver (managed channel, §13.3), by tool name alone, so only
+            # "once" can allow it. Everything else stays denied.
+            if result.requires_approval and await self._approve_by_name(tool.name, result):
+                pass
+            elif not result.allowed or result.requires_approval:
                 logger.warning("Permission denied for tool %s: %s", tool.name, result.reason)
                 raise PermissionError(f"Permission denied for {tool.name}: {result.reason}")
 

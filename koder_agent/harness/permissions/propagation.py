@@ -19,4 +19,6 @@ def propagate_permission_context(
         store=service.store,
         denial_log=service.denial_log,
         rules=service.export_rules(),
+        # Same session approvals as the parent (D3); still memory only.
+        session_rules=service.session_rules,
     )

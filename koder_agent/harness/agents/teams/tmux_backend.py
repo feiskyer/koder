@@ -2,6 +2,11 @@
 
 Each teammate runs as a separate koder process in its own tmux pane,
 enabling true multi-process parallel execution.
+
+Approvals: a tmux teammate is its own koder process, so its approval requests
+are handled by that process (its own pane and permission settings), unchanged
+by P7. Routing child approvals to the lead's approval queue (P7 §13.3)
+covers in-process children only; cross-process routing is out of scope.
 """
 
 from __future__ import annotations

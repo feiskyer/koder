@@ -458,6 +458,7 @@ async def run_shell(command: str, timeout: int = 120, run_in_background: bool = 
                     "-NoProfile",
                     "-Command",
                     command,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     cwd=get_execution_cwd(),
@@ -466,6 +467,7 @@ async def run_shell(command: str, timeout: int = 120, run_in_background: bool = 
             else:
                 process = await asyncio.create_subprocess_shell(
                     command,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     cwd=get_execution_cwd(),

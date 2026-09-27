@@ -277,3 +277,59 @@ async def test_post_tool_use_dispatch_handles_malformed_json():
 
     payload = mock_dispatch.call_args[1]["payload"]
     assert payload["tool_input"] == {}
+
+
+@pytest.mark.asyncio
+async def test_on_tool_start_journals_admitted_call_before_display(permission_service):
+    """A started call is journalled so a killed process leaves a stored trace."""
+    order: list[str] = []
+    wrapped = _make_wrapped_hooks()
+    wrapped.on_tool_start.side_effect = lambda *_: order.append("display")
+
+    async def journal(call_id, name, arguments):
+        order.append(f"journal:{call_id}:{name}:{arguments}")
+
+    hooks = ApprovalHooks(
+        wrapped_hooks=wrapped,
+        permission_service=permission_service,
+        tool_call_journal=journal,
+    )
+    tool = MagicMock(spec=Tool)
+    tool.name = "run_shell"
+    ctx = MagicMock(tool_call_id="call_j", tool_arguments='{"command":"x"}')
+
+    await hooks.on_tool_start(ctx, MagicMock(), tool)
+
+    assert order == ['journal:call_j:run_shell:{"command":"x"}', "display"]
+
+
+@pytest.mark.asyncio
+async def test_denied_call_is_not_journalled(tmp_path):
+    svc = PermissionService.default(mode=PermissionMode.PLAN, workspace_root=tmp_path)
+    journal = AsyncMock()
+    hooks = ApprovalHooks(
+        wrapped_hooks=_make_wrapped_hooks(), permission_service=svc, tool_call_journal=journal
+    )
+    tool = MagicMock(spec=Tool)
+    tool.name = "todo_write"
+
+    with pytest.raises(ToolPermissionError):
+        await hooks.on_tool_start(MagicMock(tool_call_id="c", tool_arguments="{}"), None, tool)
+
+    journal.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_journal_failure_does_not_block_tool(permission_service):
+    wrapped = _make_wrapped_hooks()
+    journal = AsyncMock(side_effect=OSError("disk"))
+    hooks = ApprovalHooks(
+        wrapped_hooks=wrapped, permission_service=permission_service, tool_call_journal=journal
+    )
+    tool = MagicMock(spec=Tool)
+    tool.name = "read_file"
+
+    await hooks.on_tool_start(MagicMock(tool_call_id="c", tool_arguments="{}"), None, tool)
+
+    journal.assert_awaited_once()
+    wrapped.on_tool_start.assert_awaited_once()

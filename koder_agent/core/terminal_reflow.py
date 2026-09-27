@@ -1,114 +1,79 @@
-"""Resize-aware replay for interactive Rich output."""
+"""Route Koder-authored Rich output to the terminal host or a plain console."""
 
 from __future__ import annotations
 
-import asyncio
-from collections import deque
-from typing import Any, Deque
+from typing import Any
 
 from rich.console import Console
 
-from ..utils.terminal_theme import get_adaptive_console
 
-CLEAR_VIEWPORT = "\033[2J\033[H"
-RESIZE_REFLOW_DELAY_SECONDS = 0.06
+class _RoutedRenderable:
+    """Koder-authored Rich output as the next host paints it.
 
+    The host renders sections with an inert, markup-free console, which is
+    right for third-party text but shows ``[dim]…[/dim]`` literally for our
+    own markup strings and Panel/Table contents. Render once per paint width
+    with markup enabled (as a plain Rich console would) and hand the host plain
+    segments; the host still sanitizes them and drops control segments.
+    """
 
-class TerminalReflowBuffer:
-    """Keep recent Rich renderables so they can be redrawn after resize."""
+    __slots__ = ("renderable",)
 
-    def __init__(
-        self,
-        console: Console | None = None,
-        *,
-        max_entries: int = 30,
-        enabled: bool | None = None,
-    ) -> None:
-        self.console = console or get_adaptive_console()
-        self.max_entries = max(1, max_entries)
-        self._enabled_override = enabled
-        self._entries: Deque[Any] = deque(maxlen=self.max_entries)
+    def __init__(self, renderable: Any) -> None:
+        self.renderable = renderable
 
-    def enabled(self) -> bool:
-        if self._enabled_override is not None:
-            return self._enabled_override
-        file_is_tty = getattr(self.console.file, "isatty", lambda: False)()
-        return bool(self.console.is_terminal and file_is_tty)
+    def render_section(self, width: int, *, detail: bool = False) -> Any:
+        from io import StringIO
 
-    def record(self, renderable: Any) -> None:
-        """Remember a completed interactive output renderable."""
-        if not self.enabled() or renderable is None:
-            return
-        self._entries.append(renderable)
+        from rich.errors import MarkupError
+        from rich.segment import Segments
+        from rich.text import Text
 
-    def clear(self) -> None:
-        self._entries.clear()
-
-    def can_replay(self) -> bool:
-        return self.enabled() and bool(self._entries)
-
-    def replay(self) -> bool:
-        """Clear the visible viewport and re-render entries at the current width."""
-        if not self.can_replay():
-            return False
-
-        self.console.file.write(CLEAR_VIEWPORT)
-        self.console.file.flush()
-        for renderable in self._entries:
-            self.console.print(renderable)
-        return True
-
-    @property
-    def entries(self) -> tuple[Any, ...]:
-        return tuple(self._entries)
-
-
-_DEFAULT_REFLOW_BUFFER = TerminalReflowBuffer()
+        console = Console(
+            file=StringIO(),
+            width=max(1, width),
+            color_system="truecolor",
+            force_terminal=True,
+            force_interactive=False,
+            force_jupyter=False,
+            legacy_windows=False,
+            markup=True,
+            emoji=False,
+            highlight=False,
+            _environ={},
+        )
+        renderable = self.renderable
+        if isinstance(renderable, str):
+            try:
+                renderable = Text.from_markup(renderable, emoji=False)
+            except MarkupError:
+                renderable = Text(renderable)
+        try:
+            lines = console.render_lines(renderable, pad=False, new_lines=True)
+        except MarkupError:
+            # A Panel/Table with malformed markup content: show it literally.
+            return Text(str(getattr(self.renderable, "renderable", self.renderable)))
+        # Drop the trailing newline so the section ends where its text ends.
+        segments = [segment for line in lines for segment in line]
+        if segments and segments[-1].text == "\n":
+            segments.pop()
+        return Segments(segments)
 
 
-def get_reflow_buffer() -> TerminalReflowBuffer:
-    return _DEFAULT_REFLOW_BUFFER
+def next_output_active() -> bool:
+    """True while completed output is routed to a mounted next terminal host."""
+    from koder_agent.ui import output as ui_output
 
-
-def record_reflow_renderable(renderable: Any) -> None:
-    get_reflow_buffer().record(renderable)
+    return ui_output._output_port.get() is not None
 
 
 def print_reflowable(console: Console, renderable: Any, **kwargs: Any) -> None:
-    """Print a Rich renderable and keep it available for resize replay."""
-    console.print(renderable, **kwargs)
-    record_reflow_renderable(renderable)
+    """Print a Rich renderable through the mounted host, else the console."""
+    from koder_agent.ui import output as ui_output
 
-
-async def _replay_after_resize(buffer: TerminalReflowBuffer) -> None:
-    await asyncio.sleep(RESIZE_REFLOW_DELAY_SECONDS)
-    if not buffer.can_replay():
+    routed = renderable
+    if renderable is not None and not callable(getattr(renderable, "render_section", None)):
+        routed = _RoutedRenderable(renderable)
+    if ui_output.route_output(routed):
         return
-
-    from prompt_toolkit.application import run_in_terminal
-
-    await run_in_terminal(buffer.replay, render_cli_done=False)
-
-
-def attach_prompt_resize_reflow(
-    app: Any,
-    *,
-    buffer: TerminalReflowBuffer | None = None,
-) -> None:
-    """Wrap a prompt_toolkit Application resize callback with output replay."""
-    reflow_buffer = buffer or get_reflow_buffer()
-    original_on_resize = app._on_resize
-
-    def _on_resize_with_reflow() -> None:
-        original_on_resize()
-        if not reflow_buffer.can_replay():
-            return
-
-        existing_task = getattr(app, "_koder_resize_reflow_task", None)
-        if existing_task is not None and not existing_task.done():
-            existing_task.cancel()
-
-        task = app.create_background_task(_replay_after_resize(reflow_buffer))
-        setattr(app, "_koder_resize_reflow_task", task)
-
-    app._on_resize = _on_resize_with_reflow
+    console.print(renderable, **kwargs)

@@ -2,13 +2,23 @@
 
 import json
 
+import pytest
+
 from koder_agent.tools.ask_user import _set_input_handler, ask_user_question
 
+pytestmark = pytest.mark.asyncio
 
-def test_single_question_single_select():
+
+@pytest.fixture(autouse=True)
+def reset_reader():
+    yield
+    _set_input_handler(None)
+
+
+async def test_single_question_single_select():
     _set_input_handler(lambda _prompt: "1")
     result = json.loads(
-        ask_user_question(
+        await ask_user_question(
             questions=json.dumps(
                 [
                     {
@@ -27,10 +37,10 @@ def test_single_question_single_select():
     _set_input_handler(None)
 
 
-def test_single_question_second_option():
+async def test_single_question_second_option():
     _set_input_handler(lambda _prompt: "2")
     result = json.loads(
-        ask_user_question(
+        await ask_user_question(
             questions=json.dumps(
                 [
                     {
@@ -49,11 +59,11 @@ def test_single_question_second_option():
     _set_input_handler(None)
 
 
-def test_multiple_questions():
+async def test_multiple_questions():
     answers = iter(["1", "2"])
     _set_input_handler(lambda _prompt: next(answers))
     result = json.loads(
-        ask_user_question(
+        await ask_user_question(
             questions=json.dumps(
                 [
                     {
@@ -81,11 +91,11 @@ def test_multiple_questions():
     _set_input_handler(None)
 
 
-def test_invalid_input_reprompts():
+async def test_invalid_input_reprompts():
     attempts = iter(["x", "0", "99", "1"])
     _set_input_handler(lambda _prompt: next(attempts))
     result = json.loads(
-        ask_user_question(
+        await ask_user_question(
             questions=json.dumps(
                 [
                     {
@@ -104,7 +114,7 @@ def test_invalid_input_reprompts():
     _set_input_handler(None)
 
 
-def test_validation_too_many_questions():
+async def test_validation_too_many_questions():
     _set_input_handler(lambda _prompt: "1")
     questions = [
         {
@@ -114,15 +124,15 @@ def test_validation_too_many_questions():
         }
         for i in range(5)
     ]
-    result = json.loads(ask_user_question(questions=json.dumps(questions)))
+    result = json.loads(await ask_user_question(questions=json.dumps(questions)))
     assert "error" in result
     _set_input_handler(None)
 
 
-def test_validation_too_few_options():
+async def test_validation_too_few_options():
     _set_input_handler(lambda _prompt: "1")
     result = json.loads(
-        ask_user_question(
+        await ask_user_question(
             questions=json.dumps(
                 [
                     {

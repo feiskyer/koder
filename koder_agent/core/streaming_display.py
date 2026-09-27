@@ -1,6 +1,8 @@
 """Comprehensive streaming display manager for interleaved tool calls and text output."""
 
 import json
+import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
@@ -37,6 +39,8 @@ class ToolCallTracker:
     inputs: Optional[Dict[str, Any]] = None
     output: Optional[str] = None
     completed: bool = False
+    started_at: float = field(default_factory=time.monotonic)
+    finished_at: float | None = None
 
 
 @dataclass
@@ -72,6 +76,8 @@ class OutputSection:
     reasoning_kind: str = "summary"
     subagent_group: Optional[SubagentActivityGroup] = None
     complete: bool = False
+    section_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    source_id: str | None = None
 
 
 class StreamingDisplayManager:
@@ -93,6 +99,10 @@ class StreamingDisplayManager:
 
         # Display state
         self.display_lines: List[str] = []
+        # The semantic next renderer cannot attach an uncorrelated output to
+        # an arbitrary parallel tool. Plain output keeps its compatibility
+        # projection.
+        self.strict_identity = False
 
     def handle_text_delta(self, output_index: int, delta_text: str) -> bool:
         """
@@ -107,7 +117,7 @@ class StreamingDisplayManager:
             self.text_streams[output_index] += delta_text
 
             # If no pending tool calls, we can stream this text immediately
-            if self.pending_tool_calls == 0:
+            if self.pending_tool_calls == 0 or self.strict_identity:
                 self._ensure_current_text_section()
                 # Use only the current accumulated text (fresh start after tools)
                 if self.current_text_section is not None:
@@ -243,12 +253,19 @@ class StreamingDisplayManager:
                 getattr(tool_call_item.raw_item, "call_id", None)
                 or getattr(tool_call_item.raw_item, "id", None)
                 or call_id
-                or tool_name
+                or (None if self.strict_identity else tool_name)
             )
         else:
             tool_name = str(tool_call_item)
             inputs = None
-            actual_call_id = call_id or tool_name
+            actual_call_id = call_id or (None if self.strict_identity else tool_name)
+
+        if (
+            self.strict_identity
+            and actual_call_id is not None
+            and actual_call_id in self.active_tool_calls
+        ):
+            return False
 
         # Increment pending counter
         self.pending_tool_calls += 1
@@ -257,7 +274,7 @@ class StreamingDisplayManager:
         tracker = ToolCallTracker(tool_name=tool_name, call_id=actual_call_id, inputs=inputs)
 
         # Store tracker
-        self.active_tool_calls[actual_call_id] = tracker
+        self.active_tool_calls[actual_call_id or uuid.uuid4().hex] = tracker
 
         # Finalize current text section if any and clear text streams
         if self.current_text_section and self.current_text_section.content.strip():
@@ -272,7 +289,8 @@ class StreamingDisplayManager:
         # Create a preliminary tool call section for immediate feedback
         tool_section = OutputSection(type=OutputType.TOOL_CALL, tool_tracker=tracker)
         self.sections.append(tool_section)
-        self._move_subagent_groups_after_parent(actual_call_id)
+        if actual_call_id is not None:
+            self._move_subagent_groups_after_parent(actual_call_id)
 
         return True  # Allow display update for immediate tool call feedback
 
@@ -317,7 +335,7 @@ class StreamingDisplayManager:
             tracker = self.active_tool_calls[actual_call_id]
 
         # Strategy 2: Find oldest uncompleted tracker (FIFO)
-        if not tracker:
+        if not tracker and not self.strict_identity:
             oldest_time = float("inf")
             for call_id, t in self.active_tool_calls.items():
                 if not t.completed:
@@ -336,8 +354,11 @@ class StreamingDisplayManager:
         # Find the position of the corresponding tool call section
         tool_call_index = -1
         if tracker:
+            if self.strict_identity and tracker.completed:
+                return False
             tracker.output = output
             tracker.completed = True
+            tracker.finished_at = time.monotonic()
 
             for i, section in enumerate(self.sections):
                 if (
@@ -350,9 +371,13 @@ class StreamingDisplayManager:
                     break
 
         # Create tool output section (even if tracker not found, still show output)
-        if output or tracker:
+        if output or tracker or (self.strict_identity and actual_call_id is not None):
             output_section = OutputSection(
-                type=OutputType.TOOL_OUTPUT, content=output, tool_tracker=tracker, complete=True
+                type=OutputType.TOOL_OUTPUT,
+                content=output,
+                tool_tracker=tracker,
+                complete=True,
+                source_id=actual_call_id,
             )
 
             # Insert output section right after the corresponding tool call
@@ -369,10 +394,13 @@ class StreamingDisplayManager:
                 self.sections.append(output_section)
 
             # Decrement pending counter
-            self.pending_tool_calls = max(0, self.pending_tool_calls - 1)
+            if tracker is not None or not self.strict_identity:
+                self.pending_tool_calls = max(0, self.pending_tool_calls - 1)
 
             # If no more pending tools, prepare for NEW text output (start fresh)
             if self.pending_tool_calls == 0:
+                if self.strict_identity:
+                    self.finalize_text_sections()
                 # Clear accumulated text streams and reset current text section
                 self.text_streams.clear()
                 self.current_text_section = None  # Force creation of new text section
@@ -412,6 +440,10 @@ class StreamingDisplayManager:
         elif identity_order is not None:
             agent.order = identity_order
 
+        if agent.status in {"completed", "failed", "cancelled"}:
+            # Progress emitted late by cleanup cannot resurrect the same run.
+            return False
+
         if event.kind == "tool_started":
             agent.status = "running"
             agent.current_tool = event.tool_name
@@ -427,12 +459,27 @@ class StreamingDisplayManager:
             agent.status = "running"
         return True
 
-    def handle_notice(self, message: str) -> bool:
+    def handle_notice(self, message: str, *, source_id: str | None = None) -> bool:
         """Append a renderer-owned diagnostic without polluting assistant text."""
 
         if not message:
             return False
-        self.sections.append(OutputSection(type=OutputType.NOTICE, content=message, complete=True))
+        if (
+            self.strict_identity
+            and source_id
+            and any(
+                section.type is OutputType.NOTICE
+                and section.source_id == source_id
+                and section.content == message
+                for section in self.sections
+            )
+        ):
+            return False
+        self.sections.append(
+            OutputSection(
+                type=OutputType.NOTICE, content=message, complete=True, source_id=source_id
+            )
+        )
         return True
 
     def _insert_subagent_group_section(
@@ -1227,10 +1274,80 @@ class StreamingDisplayManager:
 
         return None
 
+    # Tool runtime failures reported as text by the Agents SDK for any tool.
+    _SDK_TOOL_ERROR_PREFIXES = (
+        "An error occurred while running the tool",
+        "An error occurred while parsing tool arguments",
+    )
+    # First-line results of koder's file tools that mean nothing was changed.
+    _FILE_TOOL_ERROR_PREFIXES = (
+        "File has not been read yet",
+        "File was only partially read",
+        "File not found",
+        "String not found in file",
+        "No changes to make",
+        "No changes were applied",
+        "Cannot create new file",
+        "Either (old_string + new_string) or diff must be provided",
+        "Refusing to write through a symlink",
+        "Refusing to append through a symlink",
+        "Failed to apply diff",
+        "Error accessing file-read state",
+        "Error editing file",
+        "Error writing file",
+        "Error appending to file",
+        "Error reading file",
+    )
+    _FILE_TOOL_SUCCESS_PREFIXES = (
+        "Successfully edited ",
+        "Successfully applied diff",
+        "Created ",
+        "Updated ",
+        "Appended ",
+    )
+    _SEARCH_TOOL_ERROR_PREFIXES = (
+        "Path does not exist",
+        "Path is not a directory",
+        "Glob search error",
+        "Grep search error",
+        "Error listing directory",
+    )
+
+    def _is_file_tool_error(self, output: str) -> bool | None:
+        """Classify edit/write/append results; ``None`` when not recognised."""
+        first_line = output.lstrip().split("\n", 1)[0]
+        if first_line.startswith(self._FILE_TOOL_SUCCESS_PREFIXES):
+            return False  # A diff body may legitimately contain "Error:".
+        if first_line.startswith(self._FILE_TOOL_ERROR_PREFIXES):
+            return True
+        if first_line.startswith("Found ") and "replace_all is false" in first_line:
+            return True
+        return None
+
+    def _is_search_tool_error(self, output: str) -> bool:
+        """Search/list results are file names or matched lines, not status text."""
+        first_line = output.lstrip().split("\n", 1)[0]
+        return first_line.startswith(self._SEARCH_TOOL_ERROR_PREFIXES)
+
     def _is_error_output(self, output: str, tool_name: str = "") -> bool:
-        """Check if the output indicates an error."""
+        """Check if the output indicates an error.
+
+        Tools report many logic failures (e.g. an edit of an unread file) as
+        ordinary text rather than exceptions; those must not look successful.
+        """
         if not output:
             return False
+
+        if output.lstrip().startswith(self._SDK_TOOL_ERROR_PREFIXES):
+            return True
+
+        if tool_name in {"edit_file", "write_file", "append_file"}:
+            classified = self._is_file_tool_error(output)
+            if classified is not None:
+                return classified
+
+        if tool_name in {"grep_search", "glob_search", "list_directory"}:
+            return self._is_search_tool_error(output)
 
         if tool_name == "read_file":
             return self._detect_read_file_error(output) is not None

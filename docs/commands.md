@@ -62,7 +62,7 @@ This reference lists the live Koder slash-command registry with usage examples a
 | `/onboarding` | `/onboarding` | Validate onboarding checklist against real API-key, model, and workspace state transitions. | `8` | Show local setup checklist status |
 | `/output-style` | `/output-style` | Inspect, update, and reset terminal output style controls across theme, color, vim, statusline, and persisted settings. | `8` | Inspect and update terminal output styling |
 | `/peers` | `/peers create peers-scenario` | Create and inspect an agent team, consume mailbox work, record history, and complete a persisted team task. | `11` | Create and manage local agent teams |
-| `/permissions` | `/permissions` | Inspect permission status and verify permission-engine decisions across default and enabled sandbox policy. | `5` | Inspect runtime permission behavior |
+| `/permissions` | `/permissions` | Inspect permission status and verify permission-engine decisions across default and enabled sandbox policy. | `5` | Inspect runtime permission behavior; `session` lists this session's approvals, `revoke <n>` removes one |
 | `/plan` | `/plan` | Enter and exit plan mode while proving read-only permission enforcement through the TUI. | `6` | Enter read-only plan mode |
 | `/plugin` | `/plugin` | List installed plugins, toggle a plugin off and on, and persist the enabled state. | `6` | Inspect and manage installed plugins |
 | `/pr-comments` | `/pr-comments` | Fetch and render PR comments via the gh CLI, including threaded review comments and failure states. | `8` | Render GitHub PR comments for the current branch |
@@ -111,7 +111,7 @@ This reference lists the live Koder slash-command registry with usage examples a
 | features | settings-bundle | /config | Export and import local settings bundles, covering dry-run behavior, project scope filtering, token/cache exclusion, restore, and backup UX. | `5` |
 | features | slash-completion | shell mode | Filter slash completions in the real prompt, survive a small terminal resize without layout errors, and execute the selected completion. | `3` |
 | features | memory-and-session | /memory, /remember, /rename, /session, /clear, /resume | Save project memory, verify memory listing, rename the active session, switch away, resume by title, and confirm durable session metadata. | `9` |
-| features | prompt-suggestion | /clear | Generate a post-turn ghost suggestion, accept it into the prompt, clear it, and verify stale suggestions do not survive a session clear. | `7` |
+| features | next-prompt-suggestion | /clear | Keep shell output quiet, derive a ghost from an actual assistant response, accept and edit it, and verify stale suggestions do not survive a session clear. | `12` |
 | features | permissions-and-sandbox | /permissions, /sandbox | Exercise sandbox policy changes and permission-engine decisions for approval-required, sandboxed, and excluded shell tool calls. | `8` |
 | features | sandbox-backends | /sandbox | List user-facing sandbox backend choices and show actionable availability reasons through the TUI. | `2` |
 | features | sandbox-unix-local-shell | /sandbox | Prove foreground shell execution uses the Unix local sandbox and blocks an outside-workspace write. | `2` |
@@ -120,8 +120,6 @@ This reference lists the live Koder slash-command registry with usage examples a
 | features | sandbox-protected-paths | /sandbox | Prove protected metadata path writes are blocked before sandbox execution mutates the path. | `2` |
 | features | sandbox-network-policy | /sandbox | Show network policy state and the current enforcement status for the selected backend. | `3` |
 | features | sandbox-hosted-backend-status | /sandbox | Show hosted sandbox providers as unconfigured without leaking credential values. | `2` |
-| features | fixed-bottom-queued-input | shell mode | Validate that interactive streaming keeps output above a fixed bottom input/status area, accepts mid-stream input, displays queued rows, and injects queued prompts into the next tool result. | `5` |
-| features | fixed-bottom-idle-tip | shell mode | Validate that a short response leaves the tip, input frame, and status line together at the bottom of the visible terminal. | `2` |
 | features | terminal-resize-reflow | / | Resize after Rich command output and while editing prompt input, verifying visible transcript reflow without layout errors. | `5` |
 
 ## Maintainer Verification

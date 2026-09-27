@@ -125,7 +125,10 @@ async def test_streaming_path_passes_multimodal_list_to_run_streamed(tmp_path):
 
     # Replace the streaming body with a light stub that records the run_input it
     # is handed, so the test does not depend on Rich Live / SDK streaming.
-    async def fake_handle_streaming(user_input, *, streaming_ui=None, run_input=None):
+    async def fake_handle_streaming(
+        user_input, *, render_output=True, streaming_ui=None, run_input=None
+    ):
+        assert render_output is False
         captured["user_input"] = user_input
         captured["run_input"] = run_input
         return "ok"

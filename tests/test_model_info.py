@@ -3,11 +3,12 @@
 import pytest
 
 from koder_agent.utils.model_info import (
-    UnknownModelContextWindowError,
+    DEFAULT_CONTEXT_WINDOW,
     get_context_window_size,
     get_maximum_output_tokens,
     get_model_name_variants_for_lookup,
     get_summarization_threshold,
+    resolve_model_metadata_key,
 )
 
 
@@ -95,9 +96,8 @@ class TestGetContextWindowSize:
         result = get_context_window_size("any-model", max_context_size=100000)
         assert result == 100000
 
-    def test_unknown_model_fails_closed(self):
-        with pytest.raises(UnknownModelContextWindowError):
-            get_context_window_size("nonexistent-model-xyz-12345")
+    def test_unknown_model_falls_back_to_default(self):
+        assert get_context_window_size("nonexistent-model-xyz-12345") == DEFAULT_CONTEXT_WINDOW
 
     def test_known_model_returns_correct_size(self, monkeypatch):
         """Test that known models return their context window size from litellm."""
@@ -149,3 +149,80 @@ class TestGetSummarizationThreshold:
             max_context_size=32000,
         )
         assert result == 16000  # 32000 * 0.5
+
+
+class TestFuzzyModelMetadataLookup:
+    """Loose name matching: provider prefixes, dots, date and noise suffixes."""
+
+    @pytest.fixture
+    def cost_map(self, monkeypatch):
+        import litellm
+
+        mapping = {
+            "claude-opus-5": {"max_input_tokens": 500_000, "max_output_tokens": 64_000},
+            "claude-opus-5-5": {"max_input_tokens": 1_000_000, "max_output_tokens": 128_000},
+            "vertex_ai/claude-opus-5-5": {"max_input_tokens": 900_000},
+            "anthropic.claude-opus-5-5-v1": {"max_input_tokens": 800_000},
+            "gpt-4o": {"max_input_tokens": 128_000},
+            "gpt-4o-mini": {"max_input_tokens": 64_000},
+            "o3": {"max_input_tokens": 200_000},
+        }
+        monkeypatch.setattr(litellm, "model_cost", mapping)
+        return mapping
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "claude-opus-5-5",
+            "claude-opus-5.5",
+            "Claude-Opus-5.5",
+            "vert/claude-opus-5-5",
+            "litellm/vertex/claude-opus-5-5",
+            "claude-opus-5-5xxxx",
+            "claude-opus-5-5xxx",
+            "claude-opus-5-5-20261001",
+            "claude-opus-5-5[1m]",
+            "claude-oclaude-opus-5-5",
+        ],
+    )
+    def test_variants_resolve_to_the_same_model(self, cost_map, name):
+        assert resolve_model_metadata_key(name) == "claude-opus-5-5"
+        assert get_context_window_size(name) == 1_000_000
+
+    def test_version_segment_is_not_treated_as_noise(self, monkeypatch):
+        import litellm
+
+        monkeypatch.setattr(litellm, "model_cost", {"claude-opus-5": {"max_input_tokens": 500_000}})
+        # Opus 5.5 is a different model: never borrow Opus 5 metadata.
+        assert resolve_model_metadata_key("claude-opus-5-5") is None
+        assert resolve_model_metadata_key("claude-opus-5.5-20261001") is None
+        # A date or noise suffix on Opus 5 itself still resolves.
+        assert resolve_model_metadata_key("claude-opus-5-20261001") == "claude-opus-5"
+        assert resolve_model_metadata_key("claude-opus-5xyz") == "claude-opus-5"
+
+    def test_longest_known_name_wins(self, cost_map):
+        assert resolve_model_metadata_key("gpt-4o-mini-2026") == "gpt-4o-mini"
+        assert resolve_model_metadata_key("openai/gpt-4o-2026-08-06") == "gpt-4o"
+
+    def test_short_names_need_a_boundary(self, cost_map):
+        # "o3" must not match inside an unrelated word.
+        assert resolve_model_metadata_key("foo3") is None
+        assert resolve_model_metadata_key("o3-pro-preview") == "o3"
+
+    def test_cost_lookup_uses_the_same_resolution(self, cost_map):
+        variants = get_model_name_variants_for_lookup("vert/claude-opus-5.5xxx")
+        assert variants[-1] == "claude-opus-5-5"
+
+
+class TestDefaultContextWindow:
+    def test_unknown_model_uses_the_256k_default(self, monkeypatch):
+        import litellm
+
+        monkeypatch.setattr(litellm, "model_cost", {})
+        assert get_context_window_size("custom-model-xyz") == DEFAULT_CONTEXT_WINDOW == 256_000
+
+    def test_explicit_override_still_wins(self, monkeypatch):
+        import litellm
+
+        monkeypatch.setattr(litellm, "model_cost", {})
+        assert get_context_window_size("custom-model-xyz", max_context_size=32_000) == 32_000

@@ -7,6 +7,8 @@ import time
 import uuid
 from pathlib import Path
 
+from tests.e2e.tmux_prompt import prompt_ready, uv_env_prefix
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -47,7 +49,7 @@ def _wait_for_prompt(session: str, *, timeout: float = 12.0) -> str:
     while time.time() < deadline:
         last_output = _capture(session)
         trailing = "\n".join(last_output.splitlines()[-8:])
-        if "⚡ Koder" in trailing and "│>" in trailing:
+        if prompt_ready(trailing):
             return last_output
         time.sleep(0.5)
     return last_output
@@ -70,7 +72,7 @@ def test_tmux_statusline_command_imports_shell_prompt(tmp_path):
             "-d",
             "-s",
             session,
-            f"cd {PROJECT_ROOT} && HOME={home} uv run koder",
+            f"cd {PROJECT_ROOT} && {uv_env_prefix(home)} uv run koder",
         )
         _wait_for_prompt(session, timeout=20.0)
         _send(session, "/statusline")

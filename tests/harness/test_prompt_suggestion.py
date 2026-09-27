@@ -1,5 +1,7 @@
 """Tests for prompt suggestion engine."""
 
+import pytest
+
 from koder_agent.harness.prompt_suggestion import (
     PromptSuggestionEngine,
     normalize_prompt_suggestion,
@@ -43,9 +45,66 @@ class TestContextSuggestion:
         result = engine.suggest_from_context("I found an issue in src/main.py")
         assert result is not None and "Read" in result
 
+    @pytest.mark.parametrize(
+        ("message", "path"),
+        [
+            ("See main.py.", "main.py"),
+            ("See `./src/main.py`.", "./src/main.py"),
+            ("See ../src/main.py.", "../src/main.py"),
+            ("See src/components/Widget.tsx:12.", "src/components/Widget.tsx"),
+            ("See [configuration](config.toml).", "config.toml"),
+            (
+                "See /tmp/worktree.a1b2c3/src/main.py:27.",
+                "/tmp/worktree.a1b2c3/src/main.py",
+            ),
+            (
+                "Directory /tmp/worktree.a1b2c3/project; see src/main.py.",
+                "src/main.py",
+            ),
+        ],
+    )
+    def test_complete_code_file_references(self, message, path):
+        engine = PromptSuggestionEngine([])
+
+        assert engine.suggest_from_context(message) == f"Read {path}"
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/tmp/worktree.a1b2c3",
+            "/tmp/worktree.a1b2c3/project",
+            "/private/var/folders/xx/fixture/T/worktree.a1b2c3/project",
+            "/tmp/worktree.py/project",
+            "/tmp/worktree.py/",
+            "/tmp/worktree.py.extra/project",
+            "/tmp/worktree.py-extra",
+            "/tmp/worktree.py_extra",
+            "/tmp/worktree.py./project",
+        ],
+    )
+    def test_directory_fragments_are_not_file_references(self, path):
+        engine = PromptSuggestionEngine([])
+
+        assert engine.suggest_from_context(f"Working directory: {path}") is None
+
     def test_test_mention(self):
         engine = PromptSuggestionEngine([])
         assert engine.suggest_from_context("All tests are passing") == "Run the tests"
+
+    @pytest.mark.parametrize(
+        ("message", "suggestion"),
+        [
+            ("The build failed", "Fix the error"),
+            ("Compilation failed", "Fix the error"),
+            ("The test suite failed", "Run the tests"),
+            ("pytest reported a failure", "Run the tests"),
+            ("build_time: unavailable\nThe build failed", "Fix the error"),
+        ],
+    )
+    def test_real_failure_suggestions_are_preserved(self, message, suggestion):
+        engine = PromptSuggestionEngine([])
+
+        assert engine.suggest_from_context(message) == suggestion
 
     def test_error_mention(self):
         engine = PromptSuggestionEngine([])
@@ -54,6 +113,34 @@ class TestContextSuggestion:
     def test_build_mention(self):
         engine = PromptSuggestionEngine([])
         assert engine.suggest_from_context("The build output shows") == "Build the project"
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Building the project takes a while",
+            "The code compiles",
+            "The code compiled successfully",
+            "Compiling the project takes a while",
+            "Compilation is ready",
+        ],
+    )
+    def test_build_word_forms_are_preserved(self, message):
+        engine = PromptSuggestionEngine([])
+
+        assert engine.suggest_from_context(message) == "Build the project"
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "build_time: unavailable",
+            "build_time: 2026-09-20T00:00:00Z",
+        ],
+    )
+    def test_build_metadata_is_not_a_build_request(self, message):
+        engine = PromptSuggestionEngine([])
+
+        assert engine.suggest_from_context(message) is None
+        assert engine.suggest_next_prompt("/version", message) is None
 
     def test_lint_mention(self):
         engine = PromptSuggestionEngine([])
@@ -193,6 +280,50 @@ class TestPostTurnSuggestion:
         assert engine.suggest_next_prompt("fix this and run tests", "Implemented the fix") == (
             "Run the tests"
         )
+
+    @pytest.mark.parametrize("result_kind", ["metadata", "command"])
+    @pytest.mark.parametrize(
+        ("user_input", "output"),
+        [
+            (
+                "/version",
+                "version: 0.6.4\n"
+                "package: koder\n"
+                "source: installed-package\n"
+                "build_time: unavailable\n"
+                "cli_banner: 0.6.4 (Koder)",
+            ),
+            ("/version", "build_time: scenario-build"),
+            ("inspect the output", "See src/main.py"),
+            ("fix the code", "The test suite failed"),
+            ("fix this and run tests", "Implemented the fix"),
+            ("commit the changes", "Done"),
+            ("update docs", "Code updated"),
+        ],
+    )
+    def test_non_assistant_results_have_no_speculative_action(
+        self, result_kind, user_input, output
+    ):
+        engine = PromptSuggestionEngine([])
+
+        assert engine.suggest_next_prompt(user_input, output, result_kind=result_kind) is None
+
+    def test_explicit_assistant_result_preserves_positional_callers(self):
+        engine = PromptSuggestionEngine([])
+
+        assert (
+            engine.suggest_next_prompt(
+                "fix the bug", "The test suite failed", result_kind="assistant"
+            )
+            == engine.suggest_next_prompt("fix the bug", "The test suite failed")
+            == "Run the tests"
+        )
+
+    def test_result_kind_is_keyword_only(self):
+        engine = PromptSuggestionEngine([])
+
+        with pytest.raises(TypeError):
+            engine.suggest_next_prompt("/version", "build_time: unavailable", "metadata")
 
     def test_filters_assistant_voice_suggestions(self):
         assert normalize_prompt_suggestion("I'll run the tests") is None

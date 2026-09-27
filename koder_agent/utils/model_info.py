@@ -1,11 +1,19 @@
 """Model information utilities for context window and token management."""
 
+import logging
+import re
+from collections.abc import Mapping
 from math import floor
 from typing import Optional
 
 from ..litellm_cost_map import get_litellm
 
 litellm = get_litellm()
+logger = logging.getLogger(__name__)
+
+# Used when neither an override nor the model registry knows the window.
+DEFAULT_CONTEXT_WINDOW = 256_000
+_DEFAULTED_MODELS: set[str] = set()
 
 
 class UnknownModelContextWindowError(ValueError):
@@ -69,7 +77,115 @@ def get_model_name_variants_for_lookup(model: str) -> list[str]:
     """
     Generate model name variants to try when looking up in litellm.model_cost.
     Returns a list of names to try in order: exact, lowercase, without prefix, etc.
+    The last entry is the loosely matched registry key, when one exists.
     """
+    names = _exact_name_variants(model)
+    registry = getattr(litellm, "model_cost", None)
+    if isinstance(registry, Mapping) and not any(name in registry for name in names):
+        fuzzy = _fuzzy_registry_key(model)
+        if fuzzy is not None and fuzzy not in names:
+            names.append(fuzzy)
+    return names
+
+
+def resolve_model_metadata_key(model: str) -> Optional[str]:
+    """Return the litellm.model_cost key that describes ``model``, if any.
+
+    Names that differ only by provider prefix, case, ``.`` vs ``-``, a context
+    tag such as ``[1m]``, a date or other trailing noise resolve to the same
+    key: ``vert/claude-opus-5.5xxx`` and ``claude-opus-5-5-20261001`` both
+    resolve to ``claude-opus-5-5``. A short numeric version segment is not
+    noise, so ``claude-opus-5-5`` never borrows ``claude-opus-5`` metadata.
+    """
+    registry = getattr(litellm, "model_cost", None)
+    if not isinstance(registry, Mapping):
+        return None
+    for name in _exact_name_variants(model):
+        if name in registry:
+            return name
+    return _fuzzy_registry_key(model)
+
+
+# Names shorter than this must start at a word boundary to match loosely, so
+# "o3" cannot match inside an unrelated name.
+_MIN_EMBEDDED_KEY_LENGTH = 8
+# "-5" or "-12" right after a known name is a version component, not noise.
+_VERSION_SEGMENT = re.compile(r"^-\d{1,2}(?:$|[^\d])")
+
+
+def _normalize_model_name(name: str) -> str:
+    base = name.rsplit("/", 1)[-1].lower()
+    base = re.sub(r"\[[^\]]*\]$", "", base)
+    base = re.sub(r"[._\s]+", "-", base)
+    return re.sub(r"-{2,}", "-", base).strip("-")
+
+
+def _registry_index(registry: dict) -> dict[str, str]:
+    """Normalized base name -> preferred registry key (bare keys first)."""
+    cache_key = (id(registry), len(registry))
+    cached = _REGISTRY_INDEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    index: dict[str, str] = {}
+    for key in registry:
+        if not isinstance(key, str) or key == "sample_spec":
+            continue
+        normalized = _normalize_model_name(key)
+        if not normalized:
+            continue
+        current = index.get(normalized)
+        if current is None or ("/" in current and "/" not in key):
+            index[normalized] = key
+    _REGISTRY_INDEX_CACHE.clear()
+    _REGISTRY_INDEX_CACHE[cache_key] = index
+    return index
+
+
+_REGISTRY_INDEX_CACHE: dict[tuple[int, int], dict[str, str]] = {}
+
+
+def _fuzzy_registry_key(model: str) -> Optional[str]:
+    registry = getattr(litellm, "model_cost", None)
+    if not isinstance(registry, Mapping) or not registry:
+        return None
+    query = _normalize_model_name(model)
+    if not query:
+        return None
+    index = _registry_index(registry)
+    memo_key = (id(registry), len(registry), query)
+    if memo_key in _FUZZY_MEMO:
+        return _FUZZY_MEMO[memo_key]
+    best = _best_embedded_key(query, index)
+    if len(_FUZZY_MEMO) > 512:
+        _FUZZY_MEMO.clear()
+    _FUZZY_MEMO[memo_key] = best
+    return best
+
+
+_FUZZY_MEMO: dict[tuple[int, int, str], Optional[str]] = {}
+
+
+def _best_embedded_key(query: str, index: dict[str, str]) -> Optional[str]:
+    if query in index:
+        return index[query]
+    best: Optional[str] = None
+    best_length = 0
+    for normalized, key in index.items():
+        if len(normalized) <= best_length:
+            continue
+        start = query.find(normalized)
+        while start != -1:
+            at_boundary = start == 0 or query[start - 1] == "-"
+            if at_boundary or len(normalized) >= _MIN_EMBEDDED_KEY_LENGTH:
+                rest = query[start + len(normalized) :]
+                if not _VERSION_SEGMENT.match(rest):
+                    best, best_length = key, len(normalized)
+                    break
+            start = query.find(normalized, start + 1)
+    return best
+
+
+def _exact_name_variants(model: str) -> list[str]:
     names_to_try = [model, model.lower()]
 
     # If there's a prefix (e.g., litellm/openai/gpt-4), try without prefixes
@@ -104,7 +220,7 @@ def get_context_window_size(model: str, max_context_size: Optional[int] = None) 
     Priority:
     1. Custom max_context_size argument (if provided)
     2. LiteLLM's model registry (litellm.model_cost)
-    3. Fail closed for unknown/custom models
+    3. DEFAULT_CONTEXT_WINDOW for unknown/custom models (logged once)
 
     Args:
         model: The model name/identifier
@@ -128,7 +244,15 @@ def get_context_window_size(model: str, max_context_size: Optional[int] = None) 
         except Exception:
             continue
 
-    raise UnknownModelContextWindowError(model)
+    if model not in _DEFAULTED_MODELS:
+        _DEFAULTED_MODELS.add(model)
+        logger.warning(
+            "Unknown context window for model %r; using the %d-token default. "
+            "Set model.context_window or KODER_CONTEXT_WINDOW to override.",
+            model,
+            DEFAULT_CONTEXT_WINDOW,
+        )
+    return DEFAULT_CONTEXT_WINDOW
 
 
 def get_maximum_output_tokens(model: str, max_context_size: Optional[int] = None) -> int:

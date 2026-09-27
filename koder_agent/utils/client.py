@@ -29,11 +29,13 @@ from ..harness.memory.budget import (
     truncate_messages_to_token_budget,
 )
 from ..litellm_cost_map import get_litellm
+from ..providers.stream_integrity import install_truncated_stream_guard
 from .async_tasks import run_sync_owned
 from .model_deprecation import check_model_deprecation
 from .model_info import get_context_window_size, get_maximum_output_tokens, resolve_model_alias
 
 litellm = get_litellm()
+install_truncated_stream_guard()
 logger = logging.getLogger(__name__)
 
 

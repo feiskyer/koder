@@ -91,6 +91,7 @@ class _FakeScheduler:
         self.agent_definitions = None
         self.cleanup_calls = 0
         self.initialized = False
+        self.queued_input = None
         self.instances.append(self)
 
     async def handle(self, prompt: str, render_output: bool = True, multimodal_input=None) -> str:
@@ -104,14 +105,54 @@ class _FakeScheduler:
         self.initialized = True
 
 
+class _FakeTerminalHost:
+    """Minimal mounted host: the interactive TUI is the only renderer."""
+
+    history_loaded = True
+    closed = False
+    input_port = None
+
+    class elicitation_handler:  # noqa: N801 - bound like the host's handler
+        @staticmethod
+        def _check_active() -> None:
+            return None
+
+    def __init__(self) -> None:
+        self.state = SimpleNamespace(owner=SimpleNamespace(session_id="local"))
+        self.outputs = []
+
+    def add_output(self, renderable) -> None:
+        self.outputs.append(renderable)
+
+    def set_exit_owner(self, _owner) -> None:
+        return None
+
+    async def run_operation(self, operation):
+        return await operation
+
+
 class _FakeInteractivePrompt:
     status_line = None
+    at_completer = None
 
     def __init__(self, *_args, **_kwargs):
         pass
 
+    @property
+    def _terminal_host(self) -> _FakeTerminalHost:
+        return self.__dict__.setdefault("_fake_host", _FakeTerminalHost())
+
+    async def start_terminal(self, _queue_manager=None) -> _FakeTerminalHost:
+        return self._terminal_host
+
     async def get_input(self) -> str:
         raise EOFError
+
+    async def show_result(self, _text: str, *, kind: str) -> None:
+        return None
+
+    async def refresh_prompt_suggestion(self, *_args, **_kwargs) -> None:
+        return None
 
     def update_session(self, _session_id: str) -> None:
         return None
@@ -169,6 +210,8 @@ def _patch_session_flow(monkeypatch, stdin_text: str, *, stdin_is_tty: bool = Fa
     monkeypatch.setattr(session_flow, "load_context", _async_value(""))
     monkeypatch.setattr(session_flow, "HarnessInteractiveCommandHandler", _FakeCommandHandler)
     monkeypatch.setattr(session_flow.sys, "stdin", _FakeStdin(stdin_text, is_tty=stdin_is_tty))
+    monkeypatch.setattr(session_flow.sys.stdout, "isatty", lambda: stdin_is_tty)
+    monkeypatch.setenv("TERM", "xterm-256color")
 
     monkeypatch.setattr("koder_agent.utils.setup_openai_client", lambda: None)
     monkeypatch.setattr("koder_agent.utils.default_session_local_ms", lambda: "test-session")
@@ -180,6 +223,29 @@ def _patch_session_flow(monkeypatch, stdin_text: str, *, stdin_is_tty: bool = Fa
 
     _FakeScheduler.prompts = []
     _FakeScheduler.instances = []
+
+
+def test_empty_pipe_exits_without_starting_a_composer(monkeypatch):
+    _patch_session_flow(monkeypatch, "")
+
+    async def unexpected_input(_self):
+        raise AssertionError("non-TTY composer")
+
+    monkeypatch.setattr(_FakeInteractivePrompt, "get_input", unexpected_input)
+    assert asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=[])) == 0
+    assert _FakeScheduler.prompts == []
+
+
+def test_dumb_terminal_has_explicit_plain_fallback_without_a_composer(monkeypatch, capsys):
+    _patch_session_flow(monkeypatch, "", stdin_is_tty=True)
+    monkeypatch.setenv("TERM", "dumb")
+
+    async def unexpected_input(_self):
+        raise AssertionError("dumb-terminal composer")
+
+    monkeypatch.setattr(_FakeInteractivePrompt, "get_input", unexpected_input)
+    assert asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=[])) == 1
+    assert "TERM=dumb" in capsys.readouterr().err
 
 
 def _async_value(value):
@@ -295,6 +361,16 @@ def test_startup_missing_credentials_renders_panel_and_dispatches_setup_hook(mon
 
     monkeypatch.setattr(session_flow, "dispatch_command_hooks", fake_dispatch_command_hooks)
     monkeypatch.setattr(session_flow.console, "print", printed.append)
+    hosts = []
+    original_start = _FakeInteractivePrompt.start_terminal
+
+    async def recording_start(self, queue_manager=None):
+        host = await original_start(self, queue_manager)
+        if host not in hosts:
+            hosts.append(host)
+        return host
+
+    monkeypatch.setattr(_FakeInteractivePrompt, "start_terminal", recording_start)
 
     exit_code = asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=[]))
 
@@ -309,9 +385,12 @@ def test_startup_missing_credentials_renders_panel_and_dispatches_setup_hook(mon
             ],
         }
     ]
-    setup_panels = [item for item in printed if "Setup Recommended" in str(item.title)]
-    assert len(setup_panels) == 1
-    assert "synthetic" not in str(setup_panels[0].renderable)
+    # The interactive TUI collapses setup recommendations into one startup
+    # issue line (routed through the host) instead of printing a panel.
+    host_lines = [str(getattr(item, "renderable", item)) for host in hosts for item in host.outputs]
+    assert host_lines.count("⚠ 1 startup issue · /onboarding") == 1
+    assert not any("Setup Recommended" in str(getattr(item, "title", "")) for item in printed)
+    assert all("synthetic" not in line for line in host_lines)
 
 
 def test_bare_mode_skips_startup_onboarding_session_env(monkeypatch):
@@ -471,7 +550,9 @@ def test_blocked_channel_session_start_uses_unified_resource_cleanup(monkeypatch
 
     assert len(_FakeScheduler.instances) == 2
     for scheduler in _FakeScheduler.instances:
-        assert scheduler.initialized is True
+        # An interactive TTY defers channel bootstrap until the terminal host
+        # owns human input; a blocked SessionStart exits before that point.
+        assert scheduler.initialized is False
         assert scheduler.cleanup_calls == 1
     assert [name for name, _payload in events].count("SessionEnd") == 2
     assert router._message_callbacks == {}
@@ -742,6 +823,52 @@ def test_switch_blocks_dispatch_until_cwd_and_ui_commit(monkeypatch):
         assert prompt.session_id == "new"
         assert prompt.history_reset is True
 
+        await state.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_switch_commit_failure_restores_prompt_owner_and_mounted_history(monkeypatch):
+    async def scenario():
+        state = session_flow._SchedulerState.create(_LifecycleBuilder(), "old")
+        old = state.scheduler
+        old_history = object()
+        args = SimpleNamespace(session="old", agent=None)
+
+        class Prompt:
+            def __init__(self):
+                self.session_id = "old"
+                self.history = old_history
+                self._terminal_host = SimpleNamespace(buffer=SimpleNamespace(history=old_history))
+                self.status_line = SimpleNamespace(
+                    session_id="old",
+                    _display_name="old",
+                    usage_tracker=object(),
+                    update_display_name=lambda _name: (_ for _ in ()).throw(
+                        RuntimeError("UI commit failure")
+                    ),
+                )
+
+            def update_session(self, sid):
+                self.session_id = self.status_line.session_id = sid
+
+            def reset_history(self):
+                self.history = object()
+                self._terminal_host.buffer.history = self.history
+
+        async def target(*_args, **_kwargs):
+            return session_flow._SessionSwitchTarget(
+                cwd=None, agent_name=None, agent_definition=None
+            )
+
+        monkeypatch.setattr(session_flow, "_prepare_session_switch_target", target)
+        prompt = Prompt()
+        with pytest.raises(RuntimeError, match="UI commit failure"):
+            await session_flow._switch_active_session(state, args, "new", interactive_prompt=prompt)
+        assert state.scheduler is old
+        assert prompt.session_id == args.session == "old"
+        assert prompt.history is old_history
+        assert prompt._terminal_host.buffer.history is old_history
         await state.cleanup()
 
     asyncio.run(scenario())

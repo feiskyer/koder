@@ -19,6 +19,8 @@ def test_runtime_request_skips_teammate_mode_when_detecting_prompt_mode():
     ("argv", "first_arg", "mode"),
     [
         (["--bare", "config", "validate"], "config", "subcommand"),
+        (["--agent", "reviewer", "config", "validate"], "config", "subcommand"),
+        (["--agent=reviewer", "explain this"], "explain this", "prompt"),
         (["--plugin-dir", "config", "doctor"], "doctor", "subcommand"),
         (["--image", "doctor", "describe this"], "describe this", "prompt"),
         (["-i", "config", "describe this"], "describe this", "prompt"),
@@ -45,3 +47,11 @@ def test_runtime_routing_tracks_all_declared_value_options():
             continue
         for option in action.option_strings:
             assert detect_first_arg([option, "config", "doctor"]) == "doctor", option
+
+
+@pytest.mark.parametrize("argv", [["--ui", "next"], ["--ui=legacy"], ["--ui", "legacy", "hi"]])
+def test_removed_ui_option_is_rejected_like_any_unknown_flag(argv, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        _build_cli_parser(None).parse_args(argv)
+    assert exc_info.value.code == 2
+    assert "--ui" in capsys.readouterr().err

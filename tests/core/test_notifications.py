@@ -90,3 +90,31 @@ class TestNotificationConfig:
         """Test custom configuration values."""
         config = NotificationConfig(enabled=False)
         assert config.enabled is False
+
+
+def test_notify_bypasses_host_stdout_capture(monkeypatch):
+    """Under the next host the bell must reach the terminal, not scrollback text."""
+    import io
+    import sys
+
+    from koder_agent.ui import output as ui_output
+
+    real = io.StringIO()
+    captured: list[str] = []
+
+    class FakeHostStdout(ui_output.HostStdout):
+        def __init__(self):
+            self.original_stdout = real
+
+        def write(self, text):
+            captured.append(text)
+            return len(text)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(sys, "stdout", FakeHostStdout())
+    with patch.dict(os.environ, {}, clear=True):
+        notify("t", "m")
+    assert captured == []
+    assert real.getvalue() == "\007"

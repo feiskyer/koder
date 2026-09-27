@@ -2,11 +2,16 @@
 
 import json
 
+import pytest
+
 from koder_agent.core.keybindings import (
     DEFAULT_KEYBINDINGS,
+    EXIT_CONFIRM_SECONDS,
+    DoublePressGate,
     KeyAction,
     KeybindingManager,
     normalize_key_sequence,
+    should_recall_history,
 )
 
 
@@ -131,3 +136,65 @@ def test_reset_removes_override(tmp_path):
     assert mgr.get_key("submit") == "c-m"
     mgr.reset("submit")
     assert mgr.get_key("submit") == "enter"  # Back to default
+
+
+# ---------------------------------------------------------------------------
+# Composer key semantics shared by the next renderer (§11.4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "row", "rows", "recalled", "direction", "expected"),
+    [
+        # Empty draft: history is always available.
+        ("", 0, 1, None, "up", True),
+        ("", 0, 1, None, "down", True),
+        # Text equal to the last recalled item, cursor on the boundary line.
+        ("hello", 0, 1, "hello", "up", True),
+        ("a\nb", 0, 2, "a\nb", "up", True),
+        ("a\nb", 1, 2, "a\nb", "down", True),
+        # Same recalled text but cursor not on the boundary: move in-line.
+        ("a\nb", 1, 2, "a\nb", "up", False),
+        ("a\nb", 0, 2, "a\nb", "down", False),
+        # A typed or edited draft never jumps into history.
+        ("typed", 0, 1, None, "up", False),
+        ("hello!", 0, 1, "hello", "up", False),
+        ("typed", 0, 1, None, "down", False),
+    ],
+)
+def test_history_recall_follows_the_codex_rule(text, row, rows, recalled, direction, expected):
+    assert (
+        should_recall_history(
+            text, cursor_row=row, line_count=rows, recalled=recalled, direction=direction
+        )
+        is expected
+    )
+
+
+def test_double_press_gate_arms_then_confirms_within_the_window():
+    now = [100.0]
+    gate = DoublePressGate(clock=lambda: now[0])
+    assert EXIT_CONFIRM_SECONDS == 2.0
+    assert gate.press() is False
+    assert gate.armed
+    now[0] += 1.9
+    assert gate.press() is True
+    assert not gate.armed
+
+
+def test_double_press_gate_expires_after_the_window():
+    now = [0.0]
+    gate = DoublePressGate(clock=lambda: now[0])
+    assert gate.press() is False
+    now[0] += 2.01
+    assert not gate.armed
+    assert gate.press() is False  # re-armed, not confirmed
+    assert gate.armed
+
+
+def test_double_press_gate_reset_disarms():
+    gate = DoublePressGate(clock=lambda: 5.0)
+    gate.press()
+    gate.reset()
+    assert not gate.armed
+    assert gate.press() is False

@@ -59,8 +59,24 @@ _SUBAGENT_DISPLAY_SINK: ContextVar[SubagentDisplaySink | None] = ContextVar(
     "koder_subagent_display_sink",
     default=None,
 )
+_CONSOLE_OUTPUT_ENABLED: ContextVar[bool] = ContextVar("koder_console_output_enabled", default=True)
 
 logger = logging.getLogger(__name__)
+
+
+def console_output_enabled() -> bool:
+    """Whether human-readable console output belongs on this task's stdout."""
+    return _CONSOLE_OUTPUT_ENABLED.get()
+
+
+@contextmanager
+def console_output_scope(enabled: bool) -> Iterator[None]:
+    """Separate protocol stdout from presentation without changing execution hooks."""
+    token = _CONSOLE_OUTPUT_ENABLED.set(enabled)
+    try:
+        yield
+    finally:
+        _CONSOLE_OUTPUT_ENABLED.reset(token)
 
 
 def current_tool_display_call() -> ToolDisplayCall | None:
@@ -108,6 +124,7 @@ def detached_display_context() -> Context:
     context = copy_context()
     context.run(_CURRENT_TOOL_CALL.set, None)
     context.run(_SUBAGENT_DISPLAY_SINK.set, None)
+    # Detached tasks still share process stdout; retain its protocol/console policy.
     return context
 
 

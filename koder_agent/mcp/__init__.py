@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable, List
 
 from rich.console import Console
+from rich.markup import escape
 
 from koder_agent.harness.channels.admission import ChannelAdmission
 from koder_agent.harness.channels.gate import (
@@ -56,6 +57,25 @@ except ImportError:  # pragma: no cover
 # the root logger is pinned high elsewhere.
 _console = Console(stderr=True)
 _logger = logging.getLogger(__name__)
+
+
+def _warn_user(message: str) -> None:
+    """Surface an MCP startup warning without corrupting a mounted next host.
+
+    Under the next renderer the raw stderr Console would reach HostStdout and
+    land in scrollback as sanitized ANSI junk; there the failure is recorded
+    on the owner (``startup_issues``), summarized in one line, and detailed by
+    ``/mcp``, so only log it.
+    """
+    _logger.warning(message)
+    try:
+        from koder_agent.ui.output import host_owns_terminal
+
+        if host_owns_terminal():
+            return
+    except Exception:
+        pass
+    _console.print(f"[yellow]⚠ {escape(message)}[/yellow]")
 
 
 @dataclass(frozen=True)
@@ -350,6 +370,8 @@ class MCPServerSet(list[MCPServer]):
         self._owner_state = _MCPServerOwnerState()
         self.reconnection_managers = self._owner_state.reconnection_managers
         self.prompt_registry = self._owner_state.prompt_registry
+        # Human-readable startup problems (failed or unapproved servers).
+        self.startup_issues: list[str] = []
         for server in initial_servers:
             self._owner_state.adopt(
                 server,
@@ -714,8 +736,8 @@ async def load_mcp_servers(
                         f"{source_path or 'an unknown project source'}. Review and approve "
                         "that source's current configuration to enable it."
                     )
-                    _logger.warning(approval_message)
-                    _console.print(f"[yellow]⚠ {approval_message}[/yellow]")
+                    owner.startup_issues.append(approval_message)
+                    _warn_user(approval_message)
                     continue
 
                 cb = channel_admissions.get(config.name)
@@ -781,7 +803,9 @@ async def load_mcp_servers(
                 _logger.error(f"Failed to create MCP server '{config.name}': {e}")
                 # Surface the failure to the user — the root logger is pinned
                 # high elsewhere, so a bare _logger.error() would be invisible.
-                _console.print(f"[yellow]⚠ MCP server '{config.name}' unavailable: {e}[/yellow]")
+                issue = f"MCP server '{config.name}' unavailable: {e}"
+                owner.startup_issues.append(issue)
+                _warn_user(issue)
                 continue
 
         # Try to discover prompts from connected servers

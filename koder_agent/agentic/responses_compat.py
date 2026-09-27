@@ -1,4 +1,4 @@
-"""Small compatibility helpers for Koder's LiteLLM Responses transport.
+"""Small compatibility helpers for Koder's Responses transports.
 
 Keep provider payloads out of failure messages. These helpers mirror the SDK's
 terminal-response, usage, and stream-lifetime contracts without depending on
@@ -12,8 +12,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from agents import ModelBehaviorError
+from agents.models import openai_responses as native_responses
 from agents.usage import Usage
 from openai import NotGiven, Omit
+from openai.types.responses import Response
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
 from ..harness.memory.budget import ContextPreflightError, estimate_model_request_preflight
@@ -87,6 +89,40 @@ def terminal_response_error(
     if event_type in {"response.failed", "response.incomplete", "error", "response.error"}:
         return ModelBehaviorError(f"Responses API returned terminal event '{event_type}'.")
     return None
+
+
+def native_terminal_response_error(event: Any) -> ModelBehaviorError | None:
+    """Keep the native SDK's terminal error, but raise it at the producer boundary.
+
+    SDK runners that raise in their async-for body can abandon the surrounding
+    model-run ContextVar generator. Reporting the same error from the model lets
+    that owner's context unwind normally instead of in an asyncgen finalizer.
+    Older SDKs without the native error constructors retain the existing
+    payload-free compatibility error.
+    """
+    event_type = _field(event, "type")
+    response = _field(event, "response")
+    if event_type in {"response.failed", "response.incomplete"}:
+        factory = getattr(native_responses, "response_terminal_failure_error", None)
+        if callable(factory):
+            failure = factory(event_type, response if isinstance(response, Response) else None)
+        else:
+            failure = terminal_response_error(response, event_type=event_type)
+    elif event_type in {"error", "response.error"}:
+        factory = getattr(native_responses, "response_error_event_failure_error", None)
+        if callable(factory):
+            failure = factory(event_type, event)
+        else:
+            failure = terminal_response_error(event_type=event_type)
+    else:
+        return None
+    if failure is not None:
+        # This terminal event previously made the runner leave its loop without
+        # consulting retry policy. Preserve that boundary even before any text
+        # was emitted: the native model's retry advice honors this per-error
+        # replay veto. Ordinary HTTP/connection errors never enter this helper.
+        failure.unsafe_to_replay = True
+    return failure
 
 
 def _cleanup_done(task: asyncio.Task) -> None:

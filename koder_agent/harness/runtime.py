@@ -62,9 +62,10 @@ class HarnessRuntime:
 
     async def run(self) -> int:
         from koder_agent.harness.channels.state import channel_state_scope
+        from koder_agent.mcp.elicitation import elicitation_handler_scope
         from koder_agent.mcp.notifications import notification_handler_scope
 
-        with channel_state_scope(), notification_handler_scope():
+        with channel_state_scope(), notification_handler_scope(), elicitation_handler_scope():
             try:
                 return await self._run()
             finally:

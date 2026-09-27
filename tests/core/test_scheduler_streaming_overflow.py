@@ -16,15 +16,13 @@ streaming UI (which avoids Rich Live), asserting:
 * end-to-end, a streaming turn that overflows once compacts and re-runs once.
 """
 
-import io
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from agents import RawResponsesStreamEvent
+from agents import RawResponsesStreamEvent, RunItemStreamEvent
 from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
-from rich.console import Console
-from rich.text import Text
 
 from koder_agent.harness.memory.auto_compact import AutoCompactManager
 
@@ -83,15 +81,21 @@ class _PartialThenErrorStreamResult:
 class _FakeStreamingUI:
     """Minimal StreamingOutputUI so _handle_streaming avoids Rich Live."""
 
-    def __init__(self):
+    def __init__(self, failure=None):
+        self.failure = failure
+        self.manager = None
+        self.finished = None
         self.final_text = None
-        self.final_content = None
 
-    def update_output(self, _renderable) -> None:
-        pass
+    def update_sections(self, manager):
+        self.manager = manager
+        if self.failure == "update":
+            raise ValueError("synthetic presentation update failure")
 
-    def set_final_content(self, renderable) -> None:
-        self.final_content = renderable
+    def finish_sections(self, phase=None, *, notice=None):
+        if self.failure == "finish":
+            raise ValueError("synthetic presentation finish failure")
+        self.finished = (phase, notice)
 
     def set_final_text(self, text: str) -> None:
         self.final_text = text
@@ -137,6 +141,58 @@ def _make_streaming_scheduler():
     return scheduler
 
 
+class _SuccessfulEventStream:
+    final_output = "provider succeeded"
+
+    def __init__(self, events=()):
+        self.events = events
+
+    async def stream_events(self):
+        for event in self.events:
+            yield event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["update", "finish"])
+async def test_semantic_observer_failure_does_not_replace_provider_success(failure):
+    with _patched_scheduler_env():
+        scheduler = _make_streaming_scheduler()
+        ui = _FakeStreamingUI(failure)
+        with patch(
+            "koder_agent.core.scheduler.Runner.run_streamed",
+            return_value=_SuccessfulEventStream(),
+        ):
+            assert await scheduler._handle_streaming("hi", streaming_ui=ui) == "provider succeeded"
+        assert not scheduler._last_turn_errored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identified", [False, True])
+async def test_distinct_handoffs_survive_strict_semantic_projection(identified):
+    events = []
+    for number in (1, 2):
+        item = SimpleNamespace(raw_item={"call_id": f"handoff-{number}"} if identified else {})
+        events.extend(
+            [
+                RunItemStreamEvent(name="handoff_requested", item=item),
+                RunItemStreamEvent(name="handoff_occured", item=item),
+            ]
+        )
+    with _patched_scheduler_env():
+        scheduler = _make_streaming_scheduler()
+        ui = _FakeStreamingUI()
+        with patch(
+            "koder_agent.core.scheduler.Runner.run_streamed",
+            return_value=_SuccessfulEventStream(events),
+        ):
+            await scheduler._handle_streaming("hi", streaming_ui=ui)
+    notices = [section for section in ui.manager.sections if "handoff" in section.content]
+    assert len(notices) == 4
+    assert [section.source_id for section in notices] == (
+        ["handoff-1", "handoff-1", "handoff-2", "handoff-2"] if identified else [None] * 4
+    )
+
+
 class TestHandleStreamingReRaisesOverflow:
     @pytest.mark.asyncio
     async def test_overflow_reraised_not_returned(self):
@@ -166,8 +222,10 @@ class TestHandleStreamingReRaisesOverflow:
         assert scheduler._last_turn_errored is True
 
     @pytest.mark.asyncio
-    async def test_non_overflow_error_preserves_partial_output_in_final_content(self):
-        """The fixed-bottom TUI must commit streamed output before the red error."""
+    async def test_non_overflow_error_keeps_partial_output_and_reports_failure(self):
+        """The TUI keeps streamed output and settles the turn as FAILED once."""
+        from koder_agent.ui.contracts import SectionPhase
+
         with _patched_scheduler_env():
             scheduler = _make_streaming_scheduler()
             ui = _FakeStreamingUI()
@@ -178,21 +236,12 @@ class TestHandleStreamingReRaisesOverflow:
                 result = await scheduler._handle_streaming("hi", streaming_ui=ui)
 
         assert "Execution error: boom" in result
-        assert ui.final_content is not None
-
-        rendered = io.StringIO()
-        Console(file=rendered, force_terminal=False, width=120).print(ui.final_content)
-        assert "partial output before failure" in rendered.getvalue()
-        assert "Execution error: boom" in rendered.getvalue()
-        assert "Please provide new instructions." in rendered.getvalue()
-
-        error_lines = [
-            renderable
-            for renderable in ui.final_content.renderables
-            if isinstance(renderable, Text) and "Execution error: boom" in renderable.plain
-        ]
-        assert len(error_lines) == 1
-        assert error_lines[0].style == "red"
+        assert result.endswith("Please provide new instructions.")
+        assert ui.manager.get_final_text() == "partial output before failure"
+        phase, notice = ui.finished
+        assert phase is SectionPhase.FAILED
+        assert notice.splitlines()[0] == "■ Request failed: boom"
+        assert ui.final_text is None
 
 
 class TestStreamingOverflowEndToEnd:
@@ -204,7 +253,10 @@ class TestStreamingOverflowEndToEnd:
 
             attempts = {"n": 0}
 
-            async def fake_handle_streaming(user_input, *, streaming_ui=None, run_input=None):
+            async def fake_handle_streaming(
+                user_input, *, render_output=True, streaming_ui=None, run_input=None
+            ):
+                assert render_output is False
                 attempts["n"] += 1
                 if attempts["n"] == 1:
                     # Simulate the real post-fix behavior: overflow re-raised.
@@ -227,7 +279,10 @@ class TestStreamingOverflowEndToEnd:
 
             attempts = {"n": 0}
 
-            async def always_overflow(user_input, *, streaming_ui=None, run_input=None):
+            async def always_overflow(
+                user_input, *, render_output=True, streaming_ui=None, run_input=None
+            ):
+                assert render_output is False
                 attempts["n"] += 1
                 raise _ContextOverflowError()
 

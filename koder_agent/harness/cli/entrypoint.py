@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 
-from koder_agent.harness.runtime import HarnessRuntime
-
 
 @dataclass(frozen=True)
 class RuntimeRequest:
@@ -55,6 +53,7 @@ def detect_first_arg(argv: list[str]) -> str | None:
 
     # The real parser is the single source of option arity. A second hand-kept
     # flag list previously treated --bare as valued and missed --image/plugin-dir.
+    # Global valued options such as --agent are not separate SUBCOMMANDS.
     options = {
         option: action
         for action in _build_cli_parser(None)._actions
@@ -108,5 +107,22 @@ def build_runtime_request(argv: list[str]) -> RuntimeRequest:
 
 
 async def run_harness_runtime(request: RuntimeRequest) -> int:
-    runtime = HarnessRuntime(request=request)
-    return await runtime.run()
+    from koder_agent.ui.startup import run_with_startup_terminal
+
+    return await run_with_startup_terminal(request, _runtime_type)
+
+
+def _runtime_type():
+    # Preserve the patchable export without importing SDKs just to parse argv.
+    runtime_type = globals().get("HarnessRuntime")
+    if runtime_type is None:
+        from koder_agent.harness.runtime import HarnessRuntime
+
+        runtime_type = globals()["HarnessRuntime"] = HarnessRuntime
+    return runtime_type
+
+
+def __getattr__(name):
+    if name == "HarnessRuntime":
+        return _runtime_type()
+    raise AttributeError(name)

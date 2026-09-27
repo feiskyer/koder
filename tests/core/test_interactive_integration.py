@@ -1,11 +1,10 @@
-"""Integration tests for VimModeManager, KeybindingManager, and TipManager in interactive REPL."""
+"""Integration tests for VimModeManager and KeybindingManager in interactive REPL."""
 
 from prompt_toolkit.enums import EditingMode
 
 from koder_agent.core.interactive import InteractivePrompt
 from koder_agent.core.keybindings import KeybindingManager
 from koder_agent.core.vim_mode import VimModeManager
-from koder_agent.harness.tips import TipManager
 
 
 class TestVimModeIntegration:
@@ -84,53 +83,6 @@ class TestKeybindingIntegration:
         assert "complete" in bindings
 
 
-class TestTipManagerIntegration:
-    """Test TipManager integration."""
-
-    def test_tip_manager_instantiation(self):
-        """TipManager should instantiate and return tips."""
-        tip_mgr = TipManager()
-        assert tip_mgr is not None
-
-        tip = tip_mgr.get_tip()
-        assert tip is not None
-        assert isinstance(tip, str)
-        assert "💡 Tip:" in tip
-
-    def test_tip_manager_cooldown(self):
-        """TipManager should not repeat tips within cooldown window."""
-        tip_mgr = TipManager(cooldown_window=5)
-
-        shown_tips = set()
-        for _ in range(5):
-            tip = tip_mgr.get_tip()
-            if tip:
-                shown_tips.add(tip)
-
-        # Should get different tips (up to 5 unique)
-        assert len(shown_tips) >= 2
-
-    def test_tip_manager_context_relevance(self):
-        """TipManager should filter tips by context relevance."""
-        tip_mgr = TipManager()
-
-        # Vim mode tip should show when not in vim mode
-        context = {"in_vim_mode": False}
-        for _ in range(20):  # Try a few times
-            tip = tip_mgr.get_tip(context=context)
-            if tip and "vim keybindings" in tip:
-                break
-        # Note: May not always show due to rotation, but shouldn't fail
-
-        # When in vim mode, vim tip should be filtered (checked by relevance_check)
-        tip_mgr2 = TipManager()
-        context_vim = {"in_vim_mode": True}
-        for _ in range(tip_mgr2._shown_history.maxlen + 5):
-            tip = tip_mgr2.get_tip(context=context_vim)
-            if tip:
-                assert "vim keybindings" not in tip
-
-
 class TestInteractivePromptIntegration:
     """Test integration of all managers in InteractivePrompt."""
 
@@ -153,22 +105,8 @@ class TestInteractivePromptIntegration:
         # Separately instantiate managers to validate they work
         vim_mgr = VimModeManager()
         kb_mgr = KeybindingManager()
-        tip_mgr = TipManager()
 
         # The test passes if all can be created without errors
         assert prompt is not None
         assert vim_mgr is not None
         assert kb_mgr is not None
-        assert tip_mgr is not None
-
-    def test_tip_manager_can_be_called_after_response(self):
-        """TipManager can provide tips after assistant responses."""
-        tip_mgr = TipManager()
-
-        # Simulate showing a tip after assistant response
-        context = {"model": "gpt-4o"}
-        tip = tip_mgr.get_tip(context=context)
-
-        assert tip is None or isinstance(tip, str)
-        if tip:
-            assert "💡 Tip:" in tip

@@ -7,6 +7,12 @@ import re
 from typing import Optional
 
 _FALSE_VALUES = {"0", "false", "no", "off", "disabled"}
+_SHELL_ERROR = re.compile(
+    r"^\s*(?:[\w./-]+:\s*)?(?:error|fatal):(?:\s|$)"
+    r"|^\s*Traceback \(most recent call last\):"
+    r"|\b(?:command not found|(?:command|syntax) error)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 _ALLOWED_SINGLE_WORDS = {
     "yes",
     "yeah",
@@ -151,16 +157,17 @@ class PromptSuggestionEngine:
         message_lower = last_assistant_message.lower()
 
         # Pattern 1: File path detection (highest priority)
-        # Match common file extensions and paths
-        file_pattern = r"\b([a-zA-Z0-9_/.-]+\.[a-zA-Z0-9]+)\b"
+        # Keep complete paths, including their leading / or ../. Do not stop
+        # inside a dotted directory name; allow trailing sentence punctuation.
+        file_pattern = r"(?<![\w/.-])([a-zA-Z0-9_/.-]+\.[a-zA-Z0-9]+)\.*(?![\w/.-])"
         file_matches = re.findall(file_pattern, last_assistant_message)
 
-        # Filter for valid-looking file paths (contain / or common extensions)
+        # A slash alone is not evidence of a file. Require a known extension
+        # on the final path component, without probing the filesystem.
         valid_files = [
             f
             for f in file_matches
-            if "/" in f
-            or any(
+            if any(
                 f.endswith(ext)
                 for ext in [
                     ".py",
@@ -207,8 +214,8 @@ class PromptSuggestionEngine:
             return "Fix the error"
 
         # Pattern 4: Build/compile mentions
-        build_keywords = ["build", "compile", "compilation"]
-        if any(keyword in message_lower for keyword in build_keywords):
+        # Match words rather than metadata keys such as build_time.
+        if re.search(r"\b(?:build(?:s|ing)?|compil(?:e[ds]?|ing|ation))\b", message_lower):
             return "Build the project"
 
         # Pattern 5: Lint/format mentions
@@ -344,8 +351,25 @@ class PromptSuggestionEngine:
         self,
         user_input: str,
         last_assistant: Optional[str] = None,
+        *,
+        result_kind: str = "assistant",
     ) -> Optional[str]:
-        """Generate a local next-prompt suggestion after a completed turn."""
+        """Generate a local suggestion appropriate to the actual result type.
+
+        Metadata and command results are not evidence for speculative actions,
+        including actions inferred from the user's request. Shell results may
+        suggest a fix for an explicit diagnostic, never an assistant-style
+        action inferred from ordinary output, paths or the original command.
+        """
+
+        if result_kind == "shell":
+            output = last_assistant or ""
+            # Bound scanning of potentially large command output, preserving
+            # both common diagnostic positions without touching the source.
+            diagnostic = output if len(output) <= 4096 else output[:2048] + "\n" + output[-2048:]
+            return "Fix the error" if _SHELL_ERROR.search(diagnostic) else None
+        if result_kind != "assistant":
+            return None
 
         context_suggestion = None
         if last_assistant:

@@ -521,7 +521,10 @@ class TestInteractiveApproverIntegration:
 
         svc = _fake_service(requires_approval=True, reason="mutating")
         svc.add_approval_rule = MagicMock()
-        approver = build_interactive_approver(reader=lambda _p: "a")
+        # As in production (session_flow wires rule_preview): the scope is shown.
+        approver = build_interactive_approver(
+            reader=lambda _p: "a", rule_preview=lambda _name, _args: "ls"
+        )
         token = set_tool_permission_context(svc, approver=approver)
         try:
             result = await enforce_tool_permission("run_shell", json.dumps({"command": "ls"}))
@@ -529,3 +532,34 @@ class TestInteractiveApproverIntegration:
             reset_tool_permission_context(token)
         assert result is None
         svc.add_approval_rule.assert_called_once()
+
+
+# -- sandbox degradation is a one-off consent: never offer session/always ------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,expected", [("y", True), ("a", False), ("s", False), ("n", False)])
+async def test_sandbox_degradation_prompt_offers_only_once_or_deny(answer, expected):
+    from koder_agent.harness.permissions.interactive_approver import build_interactive_approver
+    from koder_agent.harness.permissions.rule_sources import permission_session_scope
+    from koder_agent.tools.permission_context import (
+        approve_sandbox_degradation,
+        reset_tool_permission_context,
+        set_tool_permission_context,
+    )
+
+    prompts = []
+    approver = build_interactive_approver(
+        reader=lambda prompt: prompts.append(prompt) or answer,
+        rule_preview=lambda _name, _args: "touch:*",
+    )
+    token = set_tool_permission_context(_fake_service(), approver=approver)
+    try:
+        with permission_session_scope("s1"):
+            allowed = await approve_sandbox_degradation(
+                "run_shell", {"command": "touch x"}, "sandbox unavailable"
+            )
+    finally:
+        reset_tool_permission_context(token)
+    assert allowed is expected
+    assert "[a]" not in prompts[0] and "[s]" not in prompts[0]

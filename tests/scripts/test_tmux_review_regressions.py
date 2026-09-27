@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from scripts.tmux_feature_scenarios import DEFAULT_MANIFEST, _load_manifest
 
 
@@ -28,10 +30,26 @@ def test_config_fixture_checks_live_status_label_after_each_model_switch():
     switched_config, restored_config = [
         turn for turn in scenario["turns"] if turn.get("send") == "/config"
     ][1:]
-    assert "Model: claude-sonnet-4-6" in switched_config["expect_all"]
-    assert "Model: gpt-4.1" in restored_config["expect_all"]
-    assert switched_config["expect_bottom_all"] == ["Model: claude-sonnet-4-6"]
-    assert restored_config["expect_bottom_all"] == ["Model: gpt-4.1"]
+    # P6 status line: ``model · ~/cwd (branch) · N% context · mode`` (§11.1).
+    assert " claude-sonnet-4-6 · " in switched_config["expect_all"]
+    assert " gpt-4.1 · " in restored_config["expect_all"]
+    assert switched_config["expect_tail_all"] == [" claude-sonnet-4-6 · "]
+    assert restored_config["expect_tail_all"] == [" gpt-4.1 · "]
+
+
+@pytest.mark.parametrize(
+    ("suite", "name"),
+    [
+        ("slash_commands", "context"),
+        ("slash_commands", "model"),
+        ("slash_commands", "status"),
+        ("features", "mcp-configured-startup"),
+    ],
+)
+def test_model_identity_fixtures_do_not_depend_on_the_host_api_key(suite, name):
+    # Native model routing needs a key; a host OPENAI_API_KEY must not decide it.
+    scenario = _load_manifest(DEFAULT_MANIFEST)[suite][name]
+    assert scenario["env"]["KODER_API_KEY"].startswith("synthetic-")
 
 
 def test_permission_fixture_has_an_isolated_auxiliary_classifier():
@@ -60,7 +78,7 @@ def test_goal_clear_has_a_durable_empty_store_assertion():
 
 
 def test_streaming_cancel_scenario_checks_recovery_and_persistence():
-    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["streaming-cancel-recovery"]
+    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["next-host-cancel-recovery"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["fake_openai"]["port"] == 0
@@ -68,12 +86,13 @@ def test_streaming_cancel_scenario_checks_recovery_and_persistence():
     assert scenario["env"]["KODER_CONTEXT_WINDOW"] == "128000"
     assert any(turn.get("keys") == ["Escape"] for turn in scenario["turns"])
     assert any(
-        "Operation cancelled by user" in turn.get("expect_all", []) for turn in scenario["turns"]
+        "■ Interrupted · tell Koder what to do differently" in turn.get("expect_all", [])
+        for turn in scenario["turns"]
     )
     assert any(
         turn.get("send", "").startswith("!printf")
-        and "cancel-recovery-ok" in turn.get("expect_all", [])
-        and "cancel-recovery-ok" not in turn["send"]
+        and "next-cancel-recovery-ok" in turn.get("expect_all", [])
+        and "next-cancel-recovery-ok" not in turn["send"]
         for turn in scenario["turns"]
     )
     assert any("sqlite_contains" in assertion for assertion in scenario["post_assertions"])
@@ -81,7 +100,7 @@ def test_streaming_cancel_scenario_checks_recovery_and_persistence():
 
 
 def test_streaming_error_fixture_declares_its_synthetic_model_context_window():
-    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["fixed-bottom-error-history"]
+    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["next-fixed-bottom-error-history"]
 
     assert scenario["env"]["KODER_CONTEXT_WINDOW"] == "128000"
 
@@ -179,7 +198,7 @@ def test_version_scenario_checks_values_across_all_three_surfaces():
     assert "version: $RUNTIME_VERSION" in version_turn["expect_all"]
     assert "source: installed-package" in version_turn["expect_all"]
     assert "cli_banner: $RUNTIME_VERSION (Koder)" in version_turn["expect_all"]
-    assert "version: $RUNTIME_VERSION" in status_turn["expect_all"]
+    assert "(?m)^\\s*Version\\s+$RUNTIME_VERSION\\s*$" in status_turn["expect_regex"]
     assert cli_turn["expect_all"] == ["$RUNTIME_VERSION (Koder)", "version-cli-finished"]
     assert "--project" in cli_turn["send"]
     assert "| tee version-proof.txt" in cli_turn["send"]

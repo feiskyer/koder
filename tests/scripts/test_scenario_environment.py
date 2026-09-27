@@ -21,7 +21,7 @@ def test_scenario_launch_keeps_source_root_separate_from_import_paths(tmp_path, 
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(scenarios, "_tmux", tmux)
-    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_k: "| ⚡ Koder |\n│>")
+    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_k: "›")
     monkeypatch.setattr(scenarios, "_session_exists", lambda _session: True)
     monkeypatch.setattr(scenarios.shutil, "which", lambda _command: "/synthetic/uv")
     ref = scenarios.ScenarioRef("features", "env-test", {"turns": []})

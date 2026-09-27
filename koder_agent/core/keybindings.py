@@ -7,9 +7,13 @@ Loads default keybindings, merges with user overrides from
 from __future__ import annotations
 
 import json
+import time
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Literal, Optional
+
+# Second Ctrl+C on an empty draft within this window exits (§11.4).
+EXIT_CONFIRM_SECONDS = 2.0
 
 
 class KeyAction(str, Enum):
@@ -123,3 +127,56 @@ class KeybindingManager:
             json.dumps(self._overrides, indent=2),
             encoding="utf-8",
         )
+
+
+def should_recall_history(
+    text: str,
+    *,
+    cursor_row: int,
+    line_count: int,
+    recalled: str | None,
+    direction: Literal["up", "down"],
+) -> bool:
+    """Whether ↑/↓ should browse history instead of moving the cursor.
+
+    History is always available on an empty draft. With text present, only a
+    draft that still equals the last recalled entry browses, and only from its
+    first line (↑) or last line (↓); any edit turns the arrows back into
+    in-line movement, so multi-line drafts are never clobbered.
+    """
+    if not text:
+        return True
+    if recalled is None or text != recalled:
+        return False
+    if direction == "up":
+        return cursor_row == 0
+    return cursor_row >= line_count - 1
+
+
+class DoublePressGate:
+    """First press arms, a second press within ``window`` seconds confirms."""
+
+    def __init__(
+        self,
+        window: float = EXIT_CONFIRM_SECONDS,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._window = window
+        self._clock = clock
+        self._armed_at: float | None = None
+
+    @property
+    def armed(self) -> bool:
+        return self._armed_at is not None and self._clock() - self._armed_at <= self._window
+
+    def press(self) -> bool:
+        """Return True when this press confirms an armed gate."""
+        if self.armed:
+            self._armed_at = None
+            return True
+        self._armed_at = self._clock()
+        return False
+
+    def reset(self) -> None:
+        self._armed_at = None

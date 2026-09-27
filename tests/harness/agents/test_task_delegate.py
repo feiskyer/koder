@@ -1,7 +1,10 @@
 import asyncio
+import json
 import re
 import sys
+import threading
 import types
+from contextvars import copy_context
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +51,337 @@ def _patch_delegate_runtime(monkeypatch, fake_run, *, cleanup=None) -> None:
             "koder_agent.harness.agents.service._cleanup_agent_mcp_servers",
             cleanup,
         )
+
+
+def _track_child_sessions(monkeypatch, *, before_close=None, close_failure=False):
+    from koder_agent.core import session as session_module
+
+    original = session_module.EnhancedSQLiteSession
+    created = []
+
+    class TrackedSession(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.close_calls = 0
+            created.append(self)
+
+        def close(self):
+            self.close_calls += 1
+            if before_close is not None:
+                before_close(self)
+            super().close()
+            if close_failure:
+                raise RuntimeError("child session close failed")
+
+    monkeypatch.setattr(session_module, "EnhancedSQLiteSession", TrackedSession)
+    return original, created
+
+
+@pytest.mark.asyncio
+async def test_task_children_own_sdk_sessions_and_file_read_evidence(monkeypatch, tmp_path):
+    from koder_agent.harness.agents.runtime_context import (
+        agent_session_scope,
+        get_runtime_agent_session,
+    )
+    from koder_agent.tools import file as file_tools
+
+    original, sessions = _track_child_sessions(monkeypatch)
+    parent = original("delegate-parent", db_path=":memory:")
+    target = tmp_path / "shared-child-input.txt"
+    target.write_text("body must reach each child independently\n")
+    parent_only = tmp_path / "parent-only.txt"
+    parent_only.write_text("existing parent read evidence\n")
+    a_read, b_read = asyncio.Event(), asyncio.Event()
+    observed = {}
+
+    async def fake_run(_agent, prompt, **kwargs):
+        if prompt == "prompt-1":
+            await a_read.wait()
+        active = get_runtime_agent_session()
+        state = file_tools.get_file_state()
+        sdk_session = kwargs.get("session")
+        before_edit = file_tools.validate_read_file_for_edit(str(target))
+        parent_edit = file_tools.validate_read_file_for_edit(str(parent_only))
+        first = await file_tools.read_file.on_invoke_tool(None, json.dumps({"path": str(target)}))
+        if sdk_session is not None:
+            await sdk_session.add_items(
+                [{"role": "user", "content": prompt}, {"role": "assistant", "content": first}]
+            )
+        second = await file_tools.read_file.on_invoke_tool(None, json.dumps({"path": str(target)}))
+        observed[prompt] = {
+            "active": active,
+            "sdk": sdk_session,
+            "state": state,
+            "before_edit": before_edit,
+            "parent_edit": parent_edit,
+            "first": first,
+            "second": second,
+            "context": copy_context(),
+        }
+        if prompt == "prompt-0":
+            a_read.set()
+            await b_read.wait()
+        else:
+            b_read.set()
+        return SimpleNamespace(final_output=first)
+
+    _patch_delegate_runtime(monkeypatch, fake_run)
+    try:
+        await parent.add_items([{"role": "user", "content": "unchanged parent conversation"}])
+        with agent_session_scope(parent):
+            await file_tools.read_file.on_invoke_tool(None, json.dumps({"path": str(parent_only)}))
+            parent_state = parent.file_read_state
+            initial_items = await parent.get_items()
+            output = await asyncio.wait_for(_task_delegate_impl(_tasks(2)), 5)
+            assert get_runtime_agent_session() is parent
+            assert parent.file_read_state is parent_state
+            assert parent_state.has_been_read(str(parent_only))
+            assert not parent_state.has_been_read(str(target))
+            assert await parent.get_items() == initial_items
+
+        assert "Error:" not in output
+        assert len(observed) == len(sessions) == 2
+        assert len({session.session_id for session in sessions}) == 2
+        assert observed["prompt-0"]["state"] is not observed["prompt-1"]["state"]
+        for child in observed.values():
+            assert "body must reach each child independently" in child["first"]
+            assert "prior content still in context" in child["second"]
+            assert child["active"] is child["sdk"]
+            assert child["active"] is not parent
+            assert child["state"] is not parent_state
+            assert "not been read" in child["before_edit"]
+            assert "not been read" in child["parent_edit"]
+            assert child["context"].run(get_runtime_agent_session) is None
+        for session in sessions:
+            assert session.db_path == ":memory:"
+            assert session.close_calls == 1
+            with pytest.raises(RuntimeError, match="closed"):
+                _ = session.file_read_state
+    finally:
+        parent.close()
+        for session in sessions:
+            if not session._closed:
+                session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    ["success", "permission", "runner", "mcp", "runner+mcp", "close", "runner+close", "mcp+close"],
+)
+async def test_task_child_session_closes_on_every_exit(monkeypatch, failure):
+    from koder_agent.harness.agents.runtime_context import (
+        agent_session_scope,
+        get_runtime_agent_session,
+    )
+
+    original, sessions = _track_child_sessions(monkeypatch, close_failure="close" in failure)
+    parent = original("still-owned-parent", db_path=":memory:")
+    runs = []
+    cleanups = []
+
+    async def fake_run(_agent, _prompt, **kwargs):
+        runs.append((get_runtime_agent_session(), kwargs.get("session")))
+        if "runner" in failure:
+            raise RuntimeError("original child failure")
+        return SimpleNamespace(final_output="child success")
+
+    async def cleanup(*_args, **_kwargs):
+        cleanups.append(True)
+        if "mcp" in failure:
+            raise RuntimeError("MCP cleanup failed")
+
+    _patch_delegate_runtime(monkeypatch, fake_run, cleanup=cleanup)
+    if failure == "permission":
+        monkeypatch.setattr(
+            "koder_agent.tools.permission_context.subagent_permission_scope",
+            lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("permission failed")),
+        )
+    try:
+        with agent_session_scope(parent):
+            output = await _task_delegate_impl(_tasks(1))
+            assert get_runtime_agent_session() is parent
+            assert parent.file_read_state is not None
+        assert cleanups == [True]
+        assert len(sessions) == 1
+        assert sessions[0].db_path == ":memory:"
+        assert sessions[0].close_calls == 1
+        with pytest.raises(RuntimeError, match="closed"):
+            _ = sessions[0].file_read_state
+        if failure == "permission":
+            assert not runs and "permission failed" in output
+        else:
+            assert runs == [(sessions[0], sessions[0])]
+            if "runner" in failure:
+                assert "original child failure" in output
+                assert "cleanup failed" not in output and "session close failed" not in output
+            elif "mcp" in failure:
+                assert "MCP cleanup failed" in output
+                assert "child session close failed" not in output
+            elif failure == "close":
+                assert "child session close failed" in output
+            else:
+                assert "child success" in output
+    finally:
+        parent.close()
+        for session in sessions:
+            if not session._closed:
+                session.close()
+
+
+@pytest.mark.asyncio
+async def test_task_cancellation_joins_child_session_close_without_retiring_parent(monkeypatch):
+    from koder_agent.harness.agents.runtime_context import (
+        agent_session_scope,
+        get_runtime_agent_session,
+    )
+
+    started, release = threading.Event(), threading.Event()
+    close_threads = []
+    main_thread = threading.get_ident()
+
+    def wait_in_close(_session):
+        close_threads.append(threading.get_ident())
+        started.set()
+        release.wait(3)
+
+    original, sessions = _track_child_sessions(monkeypatch, before_close=wait_in_close)
+    parent = original("parent-during-child-close", db_path=":memory:")
+
+    async def fake_run(*_args, **_kwargs):
+        return SimpleNamespace(final_output="finished before close")
+
+    _patch_delegate_runtime(monkeypatch, fake_run)
+    task = None
+    try:
+        with agent_session_scope(parent):
+            task = asyncio.create_task(_task_delegate_impl(_tasks(1)))
+            async with asyncio.timeout(2):
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+            task.cancel("stop delegation")
+            await asyncio.sleep(0)
+            task.cancel("repeat cancellation")
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await asyncio.wait_for(task, 2)
+            assert cancelled.value.args == ("stop delegation",)
+            assert get_runtime_agent_session() is parent
+            assert parent.file_read_state is not None
+        assert len(sessions) == 1
+        assert sessions[0].close_calls == 1
+        assert close_threads and main_thread not in close_threads
+        with pytest.raises(RuntimeError, match="closed"):
+            _ = sessions[0].file_read_state
+    finally:
+        release.set()
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        parent.close()
+        for session in sessions:
+            if not session._closed:
+                session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "later_event",
+    ["none", "close_failure", "repeat_cancellation", "ordinary_failure_then_cancellation"],
+)
+async def test_cleanup_phase_retains_first_cancellation_through_session_close(
+    monkeypatch, later_event
+):
+    from koder_agent.harness.agents.runtime_context import (
+        agent_session_scope,
+        get_runtime_agent_session,
+    )
+
+    loop = asyncio.get_running_loop()
+    mcp_started, mcp_release = asyncio.Event(), asyncio.Event()
+    close_started, close_release = asyncio.Event(), threading.Event()
+
+    def block_close(_session):
+        loop.call_soon_threadsafe(close_started.set)
+        assert close_release.wait(3), "test did not release owned close"
+
+    original, sessions = _track_child_sessions(
+        monkeypatch,
+        before_close=block_close,
+        close_failure=later_event == "close_failure",
+    )
+    parent = original("parent-during-cleanup-cancellation", db_path=":memory:")
+
+    class Server:
+        async def cleanup(self):
+            mcp_started.set()
+            await mcp_release.wait()
+
+    async def create_agent(*_args, **_kwargs):
+        return SimpleNamespace(_koder_mcp_servers=[Server()])
+
+    async def run_agent(*_args, **kwargs):
+        assert get_runtime_agent_session() is kwargs["session"]
+        return SimpleNamespace(final_output="runner succeeded")
+
+    monkeypatch.setattr("koder_agent.agentic.create_dev_agent", create_agent)
+    monkeypatch.setattr("koder_agent.tools.get_all_tools", lambda: [])
+    monkeypatch.setattr("agents.Runner.run", run_agent)
+    if later_event == "ordinary_failure_then_cancellation":
+        from koder_agent.harness.agents import service as agent_service
+
+        original_cleanup = agent_service._cleanup_agent_mcp_servers
+
+        async def fail_after_cleanup(*args, **kwargs):
+            await original_cleanup(*args, **kwargs)
+            # Legacy Server.cleanup ordinary errors are suppressed by the
+            # MCP owner. Inject at the boundary consumed by task_delegate.
+            raise RuntimeError("earlier MCP cleanup failure")
+
+        monkeypatch.setattr(agent_service, "_cleanup_agent_mcp_servers", fail_after_cleanup)
+    task = None
+    try:
+        with agent_session_scope(parent):
+            task = asyncio.create_task(_task_delegate_impl(_tasks(1)))
+            await asyncio.wait_for(mcp_started.wait(), 2)
+            first_message = "first cancellation during MCP cleanup"
+            if later_event != "ordinary_failure_then_cancellation":
+                task.cancel(first_message)
+                await asyncio.sleep(0)
+            mcp_release.set()
+            await asyncio.wait_for(close_started.wait(), 2)
+            if later_event == "repeat_cancellation":
+                task.cancel("second cancellation during SQLite close")
+                await asyncio.sleep(0)
+            elif later_event == "ordinary_failure_then_cancellation":
+                first_message = "first cancellation during SQLite close"
+                task.cancel(first_message)
+                await asyncio.sleep(0)
+            assert not task.done()
+            close_release.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await asyncio.wait_for(task, 2)
+            assert cancelled.value.args == (first_message,)
+            assert get_runtime_agent_session() is parent
+            assert parent.file_read_state is not None
+        assert len(sessions) == 1
+        assert sessions[0].close_calls == 1
+        with pytest.raises(RuntimeError, match="closed"):
+            _ = sessions[0].file_read_state
+    finally:
+        mcp_release.set()
+        close_release.set()
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        parent.close()
+        for session in sessions:
+            if not session._closed:
+                original.close(session)
 
 
 def test_task_delegate_schema_advertises_default_batch_limit(monkeypatch):
@@ -728,9 +1062,12 @@ def test_task_delegate_respects_explicit_agent_model(monkeypatch):
 
 
 def test_task_delegate_uses_deny_approver_not_inherited_prompt(monkeypatch):
-    """Review finding 7: a delegated subagent must not inherit the interactive
-    approver (which would let it prompt the user); it runs under an always-deny
-    approver with the inherited permission service preserved."""
+    """Review finding 7: a delegated subagent must not inherit the parent's
+    approver (which would let it prompt the user directly); without a managed
+    approval channel (unmanaged broker, headless, plain approver: D4) it runs
+    under an always-deny approver with the inherited permission service
+    preserved. The routed next-renderer path is pinned in
+    ``test_subagent_approval_routing.py``."""
     import asyncio
 
     from koder_agent.tools.permission_context import (
@@ -819,3 +1156,41 @@ def test_task_delegate_closes_agent_owner_on_every_exit(monkeypatch, failure_bou
         assert "Error:" in output
     assert server.cleanup_count == 1
     assert agent._koder_mcp_servers is None
+
+
+@pytest.mark.asyncio
+async def test_one_cancelled_child_does_not_cancel_siblings_or_parent(monkeypatch):
+    """J11: a child whose own run is cancelled is reported, not propagated.
+
+    The parent is not being cancelled, so the batch keeps the successful and
+    failed siblings' outcomes and returns a normal report with each child's
+    terminal status; the cancelled child's display row ends as cancelled.
+    """
+    from koder_agent.core.display_context import subagent_display_scope
+
+    monkeypatch.setenv("KODER_TASK_DELEGATE_MAX_BATCH_SIZE", "3")
+    monkeypatch.setenv("KODER_TASK_DELEGATE_MAX_CONCURRENCY", "3")
+    events = []
+
+    async def fake_run(agent, prompt, **kwargs):
+        if prompt == "prompt-2":
+            await asyncio.sleep(0)
+            asyncio.current_task().cancel()
+            await asyncio.sleep(1)
+        await asyncio.sleep(0.02)
+        if prompt == "prompt-1":
+            raise RuntimeError("child failed")
+        return SimpleNamespace(final_output=f"result-{prompt}")
+
+    _patch_delegate_runtime(monkeypatch, fake_run)
+
+    with subagent_display_scope(events.append):
+        parent = asyncio.create_task(_task_delegate_impl(_tasks(3)))
+        output = await asyncio.wait_for(parent, 2)
+
+    assert not parent.cancelled()
+    assert "## Task 1: task-0\n\nresult-prompt-0" in output
+    assert "## Task 2: task-1\n\nError: child failed" in output
+    assert "## Task 3: task-2\n\nCancelled:" in output
+    finals = {event.identity.order: event.kind for event in events if event.kind != "started"}
+    assert finals == {0: "completed", 1: "failed", 2: "cancelled"}

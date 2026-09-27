@@ -1,9 +1,14 @@
 """Agent definitions and hooks for Koder."""
 
 import asyncio
+import contextvars
+import dataclasses
+import datetime
+import email.utils
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -33,13 +38,12 @@ from rich.console import Console
 from tenacity import (
     RetryCallState,
     retry,
-    retry_if_exception_type,
     stop_after_attempt,
-    wait_random_exponential,
 )
 
 from ..auth.tool_utils import clean_json_schema
 from ..config import get_config
+from ..core.working_indicator import working_indicator
 from ..harness.agents.definitions import get_agent_definitions
 from ..harness.execution_context import get_execution_cwd
 from ..harness.memory.budget import ContextPreflightError, estimate_model_request_preflight
@@ -57,10 +61,12 @@ from ..utils.client import (
 )
 from ..utils.model_info import get_maximum_output_tokens, should_use_reasoning_param
 from ..utils.prompts import KODER_SYSTEM_PROMPT
+from .call_ids import CallIdDisambiguator, seen_call_ids
 from .oauth_model import OAuthAwareLitellmModel
 from .responses_compat import (
     check_responses_request_budget,
     close_provider_stream,
+    native_terminal_response_error,
     present_request_value,
     responses_usage,
     terminal_response_error,
@@ -109,6 +115,18 @@ class PreflightOpenAIResponsesModel(OpenAIResponsesModel):
             model=str(self.model),
         )
         return create_kwargs
+
+    async def stream_response(self, *args, **kwargs):
+        # Keep native generators with task-local scopes in this consuming task.
+        # Do not use the background close helper for an SDK generator.
+        async with aclosing(super().stream_response(*args, **kwargs)) as stream:
+            async for event in stream:
+                if failure := native_terminal_response_error(event):
+                    # Preserve the SDK's error and prior deltas. The already
+                    # terminal failure becomes an exception here, before the
+                    # SDK runner can abandon its model_run_owner generator.
+                    raise failure
+                yield event
 
 
 def _safe_mcp_name_part(value: str) -> str:
@@ -360,10 +378,148 @@ _BRIEF_MODE_INSTRUCTION = (
 )
 
 
-def _log_api_error_on_retry(details):
-    """Log user-friendly error messages before retry attempts.
+# Longest server-requested wait Koder will sit through before retrying. A
+# longer hint (e.g. an exhausted daily quota) fails fast instead of retrying
+# early into the same rejection or hanging the turn.
+MAX_RETRY_AFTER_SECONDS = 60.0
+_STREAM_MAX_TRIES = 5
+_NONSTREAM_MAX_TRIES = 3
 
-    Called before a scheduled retry.
+_RETRY_HINT_COMPOUND = re.compile(
+    r"(?:try again|retry)\s+(?:in|after)\s+(\d+)\s*m\s*(\d+(?:\.\d+)?)\s*s\b", re.IGNORECASE
+)
+_RETRY_HINT = re.compile(
+    r"(?:try again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*"
+    r"(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)\b",
+    re.IGNORECASE,
+)
+_RETRY_REASONS = {
+    "rate_limit": "rate limited",
+    "overloaded": "provider overloaded",
+    "server": "server error",
+    "timeout": "timed out",
+    "connection": "connection lost",
+}
+# The retry owner of the current non-streaming call (a scope for UI clearing).
+_RETRY_OWNER: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "koder_retry_owner", default=None
+)
+
+
+def _error_status_code(exc: BaseException) -> int | None:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    return status_code if isinstance(status_code, int) else None
+
+
+def _error_headers(exc: BaseException) -> list[Any]:
+    sources = [
+        getattr(exc, "litellm_response_headers", None),
+        getattr(getattr(exc, "response", None), "headers", None),
+        getattr(exc, "headers", None),
+    ]
+    return [source for source in sources if source is not None and hasattr(source, "get")]
+
+
+def _parse_retry_after_header(value: Any) -> float | None:
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        seconds = (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def retry_after_seconds(exc: BaseException) -> float | None:
+    """Server-requested wait from ``Retry-After``/``retry-after-ms`` or the message.
+
+    Recognizes provider phrasing such as ``Please try again in 20s``,
+    ``try again in 1m30s`` and ``try again in 250ms``. ``None`` when absent.
+    """
+    for headers in _error_headers(exc):
+        try:
+            millis = headers.get("retry-after-ms")
+            if millis is not None:
+                value = _parse_retry_after_header(millis)
+                if value is not None:
+                    return value / 1000
+            seconds = headers.get("retry-after")
+            if seconds is not None:
+                value = _parse_retry_after_header(seconds)
+                if value is not None:
+                    return value
+        except Exception:
+            continue
+    message = str(exc)
+    compound = _RETRY_HINT_COMPOUND.search(message)
+    if compound:
+        return int(compound.group(1)) * 60 + float(compound.group(2))
+    match = _RETRY_HINT.search(message)
+    if match is None:
+        return None
+    amount, unit = float(match.group(1)), match.group(2).lower()
+    if unit.startswith("ms") or unit.startswith("milli"):
+        return amount / 1000
+    if unit.startswith("m"):
+        return amount * 60
+    return amount
+
+
+def _retry_reason(exc: BaseException) -> str:
+    """Short, human reason for the spinner: ``rate limited``, ``server error``…"""
+    from ..agentic.api_errors import classify_api_error
+
+    classified = classify_api_error(exc, status_code=_error_status_code(exc))
+    return _RETRY_REASONS.get(classified.category.value, "provider error")
+
+
+def _retry_wait_seconds(exc: BaseException, attempt: int) -> float | None:
+    """Seconds to wait before the next attempt, or ``None`` to stop retrying.
+
+    A server hint wins (it knows when capacity returns) unless it exceeds
+    :data:`MAX_RETRY_AFTER_SECONDS`. Otherwise full-jitter backoff with
+    ceilings 1, 2, 4, 8 seconds.
+    """
+    hint = retry_after_seconds(exc)
+    if hint is not None:
+        return hint if hint <= MAX_RETRY_AFTER_SECONDS else None
+    return random.uniform(0, 2 ** (attempt - 1))
+
+
+def _without_provider_retries(model_settings: ModelSettings) -> ModelSettings:
+    """Make Koder's loop the only retry owner for one provider request.
+
+    LiteLLM (``litellm.num_retries``) and the OpenAI SDK inside it
+    (``max_retries``) retry on their own; nested under Koder's loop a single
+    failing turn fanned out into ~18 invisible requests. Explicit caller
+    settings are kept.
+    """
+    if not dataclasses.is_dataclass(model_settings) or isinstance(model_settings, type):
+        return model_settings  # duck-typed settings carry no request kwargs
+    extra_args = dict(model_settings.extra_args or {})
+    extra_args.setdefault("num_retries", 0)
+    extra_args.setdefault("max_retries", 0)
+    return dataclasses.replace(model_settings, extra_args=extra_args)
+
+
+def _log_api_error_on_retry(details):
+    """Log and surface a scheduled retry.
+
+    ``details``: ``exception``, ``tries`` (the attempt that failed),
+    ``max_tries`` and, when a retry is actually scheduled, ``wait`` seconds.
+    With ``wait`` the working indicator shows ``retrying 2/5 in 8s · <reason>``;
+    ``key`` scopes the notice so its owner alone clears it.
     """
     from ..agentic.api_errors import classify_api_error
 
@@ -371,25 +527,44 @@ def _log_api_error_on_retry(details):
     if exc_info is None:
         return
 
-    # Extract status code if available
-    status_code = None
-    if hasattr(exc_info, "status_code"):
-        status_code = exc_info.status_code
-    elif hasattr(exc_info, "response") and hasattr(exc_info.response, "status_code"):
-        status_code = exc_info.response.status_code
-
-    classified = classify_api_error(exc_info, status_code=status_code)
+    classified = classify_api_error(exc_info, status_code=_error_status_code(exc_info))
+    tries = int(details.get("tries", 0) or 0)
+    max_tries = int(details.get("max_tries", 0) or 0)
 
     # Log user-friendly message
     if classified.should_retry:
         logger.info(
             "API error (will retry): %s [attempt %d/%d]",
             classified.user_message,
-            details.get("tries", 0),
-            details.get("max_tries", 0),
+            tries,
+            max_tries,
         )
     else:
         logger.error("API error (not retryable): %s", classified.user_message)
+
+    wait = details.get("wait")
+    if wait is not None:
+        working_indicator.set_retry(
+            attempt=tries + 1,
+            max_attempts=max_tries,
+            wait_seconds=float(wait),
+            reason=_retry_reason(exc_info),
+            key=details.get("key"),
+        )
+
+
+def _nonstream_retry_allowed(state: RetryCallState) -> bool:
+    exc = state.outcome.exception() if state.outcome is not None else None
+    if not isinstance(exc, LITELLM_RETRYABLE_ERRORS):
+        return False
+    hint = retry_after_seconds(exc)
+    return hint is None or hint <= MAX_RETRY_AFTER_SECONDS
+
+
+def _nonstream_retry_wait(state: RetryCallState) -> float:
+    exc = state.outcome.exception() if state.outcome is not None else None
+    wait = _retry_wait_seconds(exc, state.attempt_number) if exc is not None else None
+    return 0.0 if wait is None else wait
 
 
 def _log_nonstream_api_retry(state: RetryCallState) -> None:
@@ -397,7 +572,9 @@ def _log_nonstream_api_retry(state: RetryCallState) -> None:
         {
             "exception": state.outcome.exception() if state.outcome is not None else None,
             "tries": state.attempt_number,
-            "max_tries": 3,
+            "max_tries": _NONSTREAM_MAX_TRIES,
+            "wait": state.next_action.sleep if state.next_action is not None else None,
+            "key": _RETRY_OWNER.get(),
         }
     )
 
@@ -628,13 +805,6 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         )
         return await litellm.aresponses(**aresponses_kwargs)
 
-    @retry(
-        retry=retry_if_exception_type(LITELLM_RETRYABLE_ERRORS),
-        stop=stop_after_attempt(3),
-        wait=wait_random_exponential(multiplier=1),
-        before_sleep=_log_nonstream_api_retry,
-        reraise=True,
-    )
     async def get_response(
         self,
         system_instructions: str | None,
@@ -646,6 +816,49 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         tracing,
         previous_response_id: str | None = None,
         conversation_id: str | None = None,  # unused for LiteLLM responses
+        prompt: Any | None = None,
+    ) -> ModelResponse:
+        owner = object()
+        token = _RETRY_OWNER.set(owner)
+        try:
+            response = await self._get_response_with_retries(
+                system_instructions,
+                input,
+                _without_provider_retries(model_settings),
+                tools,
+                output_schema,
+                handoffs,
+                tracing,
+                previous_response_id=previous_response_id,
+                conversation_id=conversation_id,
+                prompt=prompt,
+            )
+            output = getattr(response, "output", None)
+            if isinstance(output, list):
+                response.output = CallIdDisambiguator(seen_call_ids(input)).rewrite_output(output)
+            return response
+        finally:
+            _RETRY_OWNER.reset(token)
+            working_indicator.clear_retry(key=owner)
+
+    @retry(
+        retry=_nonstream_retry_allowed,
+        stop=stop_after_attempt(_NONSTREAM_MAX_TRIES),
+        wait=_nonstream_retry_wait,
+        before_sleep=_log_nonstream_api_retry,
+        reraise=True,
+    )
+    async def _get_response_with_retries(
+        self,
+        system_instructions: str | None,
+        input: str | list,
+        model_settings: ModelSettings,
+        tools: list,
+        output_schema,
+        handoffs: list,
+        tracing,
+        previous_response_id: str | None = None,
+        conversation_id: str | None = None,
         prompt: Any | None = None,
     ) -> ModelResponse:
         # Clean tools for GitHub Copilot compatibility
@@ -838,62 +1051,77 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                 handoffs,
             )
 
-        max_tries = 5
+        model_settings = _without_provider_retries(model_settings)
+        max_tries = _STREAM_MAX_TRIES
         attempt = 0
+        # Scopes the spinner's retry notice to this stream: a concurrent
+        # subagent's stream cannot clear it, and it never outlives the call.
+        owner = object()
 
-        while True:
-            attempt += 1
-            yielded_any = False
-            try:
-                if self._should_use_responses_api():
-                    source = self._stream_via_responses_api(
-                        system_instructions,
-                        input,
-                        model_settings,
-                        cleaned_tools,
-                        output_schema,
-                        handoffs,
-                        tracing,
-                        previous_response_id=previous_response_id,
-                        prompt=prompt,
-                    )
-                else:
-                    source = super().stream_response(
-                        system_instructions,
-                        input,
-                        model_settings,
-                        cleaned_tools,
-                        output_schema,
-                        handoffs,
-                        tracing,
-                        previous_response_id=previous_response_id,
-                        conversation_id=conversation_id,
-                        prompt=prompt,
-                    )
+        try:
+            while True:
+                attempt += 1
+                yielded_any = False
+                try:
+                    if self._should_use_responses_api():
+                        source = self._stream_via_responses_api(
+                            system_instructions,
+                            input,
+                            model_settings,
+                            cleaned_tools,
+                            output_schema,
+                            handoffs,
+                            tracing,
+                            previous_response_id=previous_response_id,
+                            prompt=prompt,
+                        )
+                    else:
+                        source = super().stream_response(
+                            system_instructions,
+                            input,
+                            model_settings,
+                            cleaned_tools,
+                            output_schema,
+                            handoffs,
+                            tracing,
+                            previous_response_id=previous_response_id,
+                            conversation_id=conversation_id,
+                            prompt=prompt,
+                        )
 
-                # SDK generators own task-local tracing scopes. Closing them in
-                # the consuming task avoids delayed GC cleanup in a new context.
-                async with aclosing(source):
-                    async for chunk in source:
-                        yielded_any = True
-                        yield chunk
-                return
-            except LITELLM_RETRYABLE_ERRORS as exc:
-                # Once any chunk has been emitted downstream, a retry would
-                # replay partial output. Propagate instead.
-                if yielded_any or attempt >= max_tries:
-                    raise
-                _log_api_error_on_retry(
-                    {
-                        "exception": exc,
-                        "tries": attempt,
-                        "max_tries": max_tries,
-                    }
-                )
-                # Same full-jitter ceilings as non-streaming retries: 1, 2, 4, 8.
-                wait = random.uniform(0, 2 ** (attempt - 1))
-                await asyncio.sleep(wait)
-                continue
+                    # SDK generators own task-local tracing scopes. Closing them in
+                    # the consuming task avoids delayed GC cleanup in a new context.
+                    call_ids = CallIdDisambiguator(seen_call_ids(input))
+                    async with aclosing(source):
+                        async for chunk in source:
+                            if not yielded_any:
+                                # The retried attempt is answering: drop the notice.
+                                working_indicator.clear_retry(key=owner)
+                            yielded_any = True
+                            yield call_ids.rewrite_event(chunk)
+                    return
+                except LITELLM_RETRYABLE_ERRORS as exc:
+                    # Once any chunk has been emitted downstream, a retry would
+                    # replay partial output. Propagate instead.
+                    if yielded_any or attempt >= max_tries:
+                        raise
+                    # Honors Retry-After / "try again in Ns"; None = hint too long.
+                    wait = _retry_wait_seconds(exc, attempt)
+                    if wait is None:
+                        raise
+                    _log_api_error_on_retry(
+                        {
+                            "exception": exc,
+                            "tries": attempt,
+                            "max_tries": max_tries,
+                            "wait": wait,
+                            "key": owner,
+                        }
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+        finally:
+            working_indicator.clear_retry(key=owner)
 
 
 def _get_skills_metadata(config) -> str:

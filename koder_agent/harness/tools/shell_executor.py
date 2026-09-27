@@ -36,6 +36,10 @@ from koder_agent.harness.sandbox.enforcement import (
 from koder_agent.harness.sandbox.sdk_backend import execute_with_sdk_backend
 from koder_agent.harness.sandbox_settings import is_excluded_command, resolve_sandbox_settings
 from koder_agent.harness.session_env import build_sandbox_env, build_subprocess_env
+from koder_agent.harness.termination import (
+    register_foreground_group,
+    unregister_foreground_group,
+)
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -273,6 +277,43 @@ def _kill_process_group(process: asyncio.subprocess.Process) -> None:
     _signal_process_group(process, signal.SIGKILL)
 
 
+async def _kill_after_cancel(process: asyncio.subprocess.Process) -> None:
+    """SIGKILL the whole group of a cancelled command, then reap it (bounded).
+
+    The kill is sent first and unconditionally, so a repeated cancel during the
+    drain can only shorten reaping, never leave the tree running. The drain is
+    bounded because a descendant that escaped the group may still hold a pipe.
+    """
+    _kill_process_group(process)
+    try:
+        await asyncio.wait_for(process.communicate(), timeout=2)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        pass
+
+
+async def _spawn_owned(
+    spawn: Awaitable[asyncio.subprocess.Process],
+) -> asyncio.subprocess.Process:
+    """Start a subprocess so that a cancel during start-up kills its whole group.
+
+    Cancelling asyncio's own spawn makes it SIGKILL only the direct child and
+    then wait for *every* pipe holder to exit, so a grandchild (or a child that
+    traps signals in a subshell) would keep the cancelled tool alive for the
+    command's full duration and survive it. Instead, let the spawn finish, then
+    kill the group and re-raise the cancellation.
+    """
+    task = asyncio.ensure_future(spawn)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(task)
+        if not task.cancelled() and task.exception() is None:
+            await _kill_after_cancel(task.result())
+        raise
+
+
 async def _drain_after_kill(
     process: asyncio.subprocess.Process, timeout: float = 1.0
 ) -> tuple[str, str]:
@@ -487,27 +528,35 @@ async def _run_foreground_unsandboxed(
     child_env = build_subprocess_env(session_id)
     # Own process group so a timeout kills the whole tree, not just the wrapper.
     if IS_WINDOWS:
-        process = await asyncio.create_subprocess_exec(
-            "powershell.exe",
-            "-NoProfile",
-            "-Command",
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=child_env,
-            cwd=get_execution_cwd(),
-            **_new_session_kwargs(),
+        process = await _spawn_owned(
+            asyncio.create_subprocess_exec(
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                command,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=child_env,
+                cwd=get_execution_cwd(),
+                **_new_session_kwargs(),
+            )
         )
     else:
-        process = await asyncio.create_subprocess_shell(
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=child_env,
-            cwd=get_execution_cwd(),
-            **_new_session_kwargs(),
+        process = await _spawn_owned(
+            asyncio.create_subprocess_shell(
+                command,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=child_env,
+                cwd=get_execution_cwd(),
+                **_new_session_kwargs(),
+            )
         )
 
+    # Tracked so a SIGHUP/SIGTERM of Koder kills the tree instead of orphaning it.
+    tracked_pgid = register_foreground_group(getattr(process, "pid", None))
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
@@ -525,13 +574,10 @@ async def _run_foreground_unsandboxed(
         return ShellExecutionResult(status="error", output=timeout_output)
     except asyncio.CancelledError:
         # ESC/cancel: kill the detached process tree before propagating
-        _kill_process_group(process)
-        # Brief drain so killpg's SIGKILL has time to reap
-        try:
-            await asyncio.wait_for(process.communicate(), timeout=2)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            pass
+        await _kill_after_cancel(process)
         raise  # Re-raise so the SDK knows the turn was cancelled
+    finally:
+        unregister_foreground_group(tracked_pgid)
 
     output = stdout.decode("utf-8", errors="replace").strip()
     stderr_text = stderr.decode("utf-8", errors="replace").strip()
@@ -746,25 +792,31 @@ async def execute_shell_command(
         child_env = build_subprocess_env(session_id)
         # Own process group so terminate() can signal the whole tree.
         if IS_WINDOWS:
-            process = await asyncio.create_subprocess_exec(
-                "powershell.exe",
-                "-NoProfile",
-                "-Command",
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=child_env,
-                cwd=get_execution_cwd(),
-                **_new_session_kwargs(),
+            process = await _spawn_owned(
+                asyncio.create_subprocess_exec(
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    command,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=child_env,
+                    cwd=get_execution_cwd(),
+                    **_new_session_kwargs(),
+                )
             )
         else:
-            process = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=child_env,
-                cwd=get_execution_cwd(),
-                **_new_session_kwargs(),
+            process = await _spawn_owned(
+                asyncio.create_subprocess_shell(
+                    command,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=child_env,
+                    cwd=get_execution_cwd(),
+                    **_new_session_kwargs(),
+                )
             )
         shell = BackgroundProcess(
             shell_id=shell_id,
@@ -818,13 +870,16 @@ async def execute_powershell_command(
 
     if run_in_background:
         shell_id = str(uuid.uuid4())[:8]
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=child_env,
-            cwd=get_execution_cwd(),
-            **_new_session_kwargs(),
+        process = await _spawn_owned(
+            asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=child_env,
+                cwd=get_execution_cwd(),
+                **_new_session_kwargs(),
+            )
         )
         shell = BackgroundProcess(
             shell_id=shell_id,
@@ -845,14 +900,18 @@ async def execute_powershell_command(
             shell_id=shell_id,
         )
 
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=child_env,
-        cwd=get_execution_cwd(),
-        **_new_session_kwargs(),
+    process = await _spawn_owned(
+        asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=child_env,
+            cwd=get_execution_cwd(),
+            **_new_session_kwargs(),
+        )
     )
+    tracked_pgid = register_foreground_group(getattr(process, "pid", None))
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
@@ -862,6 +921,11 @@ async def execute_powershell_command(
             status="error",
             output=f"PowerShell command timed out after {timeout} seconds",
         )
+    except asyncio.CancelledError:
+        await _kill_after_cancel(process)
+        raise
+    finally:
+        unregister_foreground_group(tracked_pgid)
 
     output = stdout.decode("utf-8", errors="replace").strip()
     stderr_text = stderr.decode("utf-8", errors="replace").strip()

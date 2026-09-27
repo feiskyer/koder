@@ -4,6 +4,9 @@ import copy
 import json
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
 
 from scripts import tmux_feature_scenarios as scenarios
 from scripts.fake_openai_chat_server import _Handler as FakeOpenAIHandler
@@ -34,18 +37,67 @@ def test_tui_feature_scenario_manifest_covers_all_runtime_commands():
     assert errors == []
 
 
+@pytest.mark.parametrize("renderer", ["legacy", "next"])
+def test_manifest_rejects_a_renderer_field(renderer):
+    # next is the only interactive renderer; a scenario cannot select another.
+    manifest = copy.deepcopy(_load_manifest(DEFAULT_MANIFEST))
+    manifest["slash_commands"]["status"]["renderer"] = renderer
+
+    assert "slash_commands/status: renderer is no longer a scenario field" in validate_manifest(
+        manifest
+    )
+
+
+def test_renderer_argument_is_not_available(monkeypatch):
+    monkeypatch.setattr(
+        scenarios.sys,
+        "argv",
+        ["tmux_feature_scenarios.py", "--run", "status", "--renderer", "next"],
+    )
+
+    with pytest.raises(SystemExit) as error:
+        scenarios.parse_args()
+    assert error.value.code == 2
+
+
+def test_main_runs_each_selected_scenario(tmp_path, monkeypatch):
+    refs = [
+        scenarios.ScenarioRef("features", "first", {}),
+        scenarios.ScenarioRef("features", "second", {}),
+    ]
+    calls = []
+    monkeypatch.setattr(
+        scenarios.sys,
+        "argv",
+        ["tmux_feature_scenarios.py", "--run-all", "--output-dir", str(tmp_path)],
+    )
+    monkeypatch.setattr(scenarios, "_load_manifest", lambda _path: {})
+    monkeypatch.setattr(scenarios, "validate_manifest", lambda *_a, **_kw: [])
+    monkeypatch.setattr(scenarios, "select_scenarios", lambda *_a: refs)
+    monkeypatch.setattr(scenarios.shutil, "which", lambda _name: "/fixture/tmux")
+
+    def run(ref, **kwargs):
+        calls.append((ref, kwargs))
+        return True
+
+    monkeypatch.setattr(scenarios, "run_scenario", run)
+
+    assert scenarios.main() == 0
+    assert calls == [(ref, {"output_dir": tmp_path}) for ref in refs]
+
+
 def test_bottom_assertions_only_scan_the_visible_capture_tail():
-    capture = "old output\nmid prompt | ⚡ Koder |\n" + "\n".join(
+    capture = "old output\nmid prompt marker\n" + "\n".join(
         ["line 1", "line 2", "line 3", "line 4", "line 5", "status tail"]
     )
 
-    assert not _bottom_assertions_pass(capture, ["| ⚡ Koder |"], window=3)
+    assert not _bottom_assertions_pass(capture, ["mid prompt marker"], window=3)
     assert _bottom_assertions_pass(capture, ["status tail"], window=3)
 
 
 def test_raw_hex_turn_action_is_validated():
     manifest = copy.deepcopy(_load_manifest(DEFAULT_MANIFEST))
-    turn = manifest["features"]["fixed-bottom-idle-tip"]["turns"][0]
+    turn = manifest["features"]["next-fixed-bottom-error-history"]["turns"][0]
     turn.pop("send", None)
     turn["raw_hex"] = "1b 5b 31 33 3b 32 75"
 
@@ -53,7 +105,9 @@ def test_raw_hex_turn_action_is_validated():
 
     for invalid in ("", "1", "1b 5", 13):
         invalid_manifest = copy.deepcopy(manifest)
-        invalid_manifest["features"]["fixed-bottom-idle-tip"]["turns"][0]["raw_hex"] = invalid
+        invalid_manifest["features"]["next-fixed-bottom-error-history"]["turns"][0]["raw_hex"] = (
+            invalid
+        )
         assert any("raw_hex" in error for error in validate_manifest(invalid_manifest))
 
 
@@ -92,6 +146,11 @@ def test_dispatch_turn_input_actions_orders_type_raw_hex_then_named_keys(monkeyp
     actions = []
     monkeypatch.setattr(
         scenarios,
+        "_wait_for_initialized_runtime",
+        lambda session: actions.append(("initialized", session)),
+    )
+    monkeypatch.setattr(
+        scenarios,
         "_send",
         lambda _session, value: actions.append(("send", value)),
     )
@@ -121,15 +180,20 @@ def test_dispatch_turn_input_actions_orders_type_raw_hex_then_named_keys(monkeyp
     )
 
     assert actions == [
+        ("initialized", "session"),
         ("type", "second line"),
         ("raw_hex", "1b 5b 31 33 3b 32 75"),
         ("keys", ["Enter"]),
     ]
+    actions.clear()
+    # A resize or plain wait sends no input, so it never waits for startup.
+    scenarios._dispatch_turn_input_actions("session", {"resize": {"width": 60, "height": 12}})
+    assert actions == []
 
 
 def test_multiline_input_scenario_covers_idle_and_queued_shift_enter():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["features"]["multiline-input"]
+    scenario = manifest["features"]["next-multiline-input"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["env"] == {
@@ -162,8 +226,9 @@ def test_multiline_input_scenario_covers_idle_and_queued_shift_enter():
     assert scenario["turns"][5]["raw_hex"] == "1b 5b 32 37 3b 32 3b 31 33 7e"
     assert scenario["turns"][6]["type"] == QUEUED_SECOND
     assert scenario["turns"][6]["keys"] == ["Enter"]
+    assert "Steer (1)" in scenario["turns"][6]["expect_all"]
     assert scenario["turns"][7]["wait"] == 14
-    assert "queued: queued-wrap-alpha" in scenario["turns"][7]["expect_not"]
+    assert "↳ queued-wrap-alpha" in scenario["turns"][7]["expect_not"]
     assert scenario["turns"][8]["type"] == "/sta"
     assert {"/status", "/statusline"} <= set(scenario["turns"][8]["expect_all"])
     for turn in scenario["turns"]:
@@ -225,7 +290,7 @@ def test_clear_scenario_is_acceptance_backed_by_session_switch_and_history_reset
     }
     assert scenario["turns"][1] == {
         "send": "!printf 'clear_history_seed\\n'",
-        "expect_all": ["Shell Mode", "clear_history_seed"],
+        "expect_all": ["clear_history_seed"],
     }
     assert scenario["turns"][2] == {
         "keys": ["Up"],
@@ -235,15 +300,20 @@ def test_clear_scenario_is_acceptance_backed_by_session_switch_and_history_reset
     clear_turn = scenario["turns"][4]
     assert clear_turn["send"] == "/clear"
     assert clear_turn["capture"] == "visible"
-    assert "Switched to session:" in clear_turn["expect_all"]
-    assert {"clear_history_seed", "clear-source"} <= set(clear_turn["expect_not"])
+    # /clear keeps scrollback and writes a separator: nothing stale may follow it.
+    assert "Cleared · new session" in clear_turn["expect_all"]
+    assert clear_turn["expect_regex"] == [
+        "(?s)Cleared · new session(?!.*(?:clear_history_seed|clear-source))"
+    ]
     new_session_turn = scenario["turns"][5]
     assert new_session_turn["send"] == "/session"
     assert "session_id:" in new_session_turn["expect_all"]
-    assert "clear-source" in new_session_turn["expect_not"]
+    assert new_session_turn["expect_regex"] == ["(?s)Cleared · new session(?!.*clear-source)"]
     history_turn = scenario["turns"][6]
     assert history_turn["keys"] == ["Up"]
-    assert {"clear_history_seed", "!printf"} <= set(history_turn["expect_not"])
+    assert history_turn["expect_regex"] == [
+        "(?s)Cleared · new session(?!.*(?:clear_history_seed|!printf))"
+    ]
     assert scenario["turns"][-2] == {
         "send": "/resume clear-source",
         "expect_all": ["Switched to session:"],
@@ -503,11 +573,10 @@ def test_compact_scenario_is_acceptance_backed_by_persisted_session_rewrite():
     }
     compact_turn = scenario["turns"][2]
     assert compact_turn["send"] == "/compact"
-    assert {
-        "compacting...",
-        "compacted, context size",
-        "->",
-    } <= set(compact_turn["expect_all"])
+    assert {"Compacting conversation…", "compacted, context size"} <= set(
+        compact_turn["expect_all"]
+    )
+    assert compact_turn["expect_regex"] == ["(?m)^compacted, context size [\\d,]+ -> [\\d,]+\\s*$"]
     proof_turn = scenario["turns"][3]
     assert "len(items)==3" in proof_turn["send"]
     assert "[Conversation compacted]" in proof_turn["send"]
@@ -746,7 +815,12 @@ def test_doctor_scenario_is_acceptance_backed_by_runtime_diagnostic_matrix():
     }
     assert scenario["turns"][3] == {
         "send": "/status",
-        "expect_all": ["version:", "Runtime slash commands:", "Working directory:"],
+        "expect_regex": [
+            "(?m)^Status\\s*$",
+            "(?m)^\\s*Version\\s+\\S",
+            "(?m)^\\s*Commands\\s+\\d+\\s*$",
+            "(?m)^\\s*Directory\\s+\\S",
+        ],
     }
 
 
@@ -766,10 +840,8 @@ def test_mcp_scenario_is_acceptance_backed_by_project_config_round_trip():
         "expect_all": ["Usage: /mcp"],
     }
     add_turn = scenario["turns"][2]
-    assert (
-        'uv --project "$KODER_SCENARIO_SOURCE_ROOT" run --no-sync koder mcp add-json'
-        in (add_turn["send"])
-    )
+    mcp_add_command = 'uv --project "$KODER_SCENARIO_SOURCE_ROOT" run --no-sync koder mcp add-json'
+    assert mcp_add_command in add_turn["send"]
     assert "Path(sys.executable).resolve()" in add_turn["send"]
     assert "scenario-mcp" in add_turn["send"]
     assert "--scope project" in add_turn["send"]
@@ -958,7 +1030,12 @@ def test_context_scenario_is_acceptance_backed_by_exact_token_categories():
     scenario = manifest["slash_commands"]["context"]
 
     assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {"KODER_CONTEXT_MARKER": "context-fixture-ok"}
+    assert scenario["env"] == {
+        "KODER_CONTEXT_MARKER": "context-fixture-ok",
+        # Hermetic native routing: a host OPENAI_API_KEY must not decide the model label.
+        "KODER_API_KEY": "synthetic-context-key",
+        "OPENAI_API_KEY": "",
+    }
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
     fresh_turn = scenario["turns"][0]
@@ -1034,7 +1111,7 @@ def test_buddy_scenario_is_acceptance_backed_by_persisted_companion_state():
         "send": "/buddy status",
         "expect_all": ["buddy: no companion hatched yet."],
     }
-    assert scenario["turns"][1] == {"send": "/clear", "expect_all": ["Switched to session:"]}
+    assert scenario["turns"][1] == {"send": "/clear", "expect_all": ["Cleared · new session"]}
     hatch_turn = scenario["turns"][2]
     assert hatch_turn["send"] == "/buddy"
     for expected in ["buddy: hatched", "name:", "species:", "rarity:", "personality:"]:
@@ -1588,11 +1665,16 @@ def test_onboarding_session_env_startup_scenario_is_hermetic_and_selected_provid
             ),
         }
     ]
+    startup_negatives = ["Setup Recommended", "startup issue", "synthetic-session-openrouter-key"]
     assert scenario["turns"][0]["capture"] == "visible"
-    assert "Setup Recommended" in scenario["turns"][0]["expect_not"]
+    assert scenario["turns"][0]["expect_not"] == startup_negatives
+    # The startup issue line is printed only after runtime initialization; the
+    # first command reply proves that point passed, so it repeats the negative.
     assert scenario["turns"][1] == {
         "send": "/env unset OPENROUTER_API_KEY",
+        "capture": "visible",
         "expect_all": ["env: removed OPENROUTER_API_KEY from this session."],
+        "expect_not": startup_negatives,
     }
     assert scenario["turns"][2]["send"] == "/onboarding"
     assert "Configure API key: Set KODER_API_KEY" in scenario["turns"][2]["expect_all"]
@@ -1611,6 +1693,26 @@ def test_onboarding_session_env_startup_scenario_is_hermetic_and_selected_provid
             ]
         },
     ]
+
+
+def test_onboarding_missing_credential_control_expects_one_startup_issue():
+    manifest = _load_manifest(DEFAULT_MANIFEST)
+    positive = manifest["features"]["onboarding-missing-credential-startup"]
+    negative = manifest["features"]["onboarding-session-env-startup"]
+
+    assert positive["validation_level"] == "acceptance"
+    assert positive["env"] == negative["env"]
+    # Same selected model, but no persisted credential.
+    assert positive["prelaunch_files"] == [
+        {
+            "path": "$HOME/.koder/session-env/onboarding-missing-credential-startup.sh",
+            "content": "export KODER_MODEL=openrouter/anthropic/claude-3-opus\n",
+        }
+    ]
+    startup = positive["turns"][0]
+    assert startup["expect_all"] == ["⚠ 1 startup issue · /onboarding"]
+    assert "Setup Recommended" in startup["expect_not"]
+    assert positive["turns"][1]["send"] == "/onboarding"
 
 
 def test_debug_tool_call_scenario_is_acceptance_backed_by_seeded_records_and_redaction():
@@ -1754,7 +1856,7 @@ def test_btw_scenario_is_acceptance_backed_by_fake_provider_and_session_context(
     assert "Side question: what risk should I mention?" in scenario["turns"][4]["send"]
     assert scenario["turns"][5] == {
         "send": "/status",
-        "expect_all": ["Runtime slash commands", "connectivity: local"],
+        "expect_regex": ["(?m)^Status\\s*$", "(?m)^\\s*Commands\\s+\\d+\\s*$"],
     }
     assert scenario["post_assertions"] == [
         {"file_contains": ["$REPO/btw-seed.txt", "seeded btw transcript"]},
@@ -1812,7 +1914,7 @@ def test_torch_scenario_is_acceptance_backed_by_fake_provider_prompt_shape():
     assert "Suggested search queries" in scenario["turns"][3]["send"]
     assert scenario["turns"][4] == {
         "send": "/status",
-        "expect_all": ["Runtime slash commands", "connectivity: local"],
+        "expect_regex": ["(?m)^Status\\s*$", "(?m)^\\s*Commands\\s+\\d+\\s*$"],
     }
     assert scenario["post_assertions"] == [
         {
@@ -2019,7 +2121,7 @@ def test_usage_scenario_is_acceptance_backed_by_persisted_usage_and_clear_edge()
     } <= set(scenario["turns"][2]["expect_all"])
     assert scenario["turns"][4] == {
         "send": "/clear",
-        "expect_all": ["Switched to session:"],
+        "expect_all": ["Cleared · new session"],
     }
     assert scenario["turns"][5]["send"] == "/usage"
     assert "requests: 0" in scenario["turns"][5]["expect_all"]
@@ -2245,7 +2347,8 @@ def test_version_scenario_is_acceptance_backed_by_cli_version_contract():
         "expect_not": ["python:"],
     }
     assert any(
-        turn.get("send") == "/status" and "Runtime slash commands" in turn.get("expect_all", [])
+        turn.get("send") == "/status"
+        and "(?m)^\\s*Commands\\s+\\d+\\s*$" in turn.get("expect_regex", [])
         for turn in scenario["turns"]
     )
     assert scenario["turns"][-1] == {
@@ -2971,8 +3074,9 @@ def test_help_slash_scenario_is_acceptance_backed_by_command_catalog():
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
     assert scenario["turns"][0]["send"] == "/help"
-    assert "Command Catalog" in scenario["turns"][0]["expect_all"]
-    assert "List configured runtime hooks" in scenario["turns"][0]["expect_all"]
+    assert "Koder · shortcuts and commands" in scenario["turns"][0]["expect_all"]
+    assert "(?m)^\\s*/status\\s+\\S" in scenario["turns"][0]["expect_regex"]
+    # /help lists the common commands; /hooks' real description is checked by /help hooks.
     assert "Execute /" in scenario["turns"][0]["expect_not"]
     assert any(
         turn.get("send") == "/"
@@ -3200,10 +3304,11 @@ def test_slash_completion_scenario_is_acceptance_backed_by_filtered_menu():
     assert first_turn["type"] == "/sta"
     assert first_turn["capture"] == "visible"
     assert {"/status", "/statusline"} <= set(first_turn["expect_all"])
-    assert "/help" in first_turn["expect_not"]
+    # The header mentions /help; the filtered menu must not list it.
+    assert first_turn["expect_regex"] == ["(?m)\\A(?![\\s\\S]*^\\s*/help\\b)"]
     assert any(turn.get("resize") == {"width": 72, "height": 13} for turn in scenario["turns"])
     assert scenario["turns"][-1]["keys"] == ["Enter"]
-    assert "Runtime slash commands" in scenario["turns"][-1]["expect_all"]
+    assert "(?m)^\\s*Commands\\s+\\d+\\s*$" in scenario["turns"][-1]["expect_regex"]
 
 
 def test_terminal_resize_reflow_scenario_is_acceptance_backed_by_prompt_survival():
@@ -3418,8 +3523,14 @@ def test_model_config_status_effort_and_env_scenarios_are_acceptance_backed():
 
     status = manifest["slash_commands"]["status"]
     assert any(
+        turn.get("send") == "/model anthropic/claude-sonnet-4-6"
+        and "effective_model: litellm/anthropic/claude-sonnet-4-6" in turn.get("expect_all", [])
+        for turn in status["turns"]
+    )
+    assert any(
         turn.get("send") == "/status"
-        and "Model: litellm/anthropic/claude-sonnet-4-6" in turn.get("expect_all", [])
+        and "(?m)^\\s*Model\\s+claude\\-sonnet\\-4\\-6 · anthropic\\s*$"
+        in turn.get("expect_regex", [])
         for turn in status["turns"]
     )
 
@@ -3462,7 +3573,7 @@ def test_skills_slash_scenario_is_acceptance_backed_by_source_precedence_and_plu
     }
     assert scenario["turns"][4] == {
         "send": "/clear",
-        "expect_all": ["Switched to session:"],
+        "expect_all": ["Cleared · new session"],
     }
     hidden_listing = scenario["turns"][5]
     assert hidden_listing["send"] == "/skills"
@@ -3575,7 +3686,7 @@ def test_reload_plugins_slash_scenario_is_acceptance_backed_by_dynamic_plugin_vi
     }
     assert scenario["turns"][7] == {
         "send": "/clear",
-        "expect_all": ["Switched to session:"],
+        "expect_all": ["Cleared · new session"],
     }
     final_skills = scenario["turns"][8]
     assert final_skills["send"] == "/skills"
@@ -3615,7 +3726,6 @@ def test_release_notes_scenario_is_acceptance_backed_by_cached_changelog():
     assert "last_release_notes_seen: 0.4.13" not in proof_turn["send"]
     assert "release-config-ok" not in proof_turn["send"]
     assert proof_turn["expect_all"] == [
-        "Shell Mode",
         "last_release_notes_seen: $RUNTIME_VERSION",
         "Added configurable statusline setup",
         "release-config-ok",
@@ -3857,7 +3967,7 @@ def test_security_review_scenario_is_acceptance_backed_by_fake_provider_and_clea
     }
     assert scenario["turns"][4] == {
         "send": "/status",
-        "expect_all": ["Runtime slash commands", "connectivity: local"],
+        "expect_regex": ["(?m)^Status\\s*$", "(?m)^\\s*Commands\\s+\\d+\\s*$"],
     }
     assert scenario["post_assertions"] == [
         {
@@ -4104,11 +4214,13 @@ def test_rewind_scenario_is_acceptance_backed_by_prompt_restore_and_db_trim():
         "expect_all": ["second prompt plus"],
         "expect_not": ["Window too small"],
     }
+    # Ctrl+U clears the restored draft (Ctrl+D deletes forward).
     assert scenario["turns"][7] == {
-        "keys": ["C-d"],
+        "keys": ["C-u"],
         "capture": "visible",
-        "expect_all": ["| ⚡ Koder |"],
         "expect_not": ["second prompt plus"],
+        "expect_tail_all": ["›"],
+        "expect_regex": ["(?m)^›\\s*$"],
     }
     proof_turn = scenario["turns"][8]
     assert "rewind-db-proof.txt" in proof_turn["send"]
@@ -4168,17 +4280,56 @@ def test_project_and_plugin_skill_scenario_is_acceptance_backed_by_lifecycle():
 
 def test_prompt_suggestion_scenario_is_acceptance_backed_by_accept_and_clear():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["features"]["prompt-suggestion"]
+    scenario = manifest["features"]["next-prompt-suggestion"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
-    assert scenario["turns"][0]["expect_all"] == ["Shell Mode", "tests failed"]
+    assert scenario["turns"][0]["expect_regex"] == ["(?m)^tests failed$"]
     assert any(turn.get("keys") == ["Right"] for turn in scenario["turns"])
-    assert any("Run the tests now" in turn.get("expect_all", []) for turn in scenario["turns"])
+    assert any(turn.get("type") == " now" for turn in scenario["turns"])
+    assert any(
+        "(?m)^› Run the tests now$" in turn.get("expect_regex", []) for turn in scenario["turns"]
+    )
+    # Ctrl+U clears the edited draft; Ctrl+D deletes forward (§11.2).
+    assert any(turn.get("keys") == ["C-u"] for turn in scenario["turns"])
     assert any(turn.get("send") == "/clear" for turn in scenario["turns"])
     assert scenario["turns"][-1]["type"] == "unrelated"
     assert "Run the tests" in scenario["turns"][-1]["expect_not"]
+
+
+def test_prompt_suggestion_scenario_separates_shell_and_assistant_sources():
+    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["next-prompt-suggestion"]
+    response = "SUGGESTION_ASSISTANT_RESULT tests failed"
+    assert scenario["fake_openai"]["response"] == response
+    assert scenario["env"]["KODER_BASE_URL"] == "$FAKE_OPENAI_URL"
+    assert scenario["cli_args"] == ["--session", "next-prompt-suggestion"]
+    turns = scenario["turns"]
+    assistant_index = next(
+        index
+        for index, turn in enumerate(turns)
+        if turn.get("send") == "Report the controlled result."
+    )
+    assert response in turns[assistant_index]["expect_all"]
+    assert "test" not in turns[assistant_index]["send"].lower()
+    negative = turns[1:assistant_index]
+    assert len(negative) == 3
+    assert negative[0]["expect_regex"] == ["(?m)^›\\s*$"]
+    for turn in negative:
+        assert turn["assert_stable_for"] >= 0.5
+        assert {"Run the tests", "Build the project"} <= set(turn["expect_not"])
+    assert "test_count=0" in negative[1]["send"]
+    assert "build succeeded" in negative[2]["send"]
+    assert turns[assistant_index + 1]["expect_regex"] == ["(?m)^› Run the tests$"]
+    queries = [
+        assertion["sqlite_contains"]
+        for assertion in scenario["post_assertions"]
+        if "sqlite_contains" in assertion
+    ]
+    assert len(queries) == 2
+    assert any(response in query and "role" in query for _path, query, _expected in queries)
+    assert any("one-submitted-user" in expected for _path, _query, expected in queries)
+    assert len(scenario["post_assertions"]) == 3
 
 
 def test_validation_levels_are_checked():
@@ -4264,7 +4415,7 @@ def test_fake_openai_fixture_is_checked():
 
 def test_fake_openai_fixture_accepts_dynamic_port_and_rejects_invalid_range():
     manifest = copy.deepcopy(_load_manifest(DEFAULT_MANIFEST))
-    fixture = manifest["features"]["fixed-bottom-subagent-progress"]["fake_openai"]
+    fixture = manifest["features"]["next-fixed-bottom-subagent-progress"]["fake_openai"]
     assert fixture["port"] == 0
     assert validate_manifest(manifest) == []
 
@@ -4272,8 +4423,8 @@ def test_fake_openai_fixture_accepts_dynamic_port_and_rejects_invalid_range():
     errors = validate_manifest(manifest)
 
     assert (
-        "features/fixed-bottom-subagent-progress: fake_openai.port must be from 0 through 65535"
-        in errors
+        "features/next-fixed-bottom-subagent-progress: fake_openai.port must be from 0 "
+        "through 65535" in errors
     )
 
 
@@ -4306,11 +4457,16 @@ def test_sandbox_function_tool_scenario_reaches_model_function_tool_path():
     assert scenario["validation_level"] == "acceptance"
     assert scenario["fake_openai"]["scenario"] == "sandbox_shell_tool"
     assert scenario["turns"][0]["expect_all"] == [
-        "Permission required: run_shell",
-        "touch model-tool-created.txt",
-        "[y]allow once  [a]always allow  [n]deny",
+        "Run shell command",
+        "$ touch model-tool-created.txt",
+        "Allow this command?",
+        "2. Yes, for this session: `run_shell(touch model-tool-created.txt)` (s)",
+        "3. Yes, always for `run_shell(touch model-tool-created.txt)` (a)",
+        "4. No, and tell Koder what to do instead (n / esc)",
     ]
-    assert scenario["turns"][1]["send"] == "n"
+    # One n keypress denies; no Enter reaches the composer.
+    assert scenario["turns"][1]["keys"] == ["n"]
+    assert "send" not in scenario["turns"][1]
     assert scenario["post_assertions"][0] == {"path_not_exists": "$REPO/model-tool-created.txt"}
 
 
@@ -4326,79 +4482,20 @@ def test_fake_openai_sandbox_scenario_emits_run_shell_call():
     }
 
 
-def test_fixed_bottom_queued_input_scenario_uses_streaming_tool_fixture():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["features"]["fixed-bottom-queued-input"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {
-        "KODER_MODEL": "openai/koder-fixture",
-        "KODER_CONTEXT_WINDOW": "128000",
-        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
-        "KODER_API_KEY": "fixed-bottom-secret-token",
-    }
-    assert scenario["fake_openai"] == {
-        "port": 0,
-        "response": "final answer after queued input",
-        "log_file": "$HOME/fake-openai-fixed-bottom-queue.log",
-        "ready_file": "$HOME/fake-openai-fixed-bottom-queue.ready",
-        "scenario": "streaming_tool_queue",
-        "stream_delay": 0.08,
-        "stream_lines": 80,
-    }
-    assert scenario["turns"][0]["expect_all"] == [
-        "streaming fixture long line 050",
-        "| ⚡ Koder |",
-    ]
-    assert scenario["turns"][0]["expect_bottom_all"] == ["| ⚡ Koder |"]
-    assert scenario["turns"][0]["expect_not"] == ["streaming fixture long line 001"]
-    assert scenario["turns"][1]["expect_all"] == [
-        "queued: queued from tmux while streaming",
-        "| ⚡ Koder |",
-    ]
-    assert scenario["turns"][1]["expect_bottom_all"] == ["| ⚡ Koder |"]
-    assert scenario["turns"][1]["expect_regex"] == [
-        "queued: queued from tmux while streaming\\n\\u250c.*\\| \\u26a1 Koder \\|"
-    ]
-    assert scenario["turns"][1]["expect_not"] == ["Tip:"]
-    assert scenario["turns"][2]["expect_bottom_all"] == ["| ⚡ Koder |"]
-    assert scenario["turns"][2]["expect_not"] == ["queued: queued from tmux while streaming"]
-    assert scenario["turns"][3]["send"] == "hello after prior output"
-    assert scenario["turns"][3]["wait"] == 1.1
-    assert scenario["turns"][3]["expect_all"] == [
-        "streaming fixture long line 010",
-        "final answer after queued input",
-        "| ⚡ Koder |",
-    ]
-    assert scenario["turns"][3]["expect_bottom_all"] == ["| ⚡ Koder |"]
-    assert scenario["turns"][3]["timeout"] == 0.8
-    assert scenario["turns"][4]["expect_all"] == [
-        "final answer after queued input",
-        "| ⚡ Koder |",
-    ]
-    assert scenario["turns"][4]["expect_bottom_all"] == ["Tip:", "| ⚡ Koder |"]
-    assert scenario["turns"][4]["expect_regex"] == ["Tip: .*\\n\\u250c.*\\| \\u26a1 Koder \\|"]
-    assert scenario["post_assertions"] == [
-        {
-            "file_contains": [
-                "$HOME/fake-openai-fixed-bottom-queue.log",
-                ["Queued user input", "queued from tmux while streaming", "sample.txt"],
-            ]
-        }
-    ]
-
-
 def test_fixed_bottom_subagent_progress_uses_compact_dynamic_fixture():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["features"]["fixed-bottom-subagent-progress"]
+    scenario = manifest["features"]["next-fixed-bottom-subagent-progress"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["env"]["KODER_BASE_URL"] == "$FAKE_OPENAI_URL"
     assert scenario["fake_openai"]["port"] == 0
     assert scenario["fake_openai"]["scenario"] == "streaming_subagent_tool"
     assert scenario["turns"][0]["resize"] == {"width": 60, "height": 12}
-    assert "2 running" in scenario["turns"][1]["expect_all"]
-    assert "Succeeded (2 agents, 2 tool uses)" in scenario["turns"][2]["expect_all"]
+    # Two running children, then both Done with one tool use each.
+    assert "● Agent 2 tasks" in scenario["turns"][1]["expect_all"]
+    assert "(?:Done|Failed|Cancelled|Interrupted)" in scenario["turns"][1]["expect_regex"][0]
+    assert "Done · 1 tool use" in scenario["turns"][2]["expect_regex"][0]
+    assert scenario["turns"][3]["expect_occurrences"][" · Done · 1 tool use"] == 2
     assert scenario["post_assertions"] == [
         {
             "file_occurrences": [
@@ -4438,7 +4535,7 @@ def test_fake_openai_subagent_scenario_emits_child_specific_read_calls():
 
 def test_fixed_bottom_error_history_scenario_uses_failing_stream_fixture():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["features"]["fixed-bottom-error-history"]
+    scenario = manifest["features"]["next-fixed-bottom-error-history"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["env"] == {
@@ -4461,35 +4558,16 @@ def test_fixed_bottom_error_history_scenario_uses_failing_stream_fixture():
     assert {
         "streaming fixture line 1",
         "streaming fixture line 2",
-        "read_file",
-        "Execution error",
+        "● Read sample.txt",
+        "■ Request failed",
         "fixture stream failure",
-        "Please provide new instructions.",
-        "| ⚡ Koder |",
+        "Send again, or tell Koder what to do differently",
+        "›",
     } <= set(first_turn["expect_all"])
+    assert first_turn["expect_tail_all"] == ["›"]
     second_turn = scenario["turns"][1]
     assert second_turn["send"] == "!echo tui-still-usable-after-error"
-    assert {"streaming fixture line 1", "Execution error"} <= set(second_turn["expect_all"])
-
-
-def test_fixed_bottom_idle_tip_scenario_checks_tip_with_prompt():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["features"]["fixed-bottom-idle-tip"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["fake_openai"] == {
-        "port": 0,
-        "response": "final answer after queued input",
-        "log_file": "$HOME/fake-openai-fixed-bottom-tip.log",
-        "ready_file": "$HOME/fake-openai-fixed-bottom-tip.ready",
-        "scenario": "streaming_tool_queue",
-        "stream_delay": 0.01,
-        "stream_lines": 1,
-    }
-    for turn in scenario["turns"]:
-        assert turn["capture"] == "visible"
-        assert turn["expect_bottom_all"] == ["Tip:", "| ⚡ Koder |"]
-        assert turn["expect_regex"] == ["Tip: .*\\n\\u250c.*\\| \\u26a1 Koder \\|"]
+    assert {"streaming fixture line 1", "■ Request failed"} <= set(second_turn["expect_all"])
 
 
 def test_strict_acceptance_requires_acceptance_metadata():
@@ -4505,7 +4583,7 @@ def test_strict_acceptance_requires_acceptance_metadata():
 
 def test_strict_acceptance_accepts_complete_metadata():
     manifest = copy.deepcopy(_load_manifest(DEFAULT_MANIFEST))
-    manifest["features"]["prompt-suggestion"].update(
+    manifest["features"]["next-prompt-suggestion"].update(
         {
             "validation_level": "acceptance",
             "acceptance_criteria": ["prompt suggestion renders after a local shell turn"],
@@ -4513,7 +4591,7 @@ def test_strict_acceptance_accepts_complete_metadata():
             "post_assertions": [{"path_exists": "$REPO/sample.txt"}],
         }
     )
-    manifest["features"]["prompt-suggestion"]["turns"][0]["expect_all"] = ["tests failed"]
+    manifest["features"]["next-prompt-suggestion"]["turns"][0]["expect_all"] = ["tests failed"]
 
     errors = validate_manifest(manifest, strict_acceptance=True)
 
@@ -4754,3 +4832,45 @@ def test_legacy_slash_shell_test_delegates_to_scenario_runner():
 
     assert "tmux_feature_scenarios.py" in script
     assert "Testing all 119 commands" not in script
+
+
+def test_join_wrapped_rows_rejoins_only_rows_that_fill_the_pane():
+    capture = (
+        "- 2026-09-26T12:58:23+00:00 sent \n"  # fills 33 cells, trailing space kept (-N)
+        "proposer-a -> lead: PROPOSAL_A\n"
+        "short row\n"
+        "- member %40: name=a type=general\n"
+        "-purpose pane_state=dead"
+    )
+
+    joined = scenarios._join_full_width_rows(capture, 33).splitlines()
+
+    assert joined == [
+        "- 2026-09-26T12:58:23+00:00 sent proposer-a -> lead: PROPOSAL_A",
+        "short row",
+        "- member %40: name=a type=general-purpose pane_state=dead",
+    ]
+
+
+def test_join_wrapped_rows_captures_trailing_spaces_and_is_opt_in(monkeypatch):
+    calls = []
+
+    def tmux(*args, **_kwargs):
+        calls.append(args)
+        if args[0] == "display-message":
+            return SimpleNamespace(returncode=0, stdout="10\n")
+        return SimpleNamespace(returncode=0, stdout="0123456789\nabc\n")
+
+    monkeypatch.setattr(scenarios, "_tmux", tmux)
+
+    assert scenarios._capture_for_turn("s", {"capture": "visible"}) == "0123456789\nabc\n"
+    assert "-N" not in calls[-1]
+    joined = scenarios._capture_for_turn("s", {"capture": "visible", "join_wrapped_rows": True})
+    assert joined.splitlines() == ["0123456789abc"]
+    assert "-N" in calls[-1]
+
+    manifest = copy.deepcopy(_load_manifest(DEFAULT_MANIFEST))
+    manifest["teams"]["tmux-pane"]["turns"][3]["join_wrapped_rows"] = "yes"
+    assert "teams/tmux-pane: turn 4 join_wrapped_rows may only be true" in validate_manifest(
+        manifest
+    )

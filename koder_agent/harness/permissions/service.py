@@ -27,6 +27,7 @@ from .path_policy import evaluate_path_access
 from .persistence import PermissionStore
 from .powershell_classifier import classify_powershell_command
 from .results import PermissionEvaluationResult
+from .rule_sources import SessionRuleStore, current_permission_session_id
 from .rules import (
     derive_path_prefix_rule,
     derive_shell_prefix_rule,
@@ -92,6 +93,9 @@ class PermissionService:
     rules: dict[str, dict[str, list[str]]] = field(default_factory=_empty_rules)
     rule_hierarchy: "RuleHierarchy | None" = None
     _ai_classifier: "AiShellClassifier | None" = None
+    # "Yes, for this session" approvals (§13.2). Memory only: never merged into
+    # ``rules`` (which ``add_rule`` saves), so they can never reach disk.
+    session_rules: SessionRuleStore = field(default_factory=SessionRuleStore)
 
     def __post_init__(self) -> None:
         # Load rules from hierarchy if provided
@@ -189,6 +193,13 @@ class PermissionService:
         Returns the rule string that was persisted, or ``None`` if no rule
         target could be derived (nothing is persisted in that case).
         """
+        rule_content = self.approval_rule_for(tool_name, arguments)
+        if rule_content:
+            self.add_rule(tool_name, "allow", rule_content)
+        return rule_content
+
+    def approval_rule_for(self, tool_name: str, arguments: dict) -> str | None:
+        """Preview the exact existing rule derivation without persisting it."""
         try:
             normalized_arguments = normalize_tool_arguments(tool_name, arguments)
         except ToolArgumentError:
@@ -207,9 +218,38 @@ class PermissionService:
 
         # Fall back to the exact target when no safe prefix could be derived, so
         # the decision is still remembered (just not widened).
-        rule_content = rule_content or target
-        self.add_rule(tool_name, "allow", rule_content)
-        return rule_content
+        return rule_content or target
+
+    def add_session_rule(
+        self, session_id: str | None, tool_name: str, rule_content: str | None
+    ) -> bool:
+        """Allow ``tool_name(rule_content)`` for one session, in memory only.
+
+        Never routed through :meth:`add_rule` (which saves the whole store):
+        the rule lives until the process exits and applies only while
+        ``session_id`` is the evaluating session. Returns whether it was added.
+        """
+        return self.session_rules.add(session_id, tool_name, rule_content)
+
+    def list_session_rules(self, session_id: str | None) -> list[tuple[str, str]]:
+        """``[(tool_name, rule), ...]`` for one session, in the order added."""
+        return self.session_rules.list(session_id)
+
+    def revoke_session_rule(self, session_id: str | None, number: int) -> tuple[str, str] | None:
+        """Remove the ``number``-th (1-based) listed session rule."""
+        return self.session_rules.revoke(session_id, number)
+
+    def _allow_rule_contents(self, tool_name: str) -> list[str]:
+        contents = list(self.rules.get(tool_name, {}).get("allow", []))
+        # Plan mode is a hard mutation stop: a session approval must never
+        # override it (plan still denies write tools after rule matching).
+        if self.mode != PermissionMode.PLAN:
+            for rule_content in self.session_rules.rules_for(
+                current_permission_session_id(), tool_name
+            ):
+                if rule_content not in contents:
+                    contents.append(rule_content)
+        return contents
 
     def load_settings_rules(self, settings: dict, source: str) -> None:
         """Load rules from settings dict via rule hierarchy.
@@ -252,7 +292,12 @@ class PermissionService:
             except (OSError, RuntimeError, ValueError):
                 # Invalid paths are still rejected by the path/tool validators.
                 pass
-        for rule_content in self.rules.get(tool_name, {}).get(behavior, []):
+        rule_contents = (
+            self._allow_rule_contents(tool_name)
+            if behavior == "allow"
+            else self.rules.get(tool_name, {}).get(behavior, [])
+        )
+        for rule_content in rule_contents:
             rule = parse_permission_rule(rule_content)
             if any(match_permission_rule(rule, candidate) for candidate in targets):
                 return rule_content

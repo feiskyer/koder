@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -19,13 +20,14 @@ from rich.panel import Panel
 from rich.text import Text
 
 from koder_agent.config import get_config, get_config_manager
-from koder_agent.core.terminal_reflow import CLEAR_VIEWPORT, get_reflow_buffer, print_reflowable
+from koder_agent.core.terminal_reflow import print_reflowable
 from koder_agent.harness.agents.definitions import (
     extract_agent_mention,
     get_agent_definitions,
     get_configured_agent_name,
 )
 from koder_agent.harness.commands.interactive import HarnessInteractiveCommandHandler
+from koder_agent.harness.commands.next_view import order_menu_commands
 from koder_agent.harness.hooks.runtime import (
     dispatch_command_hooks,
     poll_file_change_hooks,
@@ -66,6 +68,7 @@ class _SchedulerBuilder:
     cli_agents_json: Any = None
     wire_approver: Callable[[Any], None] | None = None
     agent_service: Any = None
+    initial_queue_factory: Callable[[str], Any] | None = None
 
     def build(self, session_id: str, *, target: "_SessionSwitchTarget | None" = None):
         if target is None:
@@ -91,6 +94,10 @@ class _SchedulerBuilder:
             "plugin_root": self.plugin_root,
             "agent_service": self.agent_service,
         }
+        if self.initial_queue_factory is not None:
+            initial_queue = self.initial_queue_factory(session_id)
+            if initial_queue is not None:
+                constructor_kwargs["queued_input"] = initial_queue
         signature = inspect.signature(self.scheduler_type)
         if not any(
             parameter.kind is inspect.Parameter.VAR_KEYWORD
@@ -145,6 +152,7 @@ class _SchedulerState:
         self._lifecycle_lock = asyncio.Lock()
         self._cleanup_tasks: dict[int, tuple[Any, asyncio.Task[None]]] = {}
         self._closed = False
+        self.ui_stream_factory: Any = None
         self.agent_definitions = getattr(
             scheduler,
             "agent_definitions",
@@ -183,7 +191,29 @@ class _SchedulerState:
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("Scheduler state is closed")
-            response = await self._scheduler.handle(prompt, **kwargs)
+            if (
+                self.ui_stream_factory is not None
+                and "streaming_ui" not in kwargs
+                and kwargs.get("render_output", True)
+            ):
+                async with self.ui_stream_factory(self._scheduler) as streaming_ui:
+                    response = await self._scheduler.handle(
+                        prompt, streaming_ui=streaming_ui, **kwargs
+                    )
+                    if (
+                        getattr(self._scheduler, "_last_turn_cancelled", False)
+                        and getattr(streaming_ui, "final_content", None) is None
+                        and getattr(streaming_ui, "final_text", None) is None
+                    ):
+                        streaming_ui.set_final_text(response)
+                    if getattr(self._scheduler, "_last_turn_errored", False) and not getattr(
+                        self._scheduler, "_last_turn_cancelled", False
+                    ):
+                        mark_failed = getattr(streaming_ui, "mark_failed", None)
+                        if callable(mark_failed):
+                            mark_failed()
+            else:
+                response = await self._scheduler.handle(prompt, **kwargs)
             # Interactive callers render errors as text. Durable cron callers
             # must not acknowledge that text as success and delete a one-shot job.
             if require_success and (
@@ -204,7 +234,12 @@ class _SchedulerState:
 
     async def handle(self, prompt: str, **kwargs) -> str:
         """Scheduler-compatible entry point for interactive command producers."""
-        return await self.dispatch_handle(prompt, **kwargs)
+        response = await self.dispatch_handle(prompt, **kwargs)
+        if self.ui_stream_factory is not None and kwargs.get("render_output", True):
+            from koder_agent.ui.output import PresentationOwnedText
+
+            return PresentationOwnedText(response)
+        return response
 
     async def handle_stream_json(self, prompt: str, **kwargs) -> str:
         return await self.dispatch_stream_json(prompt, **kwargs)
@@ -358,12 +393,14 @@ class _SessionCleanupOwner:
         self.bare_mode = bare_mode
         self.previous_simple = previous_simple
         self.pr_poller: Any = None
+        self.update_check_task: asyncio.Task[Any] | None = None
         self.channel_task: asyncio.Task[Any] | None = None
         self.channel_inbox: Any = None
         self.unregister_channel_callback: Any = None
         self.cron_prompt_runner: Any = None
         self.agent_service: Any = None
         self.teammate_runner: Any = None
+        self.interactive_prompt: Any = None
         self.skip_auto_dream = False
         self._task: asyncio.Task[None] | None = None
 
@@ -374,6 +411,8 @@ class _SessionCleanupOwner:
 
     async def _run(self) -> None:
         try:
+            await self._guard("Terminal input shutdown", self._stop_terminal_input)
+            await self._guard("Version check shutdown", self._stop_update_check)
             await self._guard("PR status poller shutdown", self._stop_pr_poller)
             await self._guard("Channel callback unregister", self._unregister_channel_callback)
             await self._guard("Channel task cancellation", self._stop_channel_task)
@@ -385,7 +424,38 @@ class _SessionCleanupOwner:
             await self._guard("AutoDream memory consolidation", self._run_auto_dream)
             await self._guard("Scheduler cleanup", self.scheduler_state.cleanup)
         finally:
+            await self._guard("Terminal shutdown", self._close_terminal)
             self._restore_bare_mode()
+
+    async def _stop_terminal_input(self) -> None:
+        if self._retain_startup_editor():
+            return
+        host = getattr(self.interactive_prompt, "_terminal_host", None)
+        if host is not None:
+            if host.exit_requested:
+                self.skip_auto_dream = True
+            await host.begin_shutdown()
+
+    async def _close_terminal(self) -> None:
+        if self._retain_startup_editor():
+            return
+        close = getattr(self.interactive_prompt, "aclose", None)
+        if close is not None:
+            await close()
+
+    def _retain_startup_editor(self) -> bool:
+        from koder_agent.ui.startup import current_startup_terminal
+
+        startup = current_startup_terminal()
+        host = getattr(self.interactive_prompt, "_terminal_host", None)
+        return bool(
+            startup is not None
+            and not startup.runtime_ready
+            and startup.prompt is self.interactive_prompt
+            and host is not None
+            and not host.closed
+            and not host.exit_requested
+        )
 
     async def _guard(self, label: str, action) -> None:
         try:
@@ -398,6 +468,17 @@ class _SessionCleanupOwner:
     def _stop_pr_poller(self) -> None:
         if self.pr_poller is not None:
             self.pr_poller.stop()
+
+    async def _stop_update_check(self) -> None:
+        task, self.update_check_task = self.update_check_task, None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await _await_task_resiliently(task)
+        except asyncio.CancelledError:
+            pass
 
     def _unregister_channel_callback(self) -> None:
         if self.unregister_channel_callback is not None:
@@ -498,6 +579,10 @@ class _SessionCleanupOwner:
 
 
 def _parse_session_switch(slash_response: str) -> tuple[str, bool] | None:
+    from koder_agent.ui.output import PresentationOwnedText
+
+    if isinstance(slash_response, PresentationOwnedText):
+        return None
     if slash_response.startswith("session_switch_clear:"):
         return slash_response.split(":", 1)[1], True
     if slash_response.startswith("session_switch:"):
@@ -725,7 +810,12 @@ async def _switch_active_session(
         previous_args_session = getattr(args, "session", missing)
         previous_args_agent = getattr(args, "agent", missing)
         status_line = getattr(interactive_prompt, "status_line", None)
+        previous_prompt_session = getattr(interactive_prompt, "session_id", missing)
         previous_history = getattr(interactive_prompt, "history", missing)
+        mounted_buffer = getattr(
+            getattr(interactive_prompt, "_terminal_host", None), "buffer", None
+        )
+        previous_buffer_history = getattr(mounted_buffer, "history", missing)
         auto_suggest = getattr(interactive_prompt, "auto_suggest", None)
         previous_auto_history = (
             list(auto_suggest._history) if hasattr(auto_suggest, "_history") else missing
@@ -807,6 +897,10 @@ async def _switch_active_session(
                 args.agent = previous_args_agent
             if interactive_prompt is not None and previous_history is not missing:
                 interactive_prompt.history = previous_history
+            if interactive_prompt is not None and previous_prompt_session is not missing:
+                interactive_prompt.session_id = previous_prompt_session
+            if mounted_buffer is not None and previous_buffer_history is not missing:
+                mounted_buffer.history = previous_buffer_history
             if auto_suggest is not None and previous_auto_history is not missing:
                 auto_suggest._history[:] = previous_auto_history
             if auto_suggest is not None and previous_speculative is not missing:
@@ -865,8 +959,6 @@ async def _switch_active_session(
 
     if interactive_prompt is not None:
         try:
-            if clear_viewport:
-                _clear_interactive_viewport()
             if committed_cwd:
                 print_reflowable(
                     console,
@@ -878,10 +970,178 @@ async def _switch_active_session(
     return scheduler
 
 
-def _clear_interactive_viewport() -> None:
-    get_reflow_buffer().clear()
-    console.file.write(CLEAR_VIEWPORT)
-    console.file.flush()
+def _print_setup_panel(output: Any, missing_steps: list[str]) -> None:
+    print_reflowable(
+        output,
+        Panel(
+            "\n".join(f"  • {step}" for step in missing_steps),
+            title="[yellow]Setup Recommended[/yellow]",
+            border_style="yellow",
+        ),
+    )
+
+
+# --- Next renderer: startup header, startup issues, /clear, exit (§11.3) -----
+
+_LOADING = "loading"
+
+
+def _muted() -> Any:
+    from koder_agent.ui.theme import rich_style
+
+    return rich_style("muted")
+
+
+def _display_model(model: str | None) -> str | None:
+    if not model:
+        return None
+    from koder_agent.core.status_line import display_model_name
+
+    return display_model_name(model) or None
+
+
+def _home_relative(path: Path) -> str:
+    text = str(path)
+    home = str(Path.home())
+    if text == home or text.startswith(home + os.sep):
+        return "~" + text[len(home) :]
+    return text
+
+
+def _git_branch(cwd: Path) -> str | None:
+    """Current branch (or short detached SHA) from ``.git/HEAD``, no subprocess."""
+    from koder_agent.core.status_line import _find_vcs_head
+
+    head_path = _find_vcs_head(str(cwd))
+    if head_path is None:
+        return None
+    try:
+        head = Path(head_path).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if head.startswith("ref:"):
+        return head.split(":", 1)[1].strip().removeprefix("refs/heads/") or None
+    return head[:7] or None
+
+
+def _startup_header(
+    *,
+    version: str,
+    model: str | None,
+    cwd: Path,
+    branch: str | None,
+    permission_mode: str | None,
+) -> Text:
+    """Two-line header written once to scrollback; unknown fields say ``loading``."""
+    location = _home_relative(cwd) + (f" ({branch})" if branch else "")
+    header = Text()
+    header.append(f"Koder v{version}", style="bold")
+    header.append(f" · {_display_model(model) or _LOADING} · {location}")
+    header.append("\n")
+    header.append(
+        f"permission: {permission_mode or _LOADING} · /help for commands · ? for shortcuts",
+        style=_muted(),
+    )
+    return header
+
+
+def _print_startup_header(output: Any, permission_service: Any) -> None:
+    from koder_agent.harness.version_info import resolve_runtime_version
+
+    try:
+        version = resolve_runtime_version()
+    except Exception:
+        version = _LOADING
+    try:
+        model = get_model_name()
+    except Exception:
+        model = None
+    from koder_agent.core.status_line import logical_cwd
+
+    cwd = Path(logical_cwd())
+    print_reflowable(
+        output,
+        _startup_header(
+            version=version,
+            model=model,
+            cwd=cwd,
+            branch=_git_branch(cwd),
+            permission_mode=getattr(getattr(permission_service, "mode", None), "value", None),
+        ),
+    )
+
+
+def _wire_status_line_permission_mode(interactive_prompt: Any, permission_service: Any) -> None:
+    """Show the live PermissionService mode (CLI/env/config and /plan) in the status line."""
+    status_line = getattr(interactive_prompt, "status_line", None)
+    if status_line is None or permission_service is None:
+        return
+    status_line.permission_mode_getter = lambda: getattr(permission_service, "mode", None)
+
+
+def _startup_issue_line(onboarding_steps: list[str], mcp_issues: int) -> Text | None:
+    """All startup problems as one line pointing at the command that explains them."""
+    count = len(onboarding_steps) + max(0, mcp_issues)
+    if not count:
+        return None
+    from koder_agent.ui.copy import plural
+    from koder_agent.ui.theme import rich_style
+
+    command = "/mcp" if mcp_issues else "/onboarding"
+    return Text(f"⚠ {plural(count, 'startup issue')} · {command}", style=rich_style("warning"))
+
+
+def _clear_divider() -> Any:
+    from rich.rule import Rule
+
+    return Rule(Text("Cleared · new session", style=_muted()), style=_muted(), align="left")
+
+
+def _exit_summary_lines(summary: Any, session_id: str) -> list[str]:
+    from koder_agent.ui.copy import format_tokens
+
+    lines = []
+    if summary.request_count or summary.input_tokens or summary.output_tokens:
+        parts = [
+            f"{format_tokens(summary.input_tokens)} in",
+            f"{format_tokens(summary.output_tokens)} out",
+        ]
+        if summary.cache_read_tokens:
+            parts.append(f"{format_tokens(summary.cache_read_tokens)} cached")
+        if not summary.cost_unavailable and summary.total_cost > 0:
+            parts.append(f"${summary.total_cost:.2f}")
+        lines.append("Tokens: " + " · ".join(parts))
+    lines.append(f"Resume: koder --resume {session_id}")
+    return lines
+
+
+def _unsent_queue_line(scheduler: Any) -> str | None:
+    """Exit warning for queued messages still waiting, e.g. held after Esc.
+
+    Exiting is the user's explicit choice, so it is not blocked; the warning
+    makes sure queued follow-ups are never dropped silently.
+    """
+    try:
+        count = len(scheduler.queued_input.entries)
+    except Exception:
+        return None
+    if not count:
+        return None
+    from koder_agent.ui.copy import unsent_queue_notice
+
+    return unsent_queue_notice(count)
+
+
+async def _collect_exit_summary(scheduler: Any) -> list[str] | None:
+    """Exit lines for a session with conversation; ``None`` for an empty one."""
+    try:
+        session = scheduler.session
+        if not await session.get_items(limit=1):
+            return None
+        return _exit_summary_lines(scheduler.usage_tracker.summary(), session.session_id)
+    except Exception:
+        logger.debug("Exit summary unavailable", exc_info=True)
+        return None
 
 
 async def _list_sessions_for_cwd_ids() -> set[str]:
@@ -905,7 +1165,7 @@ async def _list_sessions_for_cwd_ids() -> set[str]:
 
 
 async def prompt_select_session(
-    current_session_id: str | None = None, *, all_dirs: bool = True
+    current_session_id: str | None = None, *, all_dirs: bool = True, input_port: Any = None
 ) -> Optional[str]:
     from koder_agent.core.session import EnhancedSQLiteSession
     from koder_agent.utils import parse_session_dt, picker_arrows_with_titles
@@ -922,13 +1182,39 @@ async def prompt_select_session(
         if scoped:
             sessions_with_titles = scoped
     if not sessions_with_titles:
-        console.print(Panel("No sessions found.", title="Sessions", border_style="yellow"))
+        print_reflowable(
+            console, Panel("No sessions found.", title="Sessions", border_style="yellow")
+        )
         return None
 
     sessions_with_titles.sort(
         key=lambda x: (parse_session_dt(x[0])[0], parse_session_dt(x[0])[1] or None),
         reverse=True,
     )
+    if input_port is not None:
+        from koder_agent.ui.segments import sanitize_text
+
+        choices = "\n".join(
+            f"{index}. {sanitize_text(title or sid)} · {sanitize_text(sid)}"
+            for index, (sid, title) in enumerate(sessions_with_titles, 1)
+        )
+        label = "Resume a stored session (number; blank/Esc cancels)\n" + choices
+        try:
+            async with input_port.session("resume") as lease:
+                for _ in range(3):
+                    answer = (await lease.read(label)).strip()
+                    if not answer:
+                        return None
+                    if answer.isascii() and answer.isdigit():
+                        selected = int(answer)
+                        if 1 <= selected <= len(sessions_with_titles):
+                            return sessions_with_titles[selected - 1][0]
+                    label = (
+                        "Invalid selection. Enter a listed number, or Esc to cancel.\n" + choices
+                    )
+        except EOFError:
+            return None
+        return None
     return picker_arrows_with_titles(sessions_with_titles)
 
 
@@ -1023,6 +1309,31 @@ def _build_prompt_text(
     if prompt:
         return prompt
     return stdin_text
+
+
+def _defer_channel_bootstrap_for_tui(
+    args: Any,
+    *,
+    interactive_terminal: bool,
+    stdin_text: str | None = None,
+    has_stream_json_input: bool = False,
+) -> bool:
+    """Keep connection callbacks from capturing a pre-Host input handler."""
+    if (
+        not interactive_terminal
+        or has_stream_json_input
+        or getattr(args, "print_prompt", None) is not None
+        or _build_prompt_text(prompt_text=getattr(args, "prompt", None), stdin_text=stdin_text)
+    ):
+        return False
+    from koder_agent.ui.selection import RendererMode, resolve_renderer
+
+    return resolve_renderer().effective is RendererMode.NEXT
+
+
+async def _bootstrap_channel_servers(scheduler: Any, *, defer_until_ui: bool) -> None:
+    if not defer_until_ui:
+        await scheduler._ensure_agent_initialized()
 
 
 def _build_stream_json_prompt(messages: list[dict]) -> Optional[str]:
@@ -1211,6 +1522,37 @@ async def _print_json_output(
 AUTO_DREAM_SHUTDOWN_TIMEOUT_SECONDS = 30
 
 
+def _session_output_console(output_format: str):
+    """Keep human diagnostics separate from JSON/JSONL protocol writes."""
+    return get_adaptive_console(stderr=True) if output_format != "text" else console
+
+
+def _diagnostic_console(args, output):
+    """Print mode keeps stdout for the answer; notices go to stderr."""
+    if getattr(args, "print_prompt", None) is not None:
+        return get_adaptive_console(stderr=True)
+    return output
+
+
+async def _check_startup_update() -> None:
+    """Keep best-effort network/cache work outside the input event loop."""
+    from koder_agent.harness.version_info import check_for_update
+
+    try:
+        update_message = await run_sync_owned(check_for_update, interactive=True)
+        if update_message:
+            print_reflowable(
+                console,
+                Panel(
+                    update_message,
+                    title="[yellow]Update Available[/yellow]",
+                    border_style="yellow",
+                ),
+            )
+    except Exception:
+        logger.debug("Startup version check failed", exc_info=True)
+
+
 async def run_harness_session_flow(
     *,
     first_arg: Optional[str],
@@ -1218,6 +1560,9 @@ async def run_harness_session_flow(
     permission_service=None,
 ) -> int:
     from koder_agent.core.session import EnhancedSQLiteSession
+    from koder_agent.ui.startup import current_startup_terminal
+
+    startup_terminal = current_startup_terminal()
 
     if first_arg in DIRECT_COMMAND_PASSTHROUGHS and argv == [first_arg]:
         command_handler = HarnessInteractiveCommandHandler(emit_console=False)
@@ -1230,6 +1575,7 @@ async def run_harness_session_flow(
 
     parser = _build_cli_parser(first_arg)
     args = parser.parse_args(argv)
+    console = _session_output_console(getattr(args, "output_format", "text"))
     if getattr(args, "command", None) == "config":
         from koder_agent.harness.config.commands import handle_config_subcommand
 
@@ -1253,7 +1599,7 @@ async def run_harness_session_flow(
         try:
             await run_sync_owned(setup_openai_client)
         except ValueError as exc:
-            console.print(Panel(f"[red]{exc}[/red]", title="Error", border_style="red"))
+            print_reflowable(console, Panel(f"[red]{exc}[/red]", title="Error", border_style="red"))
             return 1
 
     config_manager = get_config_manager()
@@ -1279,12 +1625,13 @@ async def run_harness_session_flow(
         try:
             cli_agents_json = json.loads(raw_agents)
         except json.JSONDecodeError as exc:
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     f"Invalid --agents JSON: {exc.msg}.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
 
@@ -1305,7 +1652,7 @@ async def run_harness_session_flow(
                 plugin_dirs,
             )
         except ValueError as exc:
-            console.print(Panel(str(exc), title="Error", border_style="red"))
+            print_reflowable(console, Panel(str(exc), title="Error", border_style="red"))
             return 1
 
     try:
@@ -1329,7 +1676,7 @@ async def run_harness_session_flow(
             ),
         ]
     except ValueError as exc:
-        console.print(Panel(str(exc), title="Error", border_style="red"))
+        print_reflowable(console, Panel(str(exc), title="Error", border_style="red"))
         return 1
     system_prompt_append = "\n\n".join(segment.strip() for segment in append_segments if segment)
     if not system_prompt_append:
@@ -1375,12 +1722,13 @@ async def run_harness_session_flow(
             os.getcwd()
         )
         if not continued_session_id:
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     "No saved session found for the current directory.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
         args.session = continued_session_id
@@ -1390,12 +1738,13 @@ async def run_harness_session_flow(
         candidate = resume_value.strip()
         resolved = await _resolve_resume_value(candidate)
         if resolved is None:
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     f"No session found matching '{candidate}' (by id or title).",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
         args.session = resolved
@@ -1403,13 +1752,14 @@ async def run_harness_session_flow(
         if not getattr(args, "session", None) and (
             not sys.stdin.isatty() or not sys.stdout.isatty()
         ):
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     "--resume requires an interactive terminal. "
                     "Use --session <id> to target a known session non-interactively.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
         from koder_agent.utils import default_session_local_ms
@@ -1450,13 +1800,14 @@ async def run_harness_session_flow(
     if recorded_cwd:
         recorded_path = Path(recorded_cwd).expanduser()
         if not recorded_path.is_absolute() or not recorded_path.is_dir():
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     f"Cannot resume session because its recorded directory is unavailable: "
                     f"{recorded_cwd}",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
         target_cwd = recorded_path.resolve()
@@ -1483,12 +1834,13 @@ async def run_harness_session_flow(
             None,
         )
         if selected_agent is None:
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     f"Unknown --agent value: {selected_agent_name}.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
 
@@ -1540,6 +1892,12 @@ async def run_harness_session_flow(
 
     context = "" if bare_mode else await load_context()
 
+    from koder_agent.ui.selection import RendererMode, resolve_renderer
+
+    # The interactive TUI collapses setup recommendations into its startup
+    # header; plain runs print the deferred panel before dispatch.
+    deferred_setup_steps: list[str] = []
+
     # Check onboarding state (best-effort, non-blocking)
     if not bare_mode:
         try:
@@ -1560,14 +1918,7 @@ async def run_harness_session_flow(
                             "missing_steps": missing_steps,
                         },
                     )
-                    # Show onboarding panel to user
-                    console.print(
-                        Panel(
-                            "\n".join(f"  • {step}" for step in missing_steps),
-                            title="[yellow]Setup Recommended[/yellow]",
-                            border_style="yellow",
-                        )
-                    )
+                    deferred_setup_steps = list(missing_steps)
         except Exception as error:
             logger.debug(
                 "Startup onboarding check failed exception_type=%s",
@@ -1577,31 +1928,34 @@ async def run_harness_session_flow(
     streaming = config.cli.stream and not args.no_stream
     input_format = getattr(args, "input_format", "text")
     if input_format == "stream-json" and getattr(args, "output_format", "text") != "stream-json":
-        console.print(
+        print_reflowable(
+            console,
             Panel(
                 "--input-format=stream-json requires --output-format=stream-json.",
                 title="Error",
                 border_style="red",
-            )
+            ),
         )
         return 1
     if getattr(args, "replay_user_messages", False):
         if input_format != "stream-json" or getattr(args, "output_format", "text") != "stream-json":
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     "--replay-user-messages requires both --input-format=stream-json and --output-format=stream-json.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
         if not getattr(args, "verbose", False):
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     "--replay-user-messages requires --verbose.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
 
@@ -1611,7 +1965,7 @@ async def run_harness_session_flow(
         try:
             stream_json_messages = _read_stream_json_messages()
         except ValueError as exc:
-            console.print(Panel(str(exc), title="Error", border_style="red"))
+            print_reflowable(console, Panel(str(exc), title="Error", border_style="red"))
             return 1
     else:
         stdin_text = _read_piped_stdin()
@@ -1627,18 +1981,31 @@ async def run_harness_session_flow(
     except Exception:
         interactive_stdin = False
 
+    defer_channel_bootstrap = _defer_channel_bootstrap_for_tui(
+        args,
+        interactive_terminal=interactive_stdin and sys.stdout.isatty(),
+        stdin_text=stdin_text,
+        has_stream_json_input=bool(stream_json_messages),
+    )
+
     def _wire_interactive_approver(active_scheduler) -> None:
         if not interactive_stdin:
             return
         queued_input = getattr(active_scheduler, "queued_input", None)
         approval_broker = getattr(queued_input, "approval_broker", None)
-        active_scheduler.approver = build_interactive_approver(approval_broker=approval_broker)
+        active_scheduler.approver = build_interactive_approver(
+            approval_broker=approval_broker,
+            rule_preview=getattr(permission_service, "approval_rule_for", None),
+        )
 
     from koder_agent.harness.agents.service import AgentService
 
     app_agent_service = AgentService(permission_service=permission_service)
     scheduler_builder = _SchedulerBuilder(
         scheduler_type=AgentScheduler,
+        initial_queue_factory=(
+            startup_terminal.claim_queue if startup_terminal is not None else None
+        ),
         streaming=streaming,
         agent_definition=selected_agent,
         instructions_override=system_prompt_override,
@@ -1659,6 +2026,12 @@ async def run_harness_session_flow(
         previous_simple=previous_simple,
     )
     cleanup_owner.agent_service = app_agent_service
+    ui_output_token = None
+    ui_elicitation_token = None
+    ui_input_token = None
+
+    exit_summary: list[str] | None = None
+    unsent_queue_line: str | None = None
 
     # Wire channel messages into scheduler if channels are active.
     # The router is created eagerly here so the callback is ready BEFORE
@@ -1756,9 +2129,10 @@ async def run_harness_session_flow(
                     if interrupted is not None:
                         raise interrupted
 
-            # Bootstrap MCP servers eagerly so channels start receiving
-            # immediately — don't wait for the first user prompt.
-            await scheduler._ensure_agent_initialized()
+            # Plain/prompt boot remains eager. The interactive TUI must first
+            # install its owned human-input callback; the startup below
+            # initializes the same servers immediately after binding the Host.
+            await _bootstrap_channel_servers(scheduler, defer_until_ui=defer_channel_bootstrap)
 
             cleanup_owner.channel_task = asyncio.create_task(_channel_consumer())
 
@@ -1787,16 +2161,25 @@ async def run_harness_session_flow(
                 },
             )
             if session_start_result.blocked:
-                console.print(
+                print_reflowable(
+                    console,
                     Panel(
                         session_start_result.block_reason or "Blocked by SessionStart hook.",
                         title="Error",
                         border_style="red",
-                    )
+                    ),
                 )
                 return 1
             update_watch_paths(session_start_result.watch_paths)
+        # A previous process killed mid-tool left only a journal entry; close it
+        # as interrupted before history is shown, so resume never re-runs it.
+        recover_interrupted = getattr(scheduler, "recover_interrupted_tool_calls", None)
+        if callable(recover_interrupted):
+            recovered = recover_interrupted()
+            if inspect.isawaitable(recovered):
+                await recovered
         existing_session_items = await scheduler.session.get_items()
+        existing_session_identity = scheduler.session.session_id
         initial_agent_prompt = (
             scheduler_state.selected_agent.initial_prompt.strip()
             if scheduler_state.selected_agent is not None
@@ -1839,7 +2222,7 @@ async def run_harness_session_flow(
                 cwd=Path.cwd(),
             )
 
-        command_list = command_handler.get_command_list()
+        command_list = order_menu_commands(command_handler.get_command_list())
         commands_dict = {name: desc for name, desc in command_list}
 
         file_index = ProjectFileIndex(cwd=Path.cwd())
@@ -1847,14 +2230,26 @@ async def run_harness_session_flow(
             (a.agent_type, (a.when_to_use or "")[:60])
             for a in scheduler_state.agent_definitions.active_agents
         ]
-        interactive_prompt = InteractivePrompt(
-            commands_dict,
-            usage_tracker=scheduler.usage_tracker,
-            session_id=args.session,
-            file_index=file_index,
-            agents=agent_list,
-            config_service=command_handler.config_service,
-        )
+        if startup_terminal is not None:
+            interactive_prompt = startup_terminal.adopt(
+                scheduler,
+                commands=commands_dict,
+                file_index=file_index,
+                agents=agent_list,
+                config_service=command_handler.config_service,
+            )
+            commands_dict = interactive_prompt.commands
+        else:
+            interactive_prompt = InteractivePrompt(
+                commands_dict,
+                usage_tracker=scheduler.usage_tracker,
+                session_id=args.session,
+                file_index=file_index,
+                agents=agent_list,
+                config_service=command_handler.config_service,
+            )
+        cleanup_owner.interactive_prompt = interactive_prompt
+        _wire_status_line_permission_mode(interactive_prompt, permission_service)
 
         # Wire interactive_prompt to command_handler for vim mode and other integrations
         command_handler.interactive_prompt = interactive_prompt
@@ -1867,57 +2262,62 @@ async def run_harness_session_flow(
             and stdin_text is None
             and not has_stream_json_input
         ):
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     "--print requires a prompt argument.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
         if getattr(args, "output_format", "text") != "text" and prompt_text is None:
-            console.print(
+            print_reflowable(
+                console,
                 Panel(
                     "--output-format requires --print.",
                     title="Error",
                     border_style="red",
-                )
+                ),
             )
             return 1
         if getattr(args, "include_partial_messages", False):
             if getattr(args, "output_format", "text") != "stream-json":
-                console.print(
+                print_reflowable(
+                    console,
                     Panel(
                         "--include-partial-messages requires --output-format stream-json.",
                         title="Error",
                         border_style="red",
-                    )
+                    ),
                 )
                 return 1
             if not getattr(args, "verbose", False):
-                console.print(
+                print_reflowable(
+                    console,
                     Panel(
                         "--include-partial-messages requires --verbose.",
                         title="Error",
                         border_style="red",
-                    )
+                    ),
                 )
                 return 1
         json_schema = None
         if getattr(args, "json_schema", None):
             if getattr(args, "output_format", "text") != "json":
-                console.print(
+                print_reflowable(
+                    console,
                     Panel(
                         "--json-schema requires --output-format json.",
                         title="Error",
                         border_style="red",
-                    )
+                    ),
                 )
                 return 1
             try:
                 json_schema = _load_json_schema(args.json_schema)
             except ValueError as exc:
-                console.print(Panel(str(exc), title="Error", border_style="red"))
+                print_reflowable(console, Panel(str(exc), title="Error", border_style="red"))
                 return 1
         if prompt_text is None:
             prompt_text = getattr(args, "prompt", None)
@@ -1927,7 +2327,103 @@ async def run_harness_session_flow(
                 prompt = _build_prompt_text(prompt_text=prompt_text, stdin_text=None)
         else:
             prompt = _build_prompt_text(prompt_text=prompt_text, stdin_text=stdin_text)
+
+        renderer_selection = resolve_renderer(
+            interactive=interactive_stdin and sys.stdout.isatty() and not bool(prompt),
+        )
+        configure_renderer = getattr(interactive_prompt, "configure_renderer", None)
+        if configure_renderer is not None:
+            configure_renderer(renderer_selection)
+        if (
+            renderer_selection.effective is RendererMode.PLAIN
+            and not prompt
+            and not initial_agent_prompt
+        ):
+            if not interactive_stdin:
+                # Empty piped input is EOF, not a request to mount a composer.
+                return 0
+            sys.stderr.write(
+                "Interactive mode requires a capable terminal"
+                + (" (TERM=dumb)" if renderer_selection.reason == "dumb-terminal" else "")
+                + ". Pass a prompt or use --print.\n"
+            )
+            return 1
+
+        initial_history_pending = True
+
+        async def ensure_terminal(active_scheduler):
+            nonlocal ui_output_token, ui_elicitation_token, ui_input_token, initial_history_pending
+            previous_host = getattr(interactive_prompt, "_terminal_host", None)
+            host = await interactive_prompt.start_terminal(active_scheduler.queued_input)
+            host.set_exit_owner(asyncio.current_task())
+            if host is not previous_host or ui_output_token is None:
+                from koder_agent.mcp.elicitation import (
+                    bind_elicitation_handler,
+                    reset_elicitation_handler,
+                )
+                from koder_agent.ui.interactions import bind_input_port, reset_input_port
+                from koder_agent.ui.output import bind_output, reset_output
+
+                if ui_output_token is not None:
+                    reset_output(ui_output_token)
+                if ui_elicitation_token is not None:
+                    reset_elicitation_handler(ui_elicitation_token)
+                if ui_input_token is not None:
+                    reset_input_port(ui_input_token)
+                if startup_terminal is not None:
+                    startup_terminal.release_output()
+                ui_output_token = bind_output(host)
+                ui_elicitation_token = bind_elicitation_handler(host.elicitation_handler)
+                ui_input_token = bind_input_port(host.input_port)
+            if not host.history_loaded:
+                source_session = active_scheduler.session
+                items = (
+                    existing_session_items
+                    if initial_history_pending
+                    and source_session.session_id == existing_session_identity
+                    else await source_session.get_items(limit=200)
+                )
+                if host.state.owner.session_id == source_session.session_id and not host.closed:
+                    host.restore_history(items)
+                    initial_history_pending = False
+            return host
+
+        if renderer_selection.effective is RendererMode.NEXT:
+            _print_startup_header(console, permission_service)
+        elif deferred_setup_steps:
+            _print_setup_panel(_diagnostic_console(args, console), deferred_setup_steps)
+            deferred_setup_steps = []
+        if renderer_selection.effective is RendererMode.NEXT:
+            await ensure_terminal(scheduler_state.scheduler)
+
+            @asynccontextmanager
+            async def next_stream(active_scheduler):
+                from koder_agent.mcp.elicitation import (
+                    bind_elicitation_handler,
+                    reset_elicitation_handler,
+                )
+                from koder_agent.ui.output import bind_output, reset_output
+
+                host = await interactive_prompt.start_terminal(active_scheduler.queued_input)
+                token = bind_output(host)
+                handler_token = bind_elicitation_handler(host.elicitation_handler)
+                try:
+                    async with host.capture_stream(active_scheduler.queued_input) as controller:
+                        yield controller
+                finally:
+                    reset_elicitation_handler(handler_token)
+                    reset_output(token)
+
+            scheduler_state.ui_stream_factory = next_stream
+        else:
+            from koder_agent.ui.interactions import bind_input_port
+
+            # A nested print/headless flow must not inherit a surrounding
+            # interactive session's human-input capability.
+            ui_input_token = bind_input_port(None)
         if initial_agent_prompt:
+            if startup_terminal is not None:
+                startup_terminal.ready()
             if command_handler.is_slash_command(initial_agent_prompt):
                 await command_handler.handle_slash_input(initial_agent_prompt, scheduler_state)
             else:
@@ -1950,16 +2446,17 @@ async def run_harness_session_flow(
                         result=agent_result,
                         output_format=getattr(args, "output_format", "text"),
                     )
-                print_reflowable(console, agent_result)
+                print_reflowable(console, Text(agent_result))
                 return 0
             if command_handler.is_slash_command(prompt):
                 if json_schema is not None:
-                    console.print(
+                    print_reflowable(
+                        console,
                         Panel(
                             "--json-schema is only supported for non-slash prompts in print mode.",
                             title="Error",
                             border_style="red",
-                        )
+                        ),
                     )
                     return 1
                 slash_response = await command_handler.handle_slash_input(prompt, scheduler_state)
@@ -2066,12 +2563,13 @@ async def run_harness_session_flow(
                     },
                 )
                 if submit_result.blocked:
-                    console.print(
+                    print_reflowable(
+                        console,
                         Panel(
                             submit_result.block_reason or "Blocked by UserPromptSubmit hook.",
                             title="Error",
                             border_style="red",
-                        )
+                        ),
                     )
                     return 1
                 if getattr(args, "output_format", "text") == "stream-json" and getattr(
@@ -2082,11 +2580,37 @@ async def run_harness_session_flow(
                             scheduler=scheduler,
                             messages=stream_json_messages,
                         )
-                    response = await scheduler_state.dispatch_stream_json(
-                        prompt,
-                        on_event=_write_json_line,
-                        include_partial_messages=getattr(args, "include_partial_messages", False),
-                    )
+                    protocol_write_failed = False
+
+                    def write_protocol_event(payload):
+                        nonlocal protocol_write_failed
+                        try:
+                            _write_json_line(payload)
+                        except BaseException:
+                            protocol_write_failed = True
+                            raise
+
+                    try:
+                        response = await scheduler_state.dispatch_stream_json(
+                            prompt,
+                            on_event=write_protocol_event,
+                            include_partial_messages=getattr(
+                                args, "include_partial_messages", False
+                            ),
+                        )
+                    except Exception as exc:
+                        if protocol_write_failed:
+                            raise
+                        from koder_agent.core.scheduler import _format_execution_error
+
+                        response = f"Execution error: {_format_execution_error(exc)}"
+                        _write_json_line({"type": "error", "error": response})
+                        return await _print_json_output(
+                            scheduler=scheduler_state.scheduler,
+                            result=response,
+                            output_format="stream-json",
+                            exit_code=1,
+                        )
                 else:
                     try:
                         from koder_agent.core.at_mentions import (
@@ -2116,19 +2640,22 @@ async def run_harness_session_flow(
                             )
 
                             if not model_supports_vision(get_model_name()):
-                                console.print(
+                                print_reflowable(
+                                    console,
                                     Panel(
                                         f"Model '{get_model_name()}' is not known to support "
                                         "image input; sending anyway and letting the provider "
                                         "decide.",
                                         title="Warning",
                                         border_style="yellow",
-                                    )
+                                    ),
                                 )
                             try:
                                 built = build_multimodal_input(prompt, images)
                             except ImageInputError as exc:
-                                console.print(Panel(str(exc), title="Error", border_style="red"))
+                                print_reflowable(
+                                    console, Panel(str(exc), title="Error", border_style="red")
+                                )
                                 return 1
                             # build_multimodal_input returns a list only when at
                             # least one image was attached; otherwise it echoes
@@ -2173,6 +2700,10 @@ async def run_harness_session_flow(
                         exit_code=exit_code,
                     )
                 return exit_code
+        elif renderer_selection.effective is RendererMode.PLAIN:
+            # A plain run (non-TTY or TERM=dumb) never mounts a composer; it
+            # only reaches here after an agent's initial prompt was dispatched.
+            return 0
         else:
             # Discover MCP resources for autocomplete (best-effort).
             # The agent/MCP servers may already be initialized (channels) or
@@ -2181,7 +2712,7 @@ async def run_harness_session_flow(
             try:
                 await scheduler._ensure_agent_initialized()
                 commands_dict.clear()
-                commands_dict.update(command_handler.get_command_list())
+                commands_dict.update(order_menu_commands(command_handler.get_command_list()))
                 if scheduler._mcp_servers and interactive_prompt.at_completer is not None:
                     from koder_agent.mcp import discover_mcp_resources
 
@@ -2190,6 +2721,12 @@ async def run_harness_session_flow(
                         interactive_prompt.at_completer.update_mcp_resources(_mcp_res)
             except Exception:
                 pass  # Resource discovery is best-effort
+            issue_line = _startup_issue_line(
+                deferred_setup_steps,
+                len(getattr(scheduler._mcp_servers, "startup_issues", ()) or ()),
+            )
+            if issue_line is not None:
+                print_reflowable(console, issue_line)
 
             # Start PR status background poller for the interactive loop.
             from koder_agent.harness.pr_status import PrStatusPoller
@@ -2217,26 +2754,20 @@ async def run_harness_session_flow(
                     ),
                 )
 
-            # Opt-in startup version check (interactive-only, never in CI/headless).
+            # Best-effort update check (interactive-only, never in CI/headless).
+            # The live editor is already mounted: an optional network check must
+            # not gate input or command dispatch. Cleanup retains/joins its worker.
             if not bare_mode:
-                try:
-                    from koder_agent.harness.version_info import check_for_update
+                cleanup_owner.update_check_task = asyncio.create_task(
+                    _check_startup_update(), name="koder-startup-update-check"
+                )
 
-                    update_message = check_for_update(interactive=True)
-                    if update_message:
-                        print_reflowable(
-                            console,
-                            Panel(
-                                update_message,
-                                title="[yellow]Update Available[/yellow]",
-                                border_style="yellow",
-                            ),
-                        )
-                except Exception:
-                    logger.debug("Startup version check failed", exc_info=True)
+            if startup_terminal is not None:
+                startup_terminal.ready()
 
             while True:
                 try:
+                    await ensure_terminal(scheduler_state.scheduler)
                     user_input = await interactive_prompt.get_input()
                     if not user_input and not os.isatty(0):
                         break
@@ -2248,7 +2779,7 @@ async def run_harness_session_flow(
                 _pr_poller.touch()
                 poll_file_change_hooks(Path.cwd())
 
-                if user_input.lower() in {"exit", "quit"}:
+                if user_input.strip().lower() in {"exit", "quit"}:
                     break
 
                 if scheduler._title_generation_task and scheduler._title_generation_task.done():
@@ -2267,11 +2798,25 @@ async def run_harness_session_flow(
                         cmd_name = cmd_parts[0] if cmd_parts else ""
                         if cmd_name and hasattr(interactive_prompt, "usage_tracker_skills"):
                             interactive_prompt.usage_tracker_skills.record(cmd_name)
-                        slash_response = await command_handler.handle_slash_input(
+                        command_operation = command_handler.handle_slash_input(
                             user_input, scheduler_state
                         )
+                        from koder_agent.ui.host import TerminalOperationCancelledError
+
+                        try:
+                            slash_response = await interactive_prompt._terminal_host.run_operation(
+                                command_operation
+                            )
+                        except TerminalOperationCancelledError:
+                            slash_response = (
+                                "Command cancelled. Already-completed effects are not undone."
+                            )
                         if slash_response:
-                            if slash_response == "__EXIT__":
+                            from koder_agent.ui.output import PresentationOwnedText
+
+                            if slash_response == "__EXIT__" and not isinstance(
+                                slash_response, PresentationOwnedText
+                            ):
                                 break
                             session_switch = _parse_session_switch(slash_response)
                             if session_switch:
@@ -2290,25 +2835,27 @@ async def run_harness_session_flow(
                                         Panel(str(exc), title="Error", border_style="red"),
                                     )
                                     continue
-                                print_reflowable(
-                                    console,
-                                    f"[dim]Switched to session: {new_session_id}[/dim]",
-                                )
+                                if clear_viewport:
+                                    # The next loop turn mounts a fresh live area
+                                    # for the new session below this divider.
+                                    print_reflowable(console, _clear_divider())
+                                else:
+                                    print_reflowable(
+                                        console,
+                                        f"[dim]Switched to session: {new_session_id}[/dim]",
+                                    )
                             else:
-                                print_reflowable(
-                                    console,
-                                    Panel(
-                                        Text(slash_response, style="bold green"),
-                                        title="Command Response",
-                                        border_style="green",
-                                    ),
-                                )
+                                if not isinstance(slash_response, PresentationOwnedText):
+                                    await interactive_prompt.show_result(
+                                        slash_response, kind="command"
+                                    )
                                 pending_input = command_handler.consume_pending_input_text()
                                 if pending_input:
                                     interactive_prompt.set_next_input_text(pending_input)
                                 await interactive_prompt.refresh_prompt_suggestion(
                                     user_input,
                                     slash_response,
+                                    result_kind="command",
                                 )
                     else:
                         if user_input.lstrip().startswith("!"):
@@ -2320,30 +2867,40 @@ async def run_harness_session_flow(
                             if not shell_command:
                                 shell_result = "Usage: !<command>"
                             else:
-                                shell_result = (
-                                    await execute_shell_command(
-                                        shell_command,
-                                        run_in_background=run_in_background,
-                                        session_id=scheduler.session.session_id,
+                                operation = execute_shell_command(
+                                    shell_command,
+                                    run_in_background=run_in_background,
+                                    session_id=scheduler.session.session_id,
+                                )
+                                from koder_agent.ui.host import TerminalOperationCancelledError
+
+                                try:
+                                    execution = (
+                                        await interactive_prompt._terminal_host.run_operation(
+                                            operation
+                                        )
                                     )
-                                ).output
-                            print_reflowable(
-                                console,
-                                Panel(
-                                    Text(shell_result, style="bold green"),
-                                    title="Shell Mode",
-                                    border_style="green",
-                                ),
-                            )
+                                    shell_result = execution.output
+                                except TerminalOperationCancelledError:
+                                    shell_result = "Command cancelled."
+                            await interactive_prompt.show_result(shell_result, kind="shell")
                             await interactive_prompt.refresh_prompt_suggestion(
                                 user_input,
                                 shell_result,
+                                result_kind="shell",
                             )
                             continue
                         mention = extract_agent_mention(user_input)
                         if mention:
-                            result = await _run_explicit_agent(*mention)
-                            print_reflowable(console, result)
+                            from koder_agent.ui.host import TerminalOperationCancelledError
+
+                            try:
+                                result = await interactive_prompt._terminal_host.run_operation(
+                                    _run_explicit_agent(*mention)
+                                )
+                            except TerminalOperationCancelledError:
+                                result = "Foreground agent request cancelled. Detached jobs are managed separately."
+                            print_reflowable(console, Text(result))
                             await interactive_prompt.refresh_prompt_suggestion(user_input, result)
                         else:
                             submit_result = dispatch_command_hooks(
@@ -2383,33 +2940,9 @@ async def run_harness_session_flow(
                                 )
                                 # Mark response start for timing
                                 interactive_prompt.mark_response_start()
-                                if streaming:
-                                    async with interactive_prompt.capture_queued_input(
-                                        scheduler.queued_input
-                                    ) as streaming_ui:
-                                        response = await scheduler_state.dispatch_handle(
-                                            processed_input,
-                                            streaming_ui=streaming_ui,
-                                        )
-                                else:
-                                    response = await scheduler_state.dispatch_handle(
-                                        processed_input
-                                    )
-                                # Mark response complete, show tip, send notification if long-running
-                                interactive_prompt.mark_response_complete(
-                                    show_tip=True,
-                                    context={
-                                        "in_vim_mode": interactive_prompt.vim_mode_manager.enabled,
-                                        "model": get_model_name(),
-                                    },
-                                )
-                                leftover_queued_input = (
-                                    scheduler.queued_input.drain_for_tool_result()
-                                )
-                                if leftover_queued_input:
-                                    interactive_prompt.set_next_input_text(
-                                        "\n\n".join(leftover_queued_input)
-                                    )
+                                response = await scheduler_state.dispatch_handle(processed_input)
+                                # Mark response complete and notify if long-running
+                                interactive_prompt.mark_response_complete()
                                 await interactive_prompt.refresh_prompt_suggestion(
                                     user_input,
                                     response,
@@ -2448,7 +2981,29 @@ async def run_harness_session_flow(
                                     "Failed to update display name from title task", exc_info=True
                                 )
                             scheduler._title_generation_task = None
+            unsent_queue_line = _unsent_queue_line(scheduler_state.scheduler)
+            exit_summary = await _collect_exit_summary(scheduler_state.scheduler)
     finally:
+        if ui_output_token is not None:
+            from koder_agent.ui.output import reset_output
+
+            reset_output(ui_output_token)
+        if ui_elicitation_token is not None:
+            from koder_agent.mcp.elicitation import reset_elicitation_handler
+
+            reset_elicitation_handler(ui_elicitation_token)
+        if ui_input_token is not None:
+            from koder_agent.ui.interactions import reset_input_port
+
+            reset_input_port(ui_input_token)
         await cleanup_owner.finish()
+        if unsent_queue_line:
+            from koder_agent.ui.theme import rich_style
+
+            console.print(Text(unsent_queue_line, style=rich_style("warning")), soft_wrap=True)
+        if exit_summary:
+            # The terminal is released: plain lines stay in the shell scrollback.
+            for line in exit_summary:
+                console.print(Text(line, style=_muted()), soft_wrap=True)
 
     return 0

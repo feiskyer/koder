@@ -1,5 +1,9 @@
 """Tests for API error classification."""
 
+import logging
+
+import pytest
+
 from koder_agent.agentic.api_errors import (
     ApiErrorCategory,
     classify_api_error,
@@ -102,3 +106,34 @@ def test_content_filter():
     )
     assert err.category == ApiErrorCategory.CONTENT_FILTER
     assert not err.should_retry
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (Exception("rate-limit fixture"), 429),
+        (Exception("overloaded fixture"), 529),
+        (TimeoutError("request timed out"), None),
+        (Exception("server fixture"), 500),
+        (Exception("server fixture"), 503),
+        (ConnectionError("connection fixture"), None),
+    ],
+)
+def test_retry_eligibility_does_not_promise_a_scheduled_retry(error, status):
+    classified = classify_api_error(error, status_code=status)
+
+    assert classified.should_retry
+    assert "retry" not in classified.user_message.lower()
+    assert "waiting" not in classified.user_message.lower()
+
+
+def test_actual_retry_owner_reports_its_attempt_without_classifier_promise(caplog):
+    from koder_agent.agentic.agent import _log_api_error_on_retry
+
+    error = Exception("temporary provider failure")
+    error.status_code = 503
+    with caplog.at_level(logging.INFO, logger="koder_agent.agentic.agent"):
+        _log_api_error_on_retry({"exception": error, "tries": 2, "max_tries": 5})
+
+    assert "API error (will retry):" in caplog.text
+    assert "[attempt 2/5]" in caplog.text

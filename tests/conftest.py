@@ -114,3 +114,10 @@ if "ddgs" not in sys.modules:
 
     ddgs_exceptions.DDGSException = DDGSException
     sys.modules["ddgs.exceptions"] = ddgs_exceptions
+
+
+@pytest.fixture(autouse=True)
+def _option_lists_answer_at_once(monkeypatch):
+    """Scripted keys follow a request instantly; the typeahead guard would
+    swallow them. Tests of the guard itself set ``OPTION_ARM_SECONDS``."""
+    monkeypatch.setattr("koder_agent.ui.host.OPTION_ARM_SECONDS", 0.0)

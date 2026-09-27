@@ -539,3 +539,44 @@ def test_inline_project_server_validator_disables_handle_at_turn_boundary(
     assert server.cleaned is True
     with pytest.raises(PermissionError, match="reviewed execution identity changed"):
         asyncio.run(validator.require_authorized())
+
+
+@pytest.mark.parametrize("host_owns_terminal", [False, True])
+def test_failed_and_unapproved_servers_are_recorded_as_startup_issues(
+    isolate_runtime, monkeypatch, host_owns_terminal
+):
+    """Failures feed the one-line startup summary; the next host gets no raw prints."""
+    from koder_agent.harness.session_flow import _startup_issue_line
+
+    project = isolate_runtime / "project"
+    project.mkdir()
+    _write_user_config(
+        isolate_runtime,
+        {
+            "mcp_servers": [
+                {"name": name, "transport_type": "stdio", "command": "python", "args": []}
+                for name in ("broken", "noisy")
+            ]
+        },
+    )
+    _write_project_mcp(project, {"mcpServers": {"unreviewed": {"command": "node"}}})
+    monkeypatch.chdir(project)
+
+    async def failing_create(config, **_kwargs):
+        raise RuntimeError(f"Failed to connect to MCP server '{config.name}'")
+
+    printed: list[str] = []
+    monkeypatch.setattr(mcp_pkg._console, "print", lambda message, *a, **k: printed.append(message))
+    monkeypatch.setattr("koder_agent.ui.output.host_owns_terminal", lambda: host_owns_terminal)
+    with patch.object(
+        mcp_pkg.MCPServerFactory, "create_and_connect_with_retry", side_effect=failing_create
+    ):
+        servers = asyncio.run(mcp_pkg.load_mcp_servers())
+
+    assert len(servers) == 0
+    assert len(servers.startup_issues) == 3
+    assert any("'broken' unavailable" in issue for issue in servers.startup_issues)
+    assert any("Approval required" in issue for issue in servers.startup_issues)
+    assert len(printed) == (0 if host_owns_terminal else 3)
+    line = _startup_issue_line([], len(servers.startup_issues))
+    assert line is not None and line.plain == "⚠ 3 startup issues · /mcp"

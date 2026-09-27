@@ -7,9 +7,12 @@ import functools
 import json as _json
 import logging
 import os
+import re
 import signal
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, List, Optional
 
@@ -24,6 +27,7 @@ from agents.mcp import (
     create_static_tool_filter,
 )
 from mcp.client.session import ClientSession, ElicitationFnT
+from mcp.client.stdio import stdio_client
 
 from .connection import MCPConnection
 from .lifecycle import cleanup_mcp_servers
@@ -138,7 +142,53 @@ class _ElicitationMixin:
             await super().cleanup()
 
 
-class ChannelAwareMCPServerStdio(_ElicitationMixin, MCPServerStdio):
+def mcp_stderr_log_path(server_name: str) -> Path:
+    """Where a stdio MCP server's stderr goes while the next UI owns the terminal."""
+    from koder_agent.harness.paths import harness_home_dir
+
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", server_name).strip("._") or "server"
+    return harness_home_dir() / "logs" / "mcp" / f"{safe}.log"
+
+
+def _next_terminal_owns_stderr() -> bool:
+    """True while the mounted next host captures this process's stderr.
+
+    The child inherits file descriptor 2 regardless of ``sys.stderr``, so its
+    output would be written straight over the composer and status line.
+    """
+    try:
+        from koder_agent.ui.output import HostStdout
+    except Exception:  # pragma: no cover - UI package unavailable
+        return False
+    return isinstance(sys.stderr, HostStdout)
+
+
+class _StdioStderrLogMixin:
+    """Send stdio child stderr to a per-server log file under the next UI (D5).
+
+    Outside the next renderer the SDK default (process stderr) is unchanged.
+    """
+
+    _koder_log_name: str = ""
+
+    def create_streams(self):  # type: ignore[override]
+        if not _next_terminal_owns_stderr():
+            return stdio_client(self.params)
+        return self._streams_with_stderr_log()
+
+    @asynccontextmanager
+    async def _streams_with_stderr_log(self):
+        name = self._koder_log_name or getattr(self, "name", "") or str(self.params.command)
+        path = mcp_stderr_log_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", errors="replace") as errlog:
+            errlog.write(f"--- {datetime.now().isoformat(timespec='seconds')} start ---\n")
+            errlog.flush()
+            async with stdio_client(self.params, errlog=errlog) as transport:
+                yield transport
+
+
+class ChannelAwareMCPServerStdio(_ElicitationMixin, _StdioStderrLogMixin, MCPServerStdio):
     """Owned MCP connection intercepting channel notifications before validation."""
 
     def __init__(
@@ -153,7 +203,7 @@ class ChannelAwareMCPServerStdio(_ElicitationMixin, MCPServerStdio):
         self._channel_server_name = channel_server_name
 
 
-class ElicitationAwareStdio(_ElicitationMixin, MCPServerStdio):
+class ElicitationAwareStdio(_ElicitationMixin, _StdioStderrLogMixin, MCPServerStdio):
     """MCPServerStdio with elicitation support."""
 
 
@@ -524,7 +574,7 @@ class MCPServerFactory:
         )
 
         if channel_callback is not None:
-            return ChannelAwareMCPServerStdio(
+            server = ChannelAwareMCPServerStdio(
                 params=params,
                 client_session_timeout_seconds=get_timeout_seconds(),
                 tool_filter=tool_filter,
@@ -532,13 +582,15 @@ class MCPServerFactory:
                 channel_callback=channel_callback,
                 channel_server_name=config.name,
             )
-
-        return ElicitationAwareStdio(
-            params=params,
-            client_session_timeout_seconds=get_timeout_seconds(),
-            tool_filter=tool_filter,
-            cache_tools_list=config.cache_tools_list,
-        )
+        else:
+            server = ElicitationAwareStdio(
+                params=params,
+                client_session_timeout_seconds=get_timeout_seconds(),
+                tool_filter=tool_filter,
+                cache_tools_list=config.cache_tools_list,
+            )
+        server._koder_log_name = config.name
+        return server
 
     @staticmethod
     async def _create_sse_server(

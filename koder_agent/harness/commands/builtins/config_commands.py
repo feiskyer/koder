@@ -6,5 +6,7 @@ CONFIG_COMMAND_SPECS = {
     "theme": {"help_text": "Change terminal theme settings"},
     "keybindings": {"help_text": "Inspect and update interactive keybindings"},
     "output-style": {"help_text": "Inspect and update terminal output styling"},
-    "permissions": {"help_text": "Inspect runtime permission behavior"},
+    "permissions": {
+        "help_text": "Inspect permissions · session: list session approvals · revoke <n>"
+    },
 }

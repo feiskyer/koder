@@ -1,7 +1,6 @@
 """Desktop notifications via terminal escape sequences."""
 
 import os
-import sys
 from dataclasses import dataclass
 
 
@@ -49,16 +48,21 @@ def notify(title: str, message: str, config: NotificationConfig | None = None) -
         return
 
     terminal = detect_terminal()
+    # Under the next renderer sys.stdout is HostStdout, which would sanitize the
+    # control bytes into a visible replacement character in scrollback.
+    from koder_agent.ui.output import raw_terminal_stream
+
+    stream = raw_terminal_stream()
 
     if terminal == "iterm2":
         # iTerm2 escape sequence
-        sys.stdout.write(f"\033]9;{message}\007")
-        sys.stdout.flush()
+        stream.write(f"\033]9;{message}\007")
+        stream.flush()
     elif terminal == "kitty":
         # Kitty notification protocol
-        sys.stdout.write(f"\033]99;i=1:d=0;{message}\033\\")
-        sys.stdout.flush()
+        stream.write(f"\033]99;i=1:d=0;{message}\033\\")
+        stream.flush()
     else:
         # Generic terminal bell
-        sys.stdout.write("\007")
-        sys.stdout.flush()
+        stream.write("\007")
+        stream.flush()

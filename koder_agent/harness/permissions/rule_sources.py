@@ -7,6 +7,10 @@ Higher-priority sources can override lower ones.
 from __future__ import annotations
 
 import re
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -134,3 +138,107 @@ class RuleHierarchy:
     def export_rules(self) -> dict[str, dict[str, list[str]]]:
         """Export effective rules as a deep copy."""
         return deepcopy(self.get_effective_rules())
+
+
+# --- Session-scoped approvals (§13.2) ---------------------------------------
+#
+# "Yes, for this session" approvals live ONLY in process memory, partitioned by
+# the runtime session id (D2): ``/clear`` starts a new id so nothing applies,
+# ``/resume`` back to the old id finds its rules again, and process exit drops
+# them all. They are deliberately NOT stored in :class:`RuleHierarchy` (whose
+# effective rules are merged into ``PermissionService.rules``, the dict that
+# ``add_rule`` saves to ``permissions.json``) and hold allow rules only, so they
+# can never outrank or remove a deny from any source.
+
+_PERMISSION_SESSION: ContextVar[str | None] = ContextVar(
+    "koder_permission_session_id", default=None
+)
+
+
+def _clean_session_id(session_id: object) -> str | None:
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    return session_id
+
+
+def current_permission_session_id() -> str | None:
+    """Session id whose session rules apply to the current evaluation.
+
+    Published once per turn by the scheduler and inherited through copied
+    contexts, so subagents started from that turn (foreground or background)
+    evaluate against their parent session's rules (D3).
+    """
+    return _PERMISSION_SESSION.get()
+
+
+def set_permission_session_id(session_id: str | None) -> Token:
+    return _PERMISSION_SESSION.set(_clean_session_id(session_id))
+
+
+def reset_permission_session_id(token: Token) -> None:
+    try:
+        _PERMISSION_SESSION.reset(token)
+    except (ValueError, LookupError):
+        _PERMISSION_SESSION.set(None)
+
+
+@contextmanager
+def permission_session_scope(session_id: str | None) -> Iterator[None]:
+    token = set_permission_session_id(session_id)
+    try:
+        yield
+    finally:
+        reset_permission_session_id(token)
+
+
+class SessionRuleStore:
+    """In-memory allow rules keyed by session id; never persisted anywhere."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rules: dict[str, list[tuple[str, str]]] = {}
+
+    def add(self, session_id: str | None, tool_name: str, content: str | None) -> bool:
+        """Record an allow rule; returns whether a new rule was added."""
+        session_id = _clean_session_id(session_id)
+        if session_id is None or not tool_name or not isinstance(content, str):
+            return False
+        if not content.strip():
+            return False
+        entry = (tool_name, content)
+        with self._lock:
+            bucket = self._rules.setdefault(session_id, [])
+            if entry in bucket:
+                return False
+            bucket.append(entry)
+            return True
+
+    def rules_for(self, session_id: str | None, tool_name: str) -> list[str]:
+        session_id = _clean_session_id(session_id)
+        if session_id is None:
+            return []
+        with self._lock:
+            return [
+                content for tool, content in self._rules.get(session_id, ()) if tool == tool_name
+            ]
+
+    def list(self, session_id: str | None) -> list[tuple[str, str]]:
+        session_id = _clean_session_id(session_id)
+        if session_id is None:
+            return []
+        with self._lock:
+            return list(self._rules.get(session_id, ()))
+
+    def revoke(self, session_id: str | None, number: int) -> tuple[str, str] | None:
+        """Remove the ``number``-th (1-based, as listed) rule of a session."""
+        session_id = _clean_session_id(session_id)
+        if session_id is None or isinstance(number, bool) or not isinstance(number, int):
+            return None
+        with self._lock:
+            bucket = self._rules.get(session_id)
+            if not bucket or not 1 <= number <= len(bucket):
+                return None
+            removed = bucket.pop(number - 1)
+            if not bucket:
+                del self._rules[session_id]
+            return removed

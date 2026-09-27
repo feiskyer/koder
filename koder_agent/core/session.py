@@ -72,6 +72,66 @@ async def _ensure_metadata_schema(conn: "Connection") -> None:
     await conn.commit()
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Non-destructive liveness probe for Windows.
+
+    ``os.kill(pid, 0)`` on Windows calls ``TerminateProcess`` instead of
+    probing, so we query the process handle's exit code instead.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    process_query_limited_information = 0x1000
+    still_active = 259
+    error_access_denied = 5
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.GetExitCodeProcess.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        # Access denied means the process exists but belongs to someone else.
+        return ctypes.get_last_error() == error_access_denied
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _pid_owned_elsewhere(pid: int) -> bool:
+    """Whether a journalled call belongs to another process that still exists.
+
+    The probe must never signal the target: on Windows ``os.kill`` terminates
+    the process, so a dedicated query is used there.
+    """
+    if pid == os.getpid():
+        return False
+    if _IS_WINDOWS:
+        try:
+            return _windows_pid_alive(pid)
+        except (OSError, OverflowError, ValueError, AttributeError):
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
 class _ReplacementCancelledError(Exception):
     """Internal signal that a cancelled async replacement rolled back."""
 
@@ -204,6 +264,16 @@ class EnhancedSQLiteSession(SQLiteSession):
         # before admission rather than leaving stale evidence in that case.
         self._invalidate_file_read_state()
         await super().clear_session()
+        await asyncio.to_thread(self._clear_all_pending_tool_calls_sync)
+
+    def _clear_all_pending_tool_calls_sync(self) -> None:
+        with self._replacement_connection() as conn:
+            self._ensure_pending_table(conn)
+            conn.execute(
+                f"DELETE FROM {self._PENDING_TOOL_CALLS_TABLE} WHERE session_id = ?",
+                (self.session_id,),
+            )
+            conn.commit()
 
     async def pop_item(self) -> TResponseInputItem | None:
         self._invalidate_file_read_state()
@@ -409,6 +479,157 @@ class EnhancedSQLiteSession(SQLiteSession):
         if compacted_items != items:
             self._invalidate_file_read_state()
         await super().add_items(compacted_items)
+        finished = [
+            item["call_id"]
+            for item in compacted_items
+            if isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and isinstance(item.get("call_id"), str)
+        ]
+        if finished:
+            await asyncio.to_thread(self._clear_pending_tool_calls_sync, finished)
+
+    # -- started-tool journal ---------------------------------------------------
+    #
+    # The SDK appends a turn's function_call/function_call_output items only
+    # after its tools finish. A process killed mid-tool would therefore leave no
+    # stored trace of the call: resume could not label it and the model would
+    # see an unanswered request. Started calls are journalled here and cleared
+    # once their result is persisted; leftovers are closed with an explicit
+    # interrupted result, never re-executed.
+
+    _PENDING_TOOL_CALLS_TABLE = "koder_pending_tool_calls"
+
+    def _ensure_pending_table(self, conn) -> None:
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {self._PENDING_TOOL_CALLS_TABLE} (
+                session_id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                arguments TEXT NOT NULL,
+                pid INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (session_id, call_id)
+            )""")
+
+    async def record_tool_call_started(
+        self, call_id: str, name: str, arguments: str, *, pid: Optional[int] = None
+    ) -> None:
+        """Journal a tool call that is about to execute in this process."""
+        owner = os.getpid() if pid is None else pid
+        await asyncio.to_thread(
+            self._record_pending_tool_call_sync, call_id, name, arguments, owner
+        )
+
+    def _record_pending_tool_call_sync(
+        self, call_id: str, name: str, arguments: str, pid: int
+    ) -> None:
+        with self._replacement_connection() as conn:
+            self._ensure_pending_table(conn)
+            conn.execute(
+                f"""INSERT OR REPLACE INTO {self._PENDING_TOOL_CALLS_TABLE}
+                (session_id, call_id, name, arguments, pid) VALUES (?, ?, ?, ?, ?)""",
+                (self.session_id, call_id, name, arguments, pid),
+            )
+            conn.commit()
+
+    def _clear_pending_tool_calls_sync(self, call_ids: list[str]) -> None:
+        with self._replacement_connection() as conn:
+            self._ensure_pending_table(conn)
+            conn.executemany(
+                f"DELETE FROM {self._PENDING_TOOL_CALLS_TABLE} "
+                "WHERE session_id = ? AND call_id = ?",
+                [(self.session_id, call_id) for call_id in call_ids],
+            )
+            conn.commit()
+
+    async def recover_interrupted_tool_calls(self) -> list[str]:
+        """Close journalled calls whose run can no longer report a result.
+
+        Only calls owned by this process (callers invoke this at a run/startup
+        boundary, when none of its tools is active) or by a process that no
+        longer exists are closed. Each gets a synthetic interrupted output so
+        call/result pairing stays valid; a call whose real result was already
+        persisted is just dropped from the journal. Returns closed call IDs.
+        """
+        return await asyncio.to_thread(self._recover_interrupted_tool_calls_sync)
+
+    def _recover_interrupted_tool_calls_sync(self) -> list[str]:
+        from .tool_interruption import INTERRUPTED_TOOL_OUTPUT
+
+        with self._replacement_connection() as conn:
+            self._ensure_pending_table(conn)
+            conn.commit()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    f"""SELECT call_id, name, arguments, pid
+                    FROM {self._PENDING_TOOL_CALLS_TABLE}
+                    WHERE session_id = ? ORDER BY created_at, rowid""",
+                    (self.session_id,),
+                ).fetchall()
+                stale = [row for row in rows if not _pid_owned_elsewhere(row[3])]
+                if not stale:
+                    conn.rollback()
+                    return []
+                answered: set[str] = set()
+                for (message_data,) in conn.execute(
+                    f"SELECT message_data FROM {self.messages_table} WHERE session_id = ?",
+                    (self.session_id,),
+                ):
+                    try:
+                        stored = json.loads(message_data)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(stored, dict) and stored.get("type") == "function_call_output":
+                        answered.add(stored.get("call_id"))
+                recovered: list[str] = []
+                recovered_items: list[dict] = []
+                for call_id, name, arguments, _pid in stale:
+                    if call_id not in answered:
+                        recovered.append(call_id)
+                        recovered_items.append(
+                            {
+                                "type": "function_call",
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": arguments,
+                            }
+                        )
+                    conn.execute(
+                        f"DELETE FROM {self._PENDING_TOOL_CALLS_TABLE} "
+                        "WHERE session_id = ? AND call_id = ?",
+                        (self.session_id, call_id),
+                    )
+                # Calls first, then outputs: the Chat/Responses converters group a
+                # parallel batch as one assistant tool_calls message + results.
+                recovered_items.extend(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": INTERRUPTED_TOOL_OUTPUT,
+                    }
+                    for call_id in recovered
+                )
+                if recovered_items:
+                    conn.execute(
+                        f"INSERT OR IGNORE INTO {self.sessions_table} (session_id) VALUES (?)",
+                        (self.session_id,),
+                    )
+                    conn.executemany(
+                        f"INSERT INTO {self.messages_table} (session_id, message_data) "
+                        "VALUES (?, ?)",
+                        [(self.session_id, json.dumps(item)) for item in recovered_items],
+                    )
+                    conn.execute(
+                        f"UPDATE {self.sessions_table} SET updated_at = CURRENT_TIMESTAMP "
+                        "WHERE session_id = ?",
+                        (self.session_id,),
+                    )
+                conn.commit()
+                return recovered
+            except BaseException:
+                conn.rollback()
+                raise
 
     async def replace_items(self, items: list[TResponseInputItem]) -> None:
         """Atomically replace this session's ordered conversation items.

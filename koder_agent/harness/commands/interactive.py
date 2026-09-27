@@ -21,7 +21,7 @@ from koder_agent.auth.client_integration import map_provider_to_oauth
 from koder_agent.config import get_config, get_config_manager
 from koder_agent.core.keybindings import DEFAULT_KEYBINDINGS, KeybindingManager
 from koder_agent.core.session import EnhancedSQLiteSession, migrate_legacy_sessions
-from koder_agent.core.terminal_reflow import print_reflowable
+from koder_agent.core.terminal_reflow import next_output_active, print_reflowable
 from koder_agent.core.vim_mode import VimModeManager
 from koder_agent.harness.add_dir_validation import (
     add_dir_help_message,
@@ -49,6 +49,7 @@ from koder_agent.harness.commands.agents_view import (
 )
 from koder_agent.harness.commands.brief import run_brief
 from koder_agent.harness.commands.buddy import run_buddy
+from koder_agent.harness.commands.next_view import render_help, render_status_card
 from koder_agent.harness.commands.pr_comments import run_pr_comments
 from koder_agent.harness.commands.registry import CommandRegistry
 from koder_agent.harness.commands.review_context import session_transcript_from_items
@@ -647,7 +648,25 @@ class HarnessInteractiveCommandHandler:
             return f"/{spec.name}: {spec.help_text}{aliases}"
 
         command_catalog = "\n".join(catalog_lines)
-        usage_text = f"""[bold cyan]Koder - Harness Runtime Commands[/bold cyan]  [dim]general   commands   skills[/dim]
+        if not self.emit_console:
+            return (
+                "Koder - Harness Runtime Commands\n\n"
+                "Shortcuts:\n"
+                "- ! for shell mode\n"
+                "- / for commands\n"
+                "- @ for file paths\n"
+                "- Ctrl+R for history search\n\n"
+                "Available Slash Commands:\n"
+                "/help, /status, /skills, /doctor, /diff, /model\n\n"
+                "Command Catalog:\n"
+                f"{command_catalog}\n"
+            )
+        if next_output_active():
+            print_reflowable(console, render_help(self.get_command_list()))
+            return ""
+        # No mounted TUI host: plain console output (headless `koder -p "/help"`,
+        # piped or non-TTY runs) gets a Rich panel on stdout.
+        plain_help_text = f"""[bold cyan]Koder - Harness Runtime Commands[/bold cyan]  [dim]general   commands   skills[/dim]
 
 Koder understands your codebase, edits files with your permission, and runs local commands from this terminal.
 
@@ -665,20 +684,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
 
 [dim]Type / to browse commands. Keep typing after / to filter the short completion list.[/dim]
 """
-        if not self.emit_console:
-            return (
-                "Koder - Harness Runtime Commands\n\n"
-                "Shortcuts:\n"
-                "- ! for shell mode\n"
-                "- / for commands\n"
-                "- @ for file paths\n"
-                "- Ctrl+R for history search\n\n"
-                "Available Slash Commands:\n"
-                "/help, /status, /skills, /doctor, /diff, /model\n\n"
-                "Command Catalog:\n"
-                f"{command_catalog}\n"
-            )
-        print_reflowable(console, Panel(usage_text, title="📖 Help", border_style="cyan"))
+        print_reflowable(console, Panel(plain_help_text, title="📖 Help", border_style="cyan"))
         return ""
 
     def _detect_init_commands(self, cwd: Path) -> list[str]:
@@ -834,6 +840,29 @@ Koder understands your codebase, edits files with your permission, and runs loca
         session_id = scheduler.session.session_id if scheduler is not None else "unknown"
         command_count = len(self.get_command_list())
         resolved = resolve_runtime_version()
+        if self.emit_console and next_output_active():
+            from koder_agent.core.status_line import display_model_name, logical_cwd
+
+            display_model = display_model_name(model)
+            provider = self.current_model_provider
+            cwd = logical_cwd()
+            home = str(Path.home())
+            if cwd == home or cwd.startswith(home + os.sep):
+                cwd = "~" + cwd[len(home) :]
+            print_reflowable(
+                console,
+                render_status_card(
+                    [
+                        ("Version", resolved),
+                        ("Model", f"{display_model} · {provider}" if provider else display_model),
+                        ("Session", session_id),
+                        ("Directory", cwd),
+                        ("Permission", self.permission_service.mode.value),
+                        ("Commands", str(command_count)),
+                    ]
+                ),
+            )
+            return ""
         return (
             f"version: {resolved}\n"
             f"Model: {model}\n"
@@ -926,6 +955,12 @@ Koder understands your codebase, edits files with your permission, and runs loca
             lines.append(
                 f"- {server.name} [{scope}]: {server.transport_type.value} {target}".strip()
             )
+        from koder_agent.mcp.server_factory import mcp_stderr_log_path
+
+        log_dir = mcp_stderr_log_path("server").parent
+        if log_dir.is_dir() and any(s.transport_type.value == "stdio" for s in servers):
+            # Stdio server stderr is kept here while the next UI owns the terminal.
+            lines.append(f"Logs: {log_dir}")
         return "\n".join(lines)
 
     async def _get_session_color(self, scheduler) -> Optional[str]:
@@ -1029,7 +1064,16 @@ Koder understands your codebase, edits files with your permission, and runs loca
             if _scheduler is not None and hasattr(_scheduler, "session")
             else None
         )
-        selected = await prompt_select_session(current_session_id=current_session_id)
+        host = getattr(self.interactive_prompt, "_terminal_host", None)
+        if host is not None:
+            if host.closed:
+                return "Resume cancelled: terminal input is unavailable"
+            selected = await prompt_select_session(
+                current_session_id=current_session_id, input_port=host.input_port
+            )
+        else:
+            # Plain runs never mount a terminal host; keep the stdin picker.
+            selected = await prompt_select_session(current_session_id=current_session_id)
         if not selected:
             return "Resume cancelled"
         return f"session_switch:{selected}"
@@ -1575,24 +1619,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
             total_removed += removed
             files.append({"path": path, "added": added, "removed": removed})
         return {"files": len(files), "added": total_added, "removed": total_removed}, files
-
-    @staticmethod
-    def _detect_installation_type() -> str:
-        from koder_agent.harness.diagnostics import detect_installation_type
-
-        return detect_installation_type()
-
-    @staticmethod
-    def _detect_invoked_binary() -> str:
-        from koder_agent.harness.diagnostics import detect_invoked_binary
-
-        return detect_invoked_binary()
-
-    @staticmethod
-    def _detect_ripgrep_status() -> tuple[bool, str, str]:
-        from koder_agent.harness.diagnostics import detect_ripgrep_status
-
-        return detect_ripgrep_status()
 
     async def _execute_files(self, _scheduler, _args: list[str]) -> str:
         if _scheduler is None or not hasattr(_scheduler, "session"):
@@ -2480,6 +2506,35 @@ If verification fails because this skill's instructions are stale, ask before ed
         return rows
 
     async def _execute_permissions(self, _scheduler, _args: list[str]) -> str:
+        session = getattr(_scheduler, "session", None) if _scheduler is not None else None
+        session_id = getattr(session, "session_id", None)
+        if _args and _args[0] == "session":
+            rules = self.permission_service.list_session_rules(session_id)
+            if not rules:
+                return "No session rules for this session."
+            return "\n".join(
+                [
+                    f"Session rules ({len(rules)}):",
+                    *(
+                        f"  {number}. {tool}({rule})"
+                        for number, (tool, rule) in enumerate(rules, 1)
+                    ),
+                    "/permissions revoke <n> to remove",
+                ]
+            )
+        if _args and _args[0] == "revoke":
+            usage = "permissions: usage /permissions revoke <n> (see /permissions session)"
+            if len(_args) != 2:
+                return usage
+            try:
+                number = int(_args[1])
+            except ValueError:
+                return usage
+            removed = self.permission_service.revoke_session_rule(session_id, number)
+            if removed is None:
+                return f"No session rule #{number} · /permissions session to list"
+            tool, rule = removed
+            return f"Revoked session rule: {tool}({rule})"
         if _args and _args[0] == "check":
             if len(_args) < 3:
                 return "permissions: usage /permissions check <tool> <target-or-command>"
@@ -2488,10 +2543,14 @@ If verification fails because this skill's instructions are stale, ask before ed
             if len(target) >= 2 and target[0] == target[-1] and target[0] in {'"', "'"}:
                 target = target[1:-1]
             arguments = permission_arguments_for_target(tool_name, target)
-            result = await self.permission_service.evaluate_tool_call_async(
-                tool_name,
-                arguments,
-            )
+            from koder_agent.harness.permissions.rule_sources import permission_session_scope
+
+            # Evaluate as the current session would, session approvals included.
+            with permission_session_scope(session_id):
+                result = await self.permission_service.evaluate_tool_call_async(
+                    tool_name,
+                    arguments,
+                )
             lines = [
                 "permissions: check",
                 f"tool: {result.tool_name}",
@@ -2510,7 +2569,8 @@ If verification fails because this skill's instructions are stale, ask before ed
             f"mode: {self.permission_service.mode.value}\n"
             f"rules: {sum(len(v) for tool in rules.values() for v in tool.values())}\n"
             f"denials: {denial_count}\n"
-            f"working_directories: {len(self.permission_service.list_working_directories())}"
+            f"working_directories: {len(self.permission_service.list_working_directories())}\n"
+            f"session_rules: {len(self.permission_service.list_session_rules(session_id))}"
         )
 
     async def _execute_theme(self, _scheduler, _args: list[str]) -> str:
@@ -2990,9 +3050,16 @@ If verification fails because this skill's instructions are stale, ask before ed
             else estimate_messages_tokens([item for item in items if isinstance(item, dict)])
         )
         if self.emit_console:
-            console.print("[dim]compacting...[/dim]")
+            if next_output_active():
+                print_reflowable(console, "[dim]Compacting conversation…[/dim]")
+            else:
+                console.print("[dim]compacting...[/dim]")
         compactable_items = compactable_session_items(items)
-        result = await llm_compact_messages(compactable_items)
+        try:
+            result = await llm_compact_messages(compactable_items)
+        except Exception as exc:
+            # Summarization failed before any rewrite; the session is untouched.
+            return f"compact failed: {exc}; conversation kept unchanged."
         persisted = False
         persistence_error = None
         final_count = len(items)

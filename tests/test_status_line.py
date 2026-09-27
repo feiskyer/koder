@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import pytest_asyncio
 
 from koder_agent.core.status_line import StatusLine
+from koder_agent.harness.statusline_settings import StatusLineConfig
+from koder_agent.utils.model_info import DEFAULT_CONTEXT_WINDOW
 
 
 class _UsageTracker:
@@ -26,10 +35,51 @@ class _UsageTracker:
         )()
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_statusline_config(monkeypatch):
+    """Never discover or execute a developer's configured status command."""
+    monkeypatch.setattr("koder_agent.core.status_line.resolve_statusline_config", lambda _cwd: None)
+
+
+@pytest_asyncio.fixture
+async def command_status(monkeypatch):
+    config = {"value": StatusLineConfig(command="synthetic-status", padding=2)}
+    monkeypatch.setattr(
+        "koder_agent.core.status_line.resolve_statusline_config", lambda _cwd: config["value"]
+    )
+    monkeypatch.setattr(
+        "koder_agent.core.status_line.get_configured_context_window", lambda _model: 128000
+    )
+    status = StatusLine(_UsageTracker(), "snapshot-session")
+    try:
+        yield status, config
+    finally:
+        await status.aclose()
+
+
+def _rendered(status):
+    return "".join(text for _, text in status.get_formatted_text())
+
+
+async def _wait_for_thread(event):
+    assert await asyncio.to_thread(event.wait, 3), "worker did not reach the expected boundary"
+
+
+def _observe_idle(status, monkeypatch):
+    """Observe completion without sleeps or requiring a successful publication."""
+    idle = threading.Event()
+    wait = status._command_ready.wait
+
+    def observed_wait(timeout=None):
+        idle.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(status._command_ready, "wait", observed_wait)
+    return idle
+
+
 @pytest.mark.parametrize("source", ["environment", "config"])
 def test_custom_model_context_override_in_both_status_paths(source, tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("KODER_CONTEXT_WINDOW", raising=False)
@@ -48,16 +98,13 @@ def test_custom_model_context_override_in_both_status_paths(source, tmp_path, mo
     status = StatusLine(tracker, "custom-context")
 
     rendered = "".join(text for _, text in status.get_formatted_text())
-    assert "64k/128k" in rendered
-    assert "(50.0%)" in rendered
+    assert "50% context" in rendered
     payload = status._build_statusline_payload()
     assert payload["context_window"]["context_window_size"] == 128000
     assert payload["context_window"]["used_percentage"] == 50.0
 
 
-def test_unknown_model_without_context_override_still_fails(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
+def test_unknown_model_without_context_override_uses_the_default_window(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("KODER_CONTEXT_WINDOW", raising=False)
@@ -68,9 +115,10 @@ def test_unknown_model_without_context_override_still_fails(tmp_path, monkeypatc
     tracker = _UsageTracker()
     tracker.model = "litellm/openai/koder-fixture"
     status = StatusLine(tracker, "unknown-context")
-    for render in (status.get_formatted_text, status._build_statusline_payload):
-        with pytest.raises(ValueError, match="Unknown context window"):
-            render()
+    # The footer stays visible and measures context against the 256K default.
+    assert status.get_formatted_text()
+    payload = status._build_statusline_payload()
+    assert payload["context_window"]["context_window_size"] == DEFAULT_CONTEXT_WINDOW
 
 
 def test_status_model_refreshes_without_losing_session_usage(tmp_path, monkeypatch):
@@ -103,41 +151,473 @@ def test_mixed_unpriced_usage_is_marked_in_default_and_custom_status(tmp_path, m
     monkeypatch.setenv("KODER_CONTEXT_WINDOW", "128000")
     tracker = _make_tracker(total_cost=0.42, input_tokens=1000, cost_unavailable=True)
     status = StatusLine(tracker, "mixed-pricing")
-    assert "$?" in status._format_token_cost_segment()
+    # Unknown pricing is hidden rather than rendered as a cryptic "$?".
+    assert status._format_cost_segment() is None
     payload = status._build_statusline_payload()
     assert payload["cost"]["total_cost_usd"] == 0.42
     assert payload["cost"]["cost_unavailable"] is True
 
 
-def test_status_line_uses_configured_command_output(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    settings_path = tmp_path / ".koder" / "settings.json"
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(
-        json.dumps(
-            {
-                "statusLine": {
-                    "type": "command",
-                    "command": 'python -c \'import sys, json; data=json.load(sys.stdin); print("custom:" + data["model"]["display_name"])\'',
-                    "padding": 2,
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+@pytest.mark.asyncio
+async def test_status_line_uses_configured_command_output(command_status, monkeypatch):
+    status, _ = command_status
+    run = Mock(return_value="\x1b[32mcustom:gpt-5.4\x1b[0m\n\n second line \n")
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    changed = asyncio.Event()
+    callback_threads = []
 
-    status_line = StatusLine(usage_tracker=_UsageTracker(), session_id="custom-status-session")
-    fragments = status_line.get_formatted_text()
+    def invalidate():
+        callback_threads.append(threading.get_ident())
+        changed.set()
+
+    status.on_change(invalidate)
+    status.get_formatted_text()
+    await asyncio.wait_for(changed.wait(), 3)
+    fragments = status.get_formatted_text()
     rendered = "".join(fragment for _, fragment in fragments)
 
-    assert "  custom:gpt-5.4" in rendered
+    assert rendered == "  custom:gpt-5.4 | second line"
+    assert any("ansigreen" in style for style, _ in fragments)
     assert "Model:" not in rendered
+    assert callback_threads == [threading.get_ident()]
+    run.assert_called_once()
+    command, payload = run.call_args.args
+    assert command == "synthetic-status"
+    assert payload["session_id"] == "snapshot-session"
+    assert payload["model"] == {"id": "gpt-5.4", "display_name": "gpt-5.4"}
+    assert payload["context_window"]["context_window_size"] == 128000
+    changed.clear()
+    status.set_notice("working")
+    await asyncio.wait_for(changed.wait(), 3)
+    assert _rendered(status) == "  custom:gpt-5.4 | second line | Notice: working"
+    run.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_first_render_does_not_wait_for_command(command_status, monkeypatch):
+    status, _ = command_status
+    started = threading.Event()
+    release = threading.Event()
+    changed = asyncio.Event()
+    worker_threads = []
+
+    def run(_command, _payload):
+        worker_threads.append(threading.get_ident())
+        started.set()
+        assert release.wait(3)
+        return "completed"
+
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    status.on_change(changed.set)
+    try:
+        before = time.monotonic()
+        assert "completed" not in _rendered(status)
+        assert time.monotonic() - before < 0.5
+        await _wait_for_thread(started)
+        assert not release.is_set()
+        assert worker_threads != [threading.get_ident()]
+        release.set()
+        await asyncio.wait_for(changed.wait(), 3)
+        assert _rendered(status) == "  completed"
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_repaints_share_one_worker(command_status, monkeypatch):
+    status, _ = command_status
+    started = threading.Event()
+    release = threading.Event()
+    changed = asyncio.Event()
+
+    def blocked_run(_command, _payload):
+        started.set()
+        assert release.wait(3)
+        return "one result"
+
+    run = Mock(side_effect=blocked_run)
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    status.on_change(changed.set)
+    try:
+        status.get_formatted_text()
+        await _wait_for_thread(started)
+        worker = status._command_thread
+        await asyncio.wait_for(
+            asyncio.gather(*(asyncio.to_thread(status.get_formatted_text) for _ in range(40))),
+            2,
+        )
+        assert status._command_thread is worker
+        assert worker.is_alive()
+        run.assert_called_once()
+        release.set()
+        await asyncio.wait_for(changed.wait(), 3)
+        assert _rendered(status) == "  one result"
+        run.assert_called_once()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_times_out", [False, True])
+async def test_pending_refreshes_coalesce_to_latest_payload(
+    command_status, monkeypatch, first_times_out
+):
+    status, _ = command_status
+    started = threading.Event()
+    release = threading.Event()
+    changed = asyncio.Event()
+    calls = []
+
+    def run(command, payload):
+        calls.append((threading.get_ident(), payload))
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(3)
+            if first_times_out:
+                raise subprocess.TimeoutExpired(command, 2)
+            return "obsolete"
+        return f"tokens:{payload['context_window']['total_input_tokens']}"
+
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    status.on_change(changed.set)
+    try:
+        status.get_formatted_text()
+        await _wait_for_thread(started)
+        for tokens in range(100, 120):
+            status.usage_tracker.session_usage.input_tokens = tokens
+            status.get_formatted_text()
+        assert len(calls) == 1
+        release.set()
+        await asyncio.wait_for(changed.wait(), 3)
+        assert _rendered(status) == "  tokens:119"
+        assert len(calls) == 2
+        assert calls[0][0] == calls[1][0]
+        assert calls[0][1]["context_window"]["total_input_tokens"] == 12
+        assert calls[1][1]["context_window"]["total_input_tokens"] == 119
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["command", "session", "title", "command-aba", "session-aba"])
+async def test_obsolete_command_or_session_cannot_publish(command_status, monkeypatch, change):
+    status, config = command_status
+    started = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    published = asyncio.Event()
+    calls = []
+    notifications = []
+
+    def run(command, payload):
+        index = len(calls)
+        calls.append((command, payload))
+        started[index].set()
+        assert release[index].wait(3)
+        return "obsolete" if index == 0 else "current"
+
+    def invalidate():
+        notifications.append(status._cached_command_output)
+        if status._cached_command_output is not None:
+            published.set()
+
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    status.on_change(invalidate)
+    try:
+        status.get_formatted_text()
+        await _wait_for_thread(started[0])
+        if change.startswith("command"):
+            config["value"] = StatusLineConfig("new-command", padding=2)
+            status.get_formatted_text()
+            if change == "command-aba":
+                config["value"] = StatusLineConfig("synthetic-status", padding=2)
+        elif change.startswith("session"):
+            status.update_session("new-session")
+            if change == "session-aba":
+                status.update_session("snapshot-session")
+        else:
+            status.update_display_name("new title")
+        status.get_formatted_text()
+        release[0].set()
+        await _wait_for_thread(started[1])
+        assert status._cached_command_output is None
+        assert "obsolete" not in _rendered(status)
+        assert "obsolete" not in notifications
+        release[1].set()
+        await asyncio.wait_for(published.wait(), 3)
+        assert _rendered(status) == "  current"
+        assert "obsolete" not in notifications
+        assert len(calls) == 2
+        if change == "session":
+            assert calls[1][1]["session_id"] == "new-session"
+        elif change == "title":
+            assert calls[1][1]["session_name"] == "new title"
+    finally:
+        for event in release:
+            event.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["session", "title", "direct-session", "direct-title", "disabled"]
+)
+async def test_invalidated_work_cannot_publish_without_a_replacement(
+    command_status, monkeypatch, change
+):
+    status, config = command_status
+    started = threading.Event()
+    release = threading.Event()
+    idle = _observe_idle(status, monkeypatch)
+    outputs = []
+
+    def run(_command, _payload):
+        started.set()
+        assert release.wait(3)
+        return "obsolete"
+
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    status.on_change(lambda: outputs.append(status._cached_command_output))
+    try:
+        status.get_formatted_text()
+        await _wait_for_thread(started)
+        if change == "session":
+            status.update_session("new-session")
+        elif change == "title":
+            status.update_display_name("new title")
+        elif change == "direct-session":
+            # Session rollback paths can restore these attributes directly.
+            status.session_id = "restored-session"
+        elif change == "direct-title":
+            status._display_name = "restored title"
+        else:
+            config["value"] = None
+            status.get_formatted_text()
+        release.set()
+        await _wait_for_thread(idle)
+        assert status._cached_command_output is None
+        assert "obsolete" not in outputs
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_usage_refresh_keeps_warm_output_and_only_notifies_visible_changes(
+    command_status, monkeypatch
+):
+    status, _ = command_status
+    changed = asyncio.Event()
+    notifications = Mock(side_effect=changed.set)
+    run = Mock(side_effect=[" warm \n", "\nwarm\n", "updated"])
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    idle = _observe_idle(status, monkeypatch)
+    status.on_change(notifications)
+    status.get_formatted_text()
+    await asyncio.wait_for(changed.wait(), 3)
+    await _wait_for_thread(idle)
+
+    idle.clear()
+    status.usage_tracker.session_usage.input_tokens += 1
+    assert _rendered(status) == "  warm"
+    await _wait_for_thread(idle)
+    assert run.call_count == 2
+    assert notifications.call_count == 1
+    assert _rendered(status) == "  warm"
+
+    changed.clear()
+    status.usage_tracker.session_usage.input_tokens += 1
+    status.get_formatted_text()
+    await asyncio.wait_for(changed.wait(), 3)
+    assert _rendered(status) == "  updated"
+    assert notifications.call_count == 2
+    assert run.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_aclose_joins_once_off_loop_and_retires_pending_work(command_status, monkeypatch):
+    status, config = command_status
+    started = threading.Event()
+    release = threading.Event()
+    join_started = threading.Event()
+    join_heartbeats = []
+    changed = Mock()
+
+    def blocked_run(_command, _payload):
+        started.set()
+        assert release.wait(3)
+        return "too late"
+
+    run = Mock(side_effect=blocked_run)
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    status.on_change(changed)
+    closers = []
+    try:
+        status.get_formatted_text()
+        await _wait_for_thread(started)
+        worker = status._command_thread
+        join = worker.join
+        loop = asyncio.get_running_loop()
+
+        def checked_join():
+            join_started.set()
+            heartbeat = threading.Event()
+            loop.call_soon_threadsafe(heartbeat.set)
+            join_heartbeats.append(heartbeat.wait(1))
+            join()
+
+        monkeypatch.setattr(worker, "join", checked_join)
+        config["value"] = StatusLineConfig("pending-command")
+        status.get_formatted_text()
+        closers = [asyncio.create_task(status.aclose()) for _ in range(2)]
+        await _wait_for_thread(join_started)
+        assert status._closed
+        assert all(not task.done() for task in closers)
+        status.set_notice("late notice")
+        status.update_session("late session")
+        status.update_display_name("late title")
+        status.on_change(changed)
+        status.get_formatted_text()
+        run.assert_called_once()
+    finally:
+        release.set()
+        await asyncio.gather(*closers)
+    assert not worker.is_alive()
+    assert join_heartbeats == [True]
+    assert status._cached_command_output is None
+    changed.assert_not_called()
+    await status.aclose()
+    run.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_aclose_still_joins_owned_work(command_status, monkeypatch):
+    status, _ = command_status
+    started = threading.Event()
+    release = threading.Event()
+
+    def run(_command, _payload):
+        started.set()
+        assert release.wait(3)
+        return "too late"
+
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    closing = None
+    try:
+        status.get_formatted_text()
+        await _wait_for_thread(started)
+        closing = asyncio.create_task(status.aclose())
+        await asyncio.sleep(0)
+        for _ in range(2):
+            closing.cancel()
+            await asyncio.sleep(0)
+        assert not closing.done()
+        assert status._command_thread.is_alive()
+    finally:
+        release.set()
+        if closing is not None:
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+    assert not status._command_thread.is_alive()
+    await status.aclose()
+
+
+@pytest.mark.asyncio
+async def test_state_changes_notify_but_duplicate_setters_do_not():
+    status = StatusLine(_UsageTracker(), "session")
+    changed = Mock()
+    unsubscribe = status.on_change(changed)
+    try:
+        actions = [
+            (status.set_notice, "working"),
+            (status.update_display_name, "title"),
+            (status.update_session, "other"),
+            (status.set_notice, None),
+        ]
+        for count, (update, value) in enumerate(actions, 1):
+            update(value)
+            await asyncio.sleep(0)
+            assert changed.call_count == count
+            update(value)
+            await asyncio.sleep(0)
+            assert changed.call_count == count
+        assert status._display_name is None
+        assert status._command_thread is None
+        unsubscribe()
+        unsubscribe()
+        status.set_notice("unsubscribed")
+        await asyncio.sleep(0)
+        assert changed.call_count == len(actions)
+    finally:
+        await status.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire", ["unsubscribe", "close"])
+async def test_queued_callbacks_cannot_redraw_after_retirement(retire):
+    status = StatusLine(_UsageTracker(), "session")
+    changed = Mock()
+    unsubscribe = status.on_change(changed)
+    status.set_notice("queued")
+    if retire == "unsubscribe":
+        unsubscribe()
+    else:
+        await status.aclose()
+    await asyncio.sleep(0)
+    changed.assert_not_called()
+    await status.aclose()
+
+
+def test_synchronous_listeners_can_unsubscribe_and_isolate_errors():
+    status = StatusLine(_UsageTracker(), "session")
+    broken = Mock(side_effect=RuntimeError("invalidator failed"))
+    changed = Mock()
+    status.on_change(broken)
+    unsubscribe = status.on_change(changed)
+    status.on_change(unsubscribe)
+    status.set_notice("first")
+    status.set_notice("second")
+    assert broken.call_count == 2
+    changed.assert_called_once_with()
+
+
+def test_command_subprocess_preserves_payload_and_timeout(monkeypatch):
+    completed = SimpleNamespace(returncode=0, stdout="synthetic output", stderr="")
+    run = Mock(return_value=completed)
+    monkeypatch.setattr("koder_agent.core.status_line.subprocess.run", run)
+    monkeypatch.setenv("SHELL", "/synthetic/shell")
+    status = StatusLine(_UsageTracker(), "session")
+    payload = {"session_id": "session", "session_name": "中文"}
+    assert status._run_configured_command("synthetic-command", payload) == "synthetic output"
+    run.assert_called_once()
+    assert run.call_args.args == (["/synthetic/shell", "-lc", "synthetic-command"],)
+    assert run.call_args.kwargs["input"] == json.dumps(payload, ensure_ascii=False)
+    assert run.call_args.kwargs["timeout"] == 2
+    assert run.call_args.kwargs["capture_output"] is True
+    assert run.call_args.kwargs["text"] is True
+
+
+@pytest.mark.asyncio
+async def test_worker_start_failure_can_retry_next_paint(command_status, monkeypatch):
+    status, _ = command_status
+    run = Mock(return_value="recovered")
+    monkeypatch.setattr(status, "_run_configured_command", run)
+    changed = asyncio.Event()
+    status.on_change(changed.set)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            threading.Thread, "start", Mock(side_effect=RuntimeError("cannot start thread"))
+        )
+        status.get_formatted_text()
+    assert status._command_thread is None
+    run.assert_not_called()
+    status.get_formatted_text()
+    await asyncio.wait_for(changed.wait(), 3)
+    assert _rendered(status) == "  recovered"
+    run.assert_called_once()
 
 
 def test_status_line_compacts_default_output_to_terminal_width(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        "shutil.get_terminal_size", lambda fallback: type("S", (), {"columns": 80})()
+        "shutil.get_terminal_size", lambda fallback=None: os.terminal_size((80, 24))
     )
 
     status_line = StatusLine(
@@ -148,9 +628,12 @@ def test_status_line_compacts_default_output_to_terminal_width(tmp_path, monkeyp
     rendered = "".join(fragment for _, fragment in fragments)
 
     assert len(rendered) <= 80
-    assert "M: " in rendered
-    assert "Dir: " in rendered
-    assert "Tok: " in rendered
+    fields = rendered.strip().split(" · ")
+    assert fields[0] == "gpt-5.4"
+    assert fields[1].endswith(tmp_path.name)
+    assert "% context" in rendered
+    for legacy in ("M: ", "Dir: ", "Tok: ", "▽", "$?"):
+        assert legacy not in rendered
 
 
 def _make_tracker(model="gpt-5.4", **usage_kwargs):
@@ -170,7 +653,7 @@ def _make_tracker(model="gpt-5.4", **usage_kwargs):
 
 def _wide_terminal(monkeypatch, columns=160):
     monkeypatch.setattr(
-        "shutil.get_terminal_size", lambda fallback: type("S", (), {"columns": columns})()
+        "shutil.get_terminal_size", lambda fallback=None: os.terminal_size((columns, 24))
     )
 
 
@@ -180,13 +663,9 @@ def test_token_cost_segment_known_pricing(monkeypatch):
     tracker.session_usage.total_cost = 0.14
 
     status_line = StatusLine(usage_tracker=tracker, session_id="s")
-    segment = status_line._format_token_cost_segment()
+    segment = status_line._format_cost_segment()
 
-    assert segment.startswith("▽ ")
-    assert "45k tok" in segment
-    assert "(12k cached)" in segment
-    assert "~$0.14" in segment
-    assert "$?" not in segment
+    assert segment == "~$0.14"
 
 
 def test_token_cost_segment_unknown_pricing(monkeypatch):
@@ -195,13 +674,8 @@ def test_token_cost_segment_unknown_pricing(monkeypatch):
     tracker.session_usage.total_cost = 0.0
 
     status_line = StatusLine(usage_tracker=tracker, session_id="s")
-    segment = status_line._format_token_cost_segment()
-
-    assert "45k tok" in segment
-    assert "(12k cached)" in segment
-    # Cost marked unavailable, not a misleading $0.00.
-    assert "$?" in segment
-    assert "$0.00" not in segment
+    # Unknown cost is hidden entirely: neither a misleading $0.00 nor "$?".
+    assert status_line._format_cost_segment() is None
 
 
 def test_token_cost_segment_omits_cached_when_zero():
@@ -210,7 +684,8 @@ def test_token_cost_segment_omits_cached_when_zero():
     tracker.session_usage.total_cost = 0.01
 
     status_line = StatusLine(usage_tracker=tracker, session_id="s")
-    segment = status_line._format_token_cost_segment()
+    segment = status_line._format_cost_segment()
+    assert segment == "~$0.01"
     assert "cached" not in segment
 
 
@@ -248,6 +723,7 @@ def test_wide_statusline_renders_token_cost_segment(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     _wide_terminal(monkeypatch, columns=200)
+    _fixed_window(monkeypatch, 128_000)
 
     tracker = _make_tracker(
         input_tokens=40000,
@@ -263,10 +739,9 @@ def test_wide_statusline_renders_token_cost_segment(monkeypatch, tmp_path):
     fragments = status_line.get_formatted_text()
     rendered = "".join(fragment for _, fragment in fragments)
 
-    assert "▽" in rendered
-    assert "45k tok" in rendered
-    assert "(12k cached)" in rendered
-    assert "~$0.14" in rendered
+    assert "▽" not in rendered
+    assert "35% context" in rendered
+    assert rendered.rstrip().endswith("~$0.14")
 
 
 def test_wide_statusline_renders_absolute_token_warning(monkeypatch, tmp_path):
@@ -295,13 +770,14 @@ def test_wide_statusline_renders_absolute_token_warning(monkeypatch, tmp_path):
     assert "⚠" in rendered
     assert "250k tokens" in rendered
     # Context percentage is tiny (250k / 2M = 12.5%) so this warning is purely absolute.
-    assert "(12.5%)" in rendered
+    assert "13% context" in rendered
 
 
-def test_wide_statusline_marks_cost_unavailable(monkeypatch, tmp_path):
+def test_wide_statusline_hides_unknown_cost(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     _wide_terminal(monkeypatch, columns=200)
+    _fixed_window(monkeypatch, 128_000)
 
     tracker = _make_tracker(
         input_tokens=40000,
@@ -316,7 +792,9 @@ def test_wide_statusline_marks_cost_unavailable(monkeypatch, tmp_path):
     fragments = status_line.get_formatted_text()
     rendered = "".join(fragment for _, fragment in fragments)
 
-    assert "$?" in rendered
+    assert "$?" not in rendered
+    assert "$" not in rendered
+    assert "35% context" in rendered
 
 
 # --- M11: CJK/emoji display width tests ---
@@ -377,3 +855,256 @@ def test_compact_cwd_cjk_path(tmp_path, monkeypatch):
     # With max_len=10, it must truncate
     result = status_line._compact_cwd(cjk_path, 10)
     assert StatusLine._display_width(result) <= 10
+
+
+# --- WP4: "model · ~/rel/cwd (branch) · 12% context · permission mode" ---
+
+
+def _fixed_window(monkeypatch, window=100_000):
+    monkeypatch.setattr(
+        "koder_agent.core.status_line.get_configured_context_window", lambda _model: window
+    )
+
+
+def _git_repo(path, branch="main"):
+    git = path / ".git"
+    git.mkdir(parents=True)
+    (git / "HEAD").write_text(f"ref: refs/heads/{branch}\n")
+    return path
+
+
+def _render(status, columns=120):
+    return "".join(text for _, text in status.get_formatted_text(columns=columns))
+
+
+def _fields(status, columns=160):
+    return _render(status, columns=columns).strip().split(" · ")
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("gpt-5.4", "gpt-5.4"),
+        ("litellm/openai/koder-fixture", "koder-fixture"),
+        ("openai/gpt-4.1", "gpt-4.1"),
+        ("github_copilot/gpt-5.1-codex", "gpt-5.1-codex"),
+        ("", ""),
+    ],
+)
+def test_display_model_name_is_shared_short_form(model, expected):
+    from koder_agent.core.status_line import display_model_name
+
+    assert display_model_name(model) == expected
+
+
+def test_status_line_uses_middle_dot_fields_in_spec_order(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    repo = _git_repo(home / "work" / "repo", branch="feature/x")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PWD", str(repo))
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(model="litellm/openai/koder-fixture", request_count=1)
+    tracker.session_usage.current_context_tokens = 12_000
+    tracker.get_model_costs = Mock(return_value=(0.0, 0.0))
+    status = StatusLine(tracker, "s")
+    status.permission_mode_getter = lambda: "default"
+
+    rendered = _render(status)
+    assert rendered == " koder-fixture · ~/work/repo (feature/x) · 12% context · default mode"
+
+
+def test_status_line_prefers_logical_pwd_over_resolved_symlink(monkeypatch, tmp_path):
+    real = tmp_path / "private" / "repo"
+    real.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "private")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(real)
+    monkeypatch.setenv("PWD", str(link / "repo"))
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+
+    fields = _render(status, columns=200).strip().split(" · ")
+    assert fields[1] == "~/link/repo"
+
+
+def test_status_line_ignores_stale_pwd(monkeypatch, tmp_path):
+    here = tmp_path / "here"
+    here.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("PWD", str(tmp_path))
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+
+    fields = _render(status, columns=200).strip().split(" · ")
+    assert fields[1] == "~/here"
+
+
+def test_status_line_detached_head_and_worktree_gitdir(monkeypatch, tmp_path):
+    gitdir = tmp_path / "main" / ".git" / "worktrees" / "wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text("0123456789abcdef0123456789abcdef01234567\n")
+    worktree = tmp_path / "wt"
+    (worktree / "sub").mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
+    monkeypatch.chdir(worktree / "sub")
+    monkeypatch.delenv("PWD", raising=False)
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+
+    assert "sub (0123456)" in _render(status, columns=200)
+
+
+def test_status_line_branch_follows_head_changes(monkeypatch, tmp_path):
+    repo = _git_repo(tmp_path / "repo")
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("PWD", raising=False)
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+    assert "(main)" in _render(status, columns=200)
+
+    head = repo / ".git" / "HEAD"
+    head.write_text("ref: refs/heads/topic\n")
+    stat = head.stat()
+    os_utime = __import__("os").utime
+    os_utime(head, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    assert "(topic)" in _render(status, columns=200)
+
+
+def test_context_omitted_before_first_request(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(request_count=0, current_context_tokens=0)
+    status = StatusLine(tracker, "s")
+
+    assert not any(field.endswith(" context") for field in _fields(status))
+
+
+def test_context_style_escalates(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(request_count=1, current_context_tokens=95_000)
+    status = StatusLine(tracker, "s")
+    fragments = status.get_formatted_text(columns=120)
+    styles = [style for style, text in fragments if text.endswith("% context")]
+    assert styles == ["class:status-context-critical"]
+
+
+def test_tiny_context_shows_less_than_one_percent(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch, window=1_000_000)
+    tracker = _make_tracker(request_count=1, current_context_tokens=100)
+    assert "<1% context" in _render(StatusLine(tracker, "s"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "label", "style"),
+    [
+        ("default", "default mode", "class:status-label"),
+        ("plan", "plan mode", "class:status-context-warn"),
+        ("acceptEdits", "accept edits mode", "class:status-context-warn"),
+        ("dontAsk", "don't ask mode", "class:status-context-critical"),
+        ("bypass", "bypass mode", "class:status-context-critical"),
+        ("strict", "strict mode", "class:status-label"),
+    ],
+)
+def test_permission_mode_labels(monkeypatch, tmp_path, mode, label, style):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+    status.permission_mode_getter = lambda: mode
+    fragments = status.get_formatted_text(columns=160)
+    assert (style, label) in fragments
+
+
+def test_permission_mode_enum_and_no_env_fallback(monkeypatch, tmp_path):
+    from koder_agent.harness.permissions.modes import PermissionMode
+
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+    status.permission_mode_getter = lambda: PermissionMode.PLAN
+    assert "plan mode" in _render(status, columns=160)
+
+    # The env var is only one input to the effective mode (CLI > ENV > config,
+    # plus runtime /plan switches), so it must never be shown as the mode.
+    status.permission_mode_getter = None
+    monkeypatch.setenv("KODER_PERMISSION_MODE", "acceptEdits")
+    assert not any(field.endswith(" mode") for field in _fields(status))
+
+
+def test_broken_permission_mode_getter_is_omitted(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+
+    def boom():
+        raise RuntimeError("synthetic")
+
+    status.permission_mode_getter = boom
+    assert not any(field.endswith(" mode") for field in _fields(status))
+
+
+@pytest.mark.parametrize("columns", [40, 60, 72, 100, 140])
+def test_status_line_fits_width_and_keeps_model_first(monkeypatch, tmp_path, columns):
+    home = tmp_path / "home"
+    repo = _git_repo(home / "a-rather-long-directory-name" / "another-long-segment" / "repo")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PWD", str(repo))
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(model="openai/koder-fixture", request_count=1)
+    tracker.session_usage.current_context_tokens = 12_000
+    tracker.get_model_costs = Mock(return_value=(0.000003, 0.000009))
+    tracker.session_usage.total_cost = 1.5
+    status = StatusLine(tracker, "s")
+    status.permission_mode_getter = lambda: "plan"
+
+    rendered = _render(status, columns=columns)
+    assert StatusLine._display_width(rendered) <= columns
+    assert rendered.strip().startswith("koder-fixture")
+    assert "12% context" in rendered
+
+
+def test_status_line_never_renders_legacy_glyphs(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(request_count=3, input_tokens=9000, current_context_tokens=9000)
+    tracker.get_model_costs = Mock(return_value=(0.0, 0.0))
+    for columns in (60, 80, 100, 140, 200):
+        rendered = _render(StatusLine(tracker, "s"), columns=columns)
+        for legacy in ("▽", "$?", " | ", "M: ", "Tok: ", "Dir: "):
+            assert legacy not in rendered
+
+
+def test_notice_and_pr_status_use_the_same_separator(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    status = StatusLine(_make_tracker(), "s")
+    status.set_notice("Voice ready")
+    rendered = _render(status, columns=200)
+    assert rendered.endswith(" · Voice ready")
+
+
+def test_session_wires_status_line_to_live_permission_service(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from koder_agent.harness.permissions.modes import PermissionMode
+    from koder_agent.harness.session_flow import _wire_status_line_permission_mode
+
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    # A stale env var must not win over the live service (CLI > ENV > config).
+    monkeypatch.setenv("KODER_PERMISSION_MODE", "default")
+    status = StatusLine(_make_tracker(), "s")
+    service = SimpleNamespace(mode=PermissionMode.BYPASS)
+    _wire_status_line_permission_mode(SimpleNamespace(status_line=status), service)
+    assert "bypass mode" in _render(status, columns=160)
+
+    service.mode = PermissionMode.PLAN  # e.g. /plan at runtime
+    assert "plan mode" in _render(status, columns=160)
+    assert "bypass mode" not in _render(status, columns=160)

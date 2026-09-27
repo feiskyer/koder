@@ -761,7 +761,7 @@ async def test_interactive_streaming_external_cancellation_captures_partial_usag
     monkeypatch.setattr("koder_agent.core.scheduler.Runner.run_streamed", lambda *_a, **_k: result)
 
     class StreamingUI:
-        def update_output(self, _value):
+        def update_sections(self, _manager):
             return None
 
         def set_cancel_callback(self, _callback):
@@ -784,54 +784,59 @@ async def test_interactive_streaming_api_error_captures_partial_usage(monkeypatc
     monkeypatch.setattr("koder_agent.core.scheduler.Runner.run_streamed", lambda *_a, **_k: result)
 
     class StreamingUI:
-        def update_output(self, _value):
+        finished = None
+
+        def update_sections(self, _manager):
             return None
 
         def set_cancel_callback(self, _callback):
             return None
 
-        def set_final_content(self, _value):
-            return None
+        def finish_sections(self, phase=None, *, notice=None):
+            self.finished = (phase, notice)
 
-    response = await scheduler._handle_streaming("hello", streaming_ui=StreamingUI())
+    ui = StreamingUI()
+    response = await scheduler._handle_streaming("hello", streaming_ui=ui)
+
+    from koder_agent.ui.contracts import SectionPhase
 
     assert "stream failed" in response
+    assert ui.finished is not None and ui.finished[0] is SectionPhase.FAILED
     scheduler._capture_usage.assert_awaited_once_with(result)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("display_kind", ["rich", "text", "empty"])
-async def test_fixed_bottom_cancel_notice_preserves_partial_output(monkeypatch, display_kind):
-    import io
-
-    from rich.console import Console
-    from rich.text import Text
+@pytest.mark.parametrize("finish_fails", [False, True])
+@pytest.mark.parametrize("partial_text", ["partial provider response", ""])
+async def test_tui_cancel_reports_cancelled_outcome_and_keeps_partial_output(
+    monkeypatch, partial_text, finish_fails
+):
+    from koder_agent.ui.contracts import SectionPhase
 
     scheduler = _make_scheduler()
     _prepare_streaming_scheduler(scheduler)
-    partial_text = "" if display_kind == "empty" else "partial provider response"
     display = Mock()
-    display.get_display_content.return_value = (
-        Text(partial_text) if display_kind == "rich" else None
-    )
     display.get_final_text.return_value = partial_text
     monkeypatch.setattr("koder_agent.core.scheduler.StreamingDisplayManager", lambda _: display)
 
     class StreamingUI:
         cancel_callback = None
-        final_content = None
+        finished = None
+        final_text = None
 
-        def update_output(self, _value):
-            pass
+        def update_sections(self, manager):
+            assert manager is display
 
         def set_cancel_callback(self, callback):
             self.cancel_callback = callback
 
-        def set_final_content(self, content):
-            self.final_content = content
+        def finish_sections(self, phase=None, *, notice=None):
+            if finish_fails:
+                raise RuntimeError("synthetic projection failure")
+            self.finished = (phase, notice)
 
         def set_final_text(self, text):
-            self.final_content = text
+            self.final_text = text
 
     ui = StreamingUI()
 
@@ -847,13 +852,52 @@ async def test_fixed_bottom_cancel_notice_preserves_partial_output(monkeypatch, 
     result = Result()
     monkeypatch.setattr("koder_agent.core.scheduler.Runner.run_streamed", lambda *_a, **_k: result)
     response = await scheduler._handle_streaming("hello", streaming_ui=ui)
-    output = io.StringIO()
-    Console(file=output, color_system=None).print(ui.final_content)
 
-    assert "Operation cancelled by user" in output.getvalue()
+    if finish_fails:
+        # A broken projection still leaves the partial answer and the notice.
+        assert ui.final_text == f"{partial_text}\nOperation cancelled by user"
+    else:
+        assert ui.finished == (SectionPhase.CANCELLED, "Operation cancelled by user")
+        assert ui.final_text is None
     if partial_text:
-        assert partial_text in output.getvalue()
         assert response == partial_text
+    else:
+        assert "cancelled" in response.lower()
     assert scheduler._last_turn_cancelled
     assert ui.cancel_callback is None
     result.cancel.assert_called_once_with(mode="immediate")
+
+
+@pytest.mark.asyncio
+async def test_title_generation_in_flight_finishes_before_shutdown(monkeypatch):
+    # Cancelling LiteLLM mid-call can drop its internal coroutine unawaited;
+    # a short in-flight title call is allowed to settle instead.
+    import koder_agent.core.scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "TITLE_SHUTDOWN_GRACE_SECONDS", 1.0)
+    scheduler = _make_scheduler()
+    finished = asyncio.Event()
+
+    async def short_title_call():
+        await asyncio.sleep(0.05)
+        finished.set()
+
+    task = asyncio.create_task(short_title_call())
+    scheduler._title_generation_task = task
+    await scheduler._stop_title_generation()
+    assert finished.is_set()
+    assert not task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_stuck_title_generation_is_cancelled_after_the_grace(monkeypatch):
+    import koder_agent.core.scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "TITLE_SHUTDOWN_GRACE_SECONDS", 0.05)
+    scheduler = _make_scheduler()
+    task = asyncio.create_task(asyncio.Event().wait())
+    scheduler._title_generation_task = task
+    started = time.monotonic()
+    await scheduler._stop_title_generation()
+    assert task.cancelled()
+    assert time.monotonic() - started < 1.0

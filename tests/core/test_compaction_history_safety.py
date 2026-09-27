@@ -83,7 +83,8 @@ async def test_empty_summary_preserves_database_rows(runtime, monkeypatch, route
         assert runtime.scheduler._auto_compact._consecutive_failures == 1
     else:
         result = await runtime.handler.handle_slash_input("/compact", runtime.scheduler)
-        assert "Error executing command" in result and "summary" in result
+        assert result.startswith("compact failed:") and "summary" in result
+        assert "conversation kept unchanged" in result
     runtime.scheduler._replace_session_items.assert_not_awaited()
     runtime.scheduler._append_post_compact_file_restoration.assert_not_awaited()
     assert raw_rows(runtime.database) == before
@@ -230,7 +231,8 @@ async def test_malformed_summary_preserves_database_rows(runtime, monkeypatch, r
         assert runtime.scheduler._auto_compact._consecutive_failures == 1
     else:
         result = await runtime.handler.handle_slash_input("/compact", runtime.scheduler)
-        assert "Error executing command" in result and "summary" in result
+        assert result.startswith("compact failed:") and "summary" in result
+        assert "conversation kept unchanged" in result
 
     runtime.scheduler._replace_session_items.assert_not_awaited()
     runtime.scheduler._append_post_compact_file_restoration.assert_not_awaited()
@@ -357,3 +359,37 @@ async def test_unchanged_history_keeps_valid_file_read_state(
     assert "prior content still in context" in await cached_file.read()
     if outcome == "noop":
         completion.assert_not_awaited()
+
+
+@pytest.mark.parametrize("route", ["auto", "manual"])
+@pytest.mark.asyncio
+async def test_compaction_model_call_failure_keeps_history_and_says_so(runtime, monkeypatch, route):
+    """J15: the summarizer call raising must keep every row and tell the user."""
+    history = [
+        {"role": "system", "content": "preserve system instructions"},
+        *[{"role": "user", "content": f"original-intent-{index}"} for index in range(8)],
+    ]
+    await runtime.session.add_items(history)
+    before = raw_rows(runtime.database)
+    monkeypatch.setattr(
+        compact,
+        "llm_completion",
+        AsyncMock(side_effect=RuntimeError("synthetic provider outage")),
+    )
+    notices = []
+    monkeypatch.setattr(scheduler_module, "_print_scheduler_status", notices.append)
+
+    if route == "auto":
+        await runtime.scheduler._run_auto_compact()
+        assert runtime.scheduler._auto_compact._consecutive_failures == 1
+        message = notices[-1]
+    else:
+        message = await runtime.handler.handle_slash_input("/compact", runtime.scheduler)
+
+    assert "compact" in message.lower() and "failed" in message.lower()
+    assert "synthetic provider outage" in message
+    assert "conversation kept" in message.lower()
+    runtime.scheduler._replace_session_items.assert_not_awaited()
+    assert raw_rows(runtime.database) == before
+    assert await runtime.session.get_items() == history
+    assert not any(event == "PostCompact" for event, _payload in runtime.hooks)

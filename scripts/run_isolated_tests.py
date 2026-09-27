@@ -16,7 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from functools import lru_cache
+from pathlib import Path, PurePath, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -97,29 +98,66 @@ def _audit_path(value) -> tuple[Path, Path] | None:
     return lexical, lexical.resolve()
 
 
+def _path_key(path: PurePath) -> tuple[str, ...] | PureWindowsPath:
+    """Precompute POSIX components without replacing Windows case semantics.
+
+    An explicit anchor also distinguishes absolute paths from the empty
+    relative path. Windows paths retain pathlib's version-specific Unicode
+    comparison, which is not equivalent to normalizing individual components.
+    Only policy representation is cached below; realpath resolution and the
+    access decision are always fresh.
+    """
+    if isinstance(path, PureWindowsPath):
+        return path
+    return (path.anchor, *path.parts)
+
+
+def _key_is_relative_to(
+    path: tuple[str, ...] | PureWindowsPath, root: tuple[str, ...] | PureWindowsPath
+) -> bool:
+    if isinstance(path, PureWindowsPath):
+        return isinstance(root, PureWindowsPath) and path.is_relative_to(root)
+    return isinstance(root, tuple) and bool(root) and path[: len(root)] == root
+
+
+@lru_cache(maxsize=64)
+def _policy_paths(workspace: str, home: str, repository: str):
+    """Compile immutable policy values, not filesystem state or allowed paths."""
+    home_path = Path(home)
+    private_roots = (
+        home_path / ".koder",
+        home_path / ".askllm",
+        home_path / ".aws",
+        home_path / ".ssh",
+        home_path / ".config/gcloud",
+        Path(repository) / ".koder",
+    )
+    return (
+        _path_key(Path(workspace)),
+        tuple(_path_key(root) for root in private_roots),
+        frozenset(
+            _path_key(path) for path in (home_path / ".netrc", home_path / ".git-credentials")
+        ),
+    )
+
+
 def _check_private_path(value, configurations: list[dict[str, str]]) -> None:
     paths = _audit_path(value)
     if paths is None:
         return
+    keys = tuple(_path_key(path) for path in paths)
     for config in configurations:
-        workspace = Path(config["workspace"])
-        if all(path.is_relative_to(workspace) for path in paths):
-            continue
-        home = Path(config["home"])
-        private_roots = (
-            home / ".koder",
-            home / ".askllm",
-            home / ".aws",
-            home / ".ssh",
-            home / ".config/gcloud",
-            Path(config["repository"]) / ".koder",
+        workspace, private_roots, private_files = _policy_paths(
+            config["workspace"], config["home"], config["repository"]
         )
-        for path in paths:
+        if all(_key_is_relative_to(key, workspace) for key in keys):
+            continue
+        for path, key in zip(paths, keys):
             if (
                 path.name == ".env"
                 or path.name.startswith(".env.")
-                or path in {home / ".netrc", home / ".git-credentials"}
-                or any(path.is_relative_to(root) for root in private_roots)
+                or key in private_files
+                or any(_key_is_relative_to(key, root) for root in private_roots)
             ):
                 raise PermissionError("Private user configuration is excluded from isolated tests")
 

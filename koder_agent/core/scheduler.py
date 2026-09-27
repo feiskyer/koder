@@ -5,10 +5,12 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import uuid
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -31,7 +33,12 @@ from rich.text import Text
 from ..agentic import ApprovalHooks, create_dev_agent, get_display_hooks
 from ..agentic.api_errors import ApiErrorCategory, classify_api_error
 from ..core.constants import get_max_turns, get_turn_timeout
-from ..core.display_context import SubagentDisplayEvent, subagent_display_scope
+from ..core.display_context import (
+    SubagentDisplayEvent,
+    console_output_enabled,
+    console_output_scope,
+    subagent_display_scope,
+)
 from ..core.goal_prompts import GOAL_CONTEXT_MARKER
 from ..core.goal_runtime import GoalRuntime
 from ..core.goals import GoalStore
@@ -89,6 +96,10 @@ from ..harness.memory.compact import (
 from ..harness.memory.extraction import llm_extract_memories
 from ..harness.memory.post_compact import PostCompactRepair
 from ..harness.memory.session_memory import SessionMemoryManager
+from ..harness.permissions.rule_sources import (
+    reset_permission_session_id,
+    set_permission_session_id,
+)
 from ..harness.plugins.context import (
     get_plugin_root,
     plugin_root_scope,
@@ -96,6 +107,7 @@ from ..harness.plugins.context import (
     set_plugin_root,
 )
 from ..harness.reasoning_display import normalize_reasoning_display_mode
+from ..providers.stream_integrity import is_truncated_stream_error
 from ..tools import BackgroundShellManager, get_all_tools
 from ..tools.goal import reset_goal_context, set_goal_context
 from ..tools.permission_context import (
@@ -117,6 +129,20 @@ from ..utils.terminal_theme import get_adaptive_console
 logger = logging.getLogger(__name__)
 
 console = get_adaptive_console()
+# Upper bound on how long shutdown waits for an in-flight title call.
+TITLE_SHUTDOWN_GRACE_SECONDS = 2.0
+
+
+_AUTO_COMPACT_FAILED = "Auto-compaction failed ({reason}); full conversation kept."
+
+
+def _print_scheduler_status(message: str) -> None:
+    if console_output_enabled():
+        console.print(Text(message, style="dim"))
+    else:
+        # Preserve useful diagnostics without contaminating a JSON/JSONL stream.
+        print(message, file=sys.stderr)
+
 
 # Recognizable marker for the ephemeral memory block injected into the first
 # turn. The SDK persists the run input verbatim (there is no SDK hook to attach
@@ -188,6 +214,7 @@ class _GoalTurnLifecycle:
         self._plugin_token = None
         self._agent_service_token = None
         self._agent_session_token = None
+        self._permission_session_token = None
 
     async def __aenter__(self) -> "_GoalTurnLifecycle":
         self.scheduler._last_turn_cancelled = False
@@ -204,6 +231,11 @@ class _GoalTurnLifecycle:
                 lambda scheduler=self.scheduler: scheduler.get_agent_service()
             )
             self._agent_session_token = set_agent_session(self.scheduler.session)
+            # Session-scoped approvals (§13.2) key on this id; copied contexts
+            # (subagents, background agents) inherit it (D3).
+            self._permission_session_token = set_permission_session_id(
+                getattr(self.scheduler.session, "session_id", None)
+            )
             await self.scheduler.goal_runtime.on_turn_start(
                 self.scheduler._goal_cumulative_tokens()
             )
@@ -245,6 +277,9 @@ class _GoalTurnLifecycle:
         await _await_owned_task(self._finish_task)
 
     def _reset_contexts(self) -> None:
+        if self._permission_session_token is not None:
+            reset_permission_session_id(self._permission_session_token)
+            self._permission_session_token = None
         if self._agent_session_token is not None:
             reset_agent_session(self._agent_session_token)
             self._agent_session_token = None
@@ -316,13 +351,33 @@ class _HandoffOutputItem:
 
 
 class StreamingOutputUI(Protocol):
-    """External renderer used by interactive mode while streaming."""
+    """The interactive TUI's per-turn stream port (semantic sections)."""
 
-    def update_output(self, renderable: Any) -> None: ...
+    def update_sections(self, manager: Any) -> None: ...
 
-    def set_final_content(self, renderable: Any) -> None: ...
+    def finish_sections(self, phase: Any = ..., *, notice: str | None = None) -> None: ...
 
     def set_final_text(self, text: str) -> None: ...
+
+
+def _observe_presentation(callback, *args, **kwargs) -> bool:
+    """Projection errors must not turn successful execution into a failed turn."""
+    try:
+        callback(*args, **kwargs)
+        return True
+    except Exception:
+        logger.debug("Terminal presentation callback failed", exc_info=True)
+        return False
+
+
+def _stream_item_source_id(item) -> str | None:
+    raw = getattr(item, "raw_item", None)
+    identity = (
+        raw.get("call_id") or raw.get("id")
+        if isinstance(raw, dict)
+        else getattr(raw, "call_id", None) or getattr(raw, "id", None)
+    )
+    return identity if isinstance(identity, str) and identity else None
 
 
 def _error_status_code(error: Exception) -> int | None:
@@ -341,14 +396,102 @@ def _is_context_overflow_error(error: Exception) -> bool:
 
 
 def _format_execution_error(error: Exception) -> str:
+    from ..utils.error_text import compact_error_details
+
     status_code = _error_status_code(error)
 
     classified = classify_api_error(error, status_code=status_code)
     if classified.category == ApiErrorCategory.UNKNOWN:
-        return str(error)
+        return compact_error_details(str(error))
     if classified.category == ApiErrorCategory.GITHUB_COPILOT_AUTH:
         return classified.user_message
-    return f"{classified.user_message}\n\nDetails: {str(error)}"
+    return f"{classified.user_message}\n\nDetails: {compact_error_details(str(error))}"
+
+
+# What happened / what to do, per category (§11.5). The raw chain stays in
+# ExecutionErrorCopy.details, logs and the returned turn text.
+_SWITCH_MODEL = "/model to switch"
+_ERROR_COPY: dict[ApiErrorCategory, tuple[str, str]] = {
+    ApiErrorCategory.RATE_LIMIT: (
+        "Rate limited by provider",
+        f"Wait a moment, then send again · {_SWITCH_MODEL}",
+    ),
+    ApiErrorCategory.OVERLOADED: ("Provider is overloaded", f"Try again shortly · {_SWITCH_MODEL}"),
+    ApiErrorCategory.SERVER: ("Provider server error", f"Try again shortly · {_SWITCH_MODEL}"),
+    ApiErrorCategory.AUTH: ("Authentication failed", "Check your API key, or run koder auth login"),
+    ApiErrorCategory.GITHUB_COPILOT_AUTH: (
+        "GitHub Copilot sign-in expired",
+        "Run koder auth login github_copilot, then send again",
+    ),
+    ApiErrorCategory.CONTEXT_OVERFLOW: ("Context window is full", "Run /compact, then send again"),
+    ApiErrorCategory.TIMEOUT: ("Request timed out", "Send again · check your network or endpoint"),
+    ApiErrorCategory.CONNECTION: (
+        "Could not reach the provider",
+        "Check your network and KODER_BASE_URL, then send again",
+    ),
+    ApiErrorCategory.MODEL_NOT_FOUND: ("Model not found", f"Check KODER_MODEL · {_SWITCH_MODEL}"),
+    ApiErrorCategory.CONTENT_FILTER: (
+        "Request blocked by content filter",
+        "Rephrase the request and send again",
+    ),
+}
+_UNKNOWN_ERROR_HINT = "Send again, or tell Koder what to do differently"
+_ERROR_HEADLINE_LIMIT = 120
+# "litellm.APIError: APIError: OpenAIException - " style wrapper prefixes.
+_ERROR_PREFIX = re.compile(r"^\s*(?:(?:litellm\.)?\w*(?:Error|Exception)\s*(?::|-)\s*)+")
+# Provider message embedded in an SDK repr, e.g. ``ResponseError(code=..., message='...')``.
+_EMBEDDED_MESSAGE = re.compile(r"""\bmessage=(['"])(.+?)\1""")
+
+
+@dataclass(frozen=True)
+class ExecutionErrorCopy:
+    """User-facing copy for a failed turn: what happened, what to do, raw details."""
+
+    headline: str
+    hint: str
+    details: str
+
+    @property
+    def notice(self) -> str:
+        return f"■ {self.headline}\n{self.hint}"
+
+
+def _execution_error_copy(error: Exception) -> ExecutionErrorCopy:
+    from ..utils.error_text import compact_error_details
+
+    details = compact_error_details(str(error))
+    if is_truncated_stream_error(error):
+        # A 200 response cut off before its terminal chunk (D9); LiteLLM
+        # wraps it as a 503 fallback error that would read as a server fault.
+        return ExecutionErrorCopy(
+            "Connection lost mid-response",
+            "Send again · check your network or endpoint",
+            details,
+        )
+    classified = classify_api_error(error, status_code=_error_status_code(error))
+    copy = _ERROR_COPY.get(classified.category)
+    if copy is None:
+        first_line = next((line for line in details.splitlines() if line.strip()), "")
+        embedded = _EMBEDDED_MESSAGE.search(first_line)
+        if embedded and embedded.group(2).strip():
+            # The provider's own words beat the SDK wrapper that would fill the line.
+            first_line = embedded.group(2)
+        summary = _ERROR_PREFIX.sub("", first_line).strip() or type(error).__name__
+        headline = f"Request failed: {summary}"
+        if len(headline) > _ERROR_HEADLINE_LIMIT:
+            headline = headline[: _ERROR_HEADLINE_LIMIT - 1].rstrip() + "…"
+        return ExecutionErrorCopy(headline, _UNKNOWN_ERROR_HINT, details)
+    headline, hint = copy
+    if classified.category == ApiErrorCategory.RATE_LIMIT:
+        from ..agentic.agent import retry_after_seconds
+        from ..ui.copy import format_duration
+
+        wait = retry_after_seconds(error)
+        if wait is not None and wait >= 1:
+            seconds = int(wait + 0.5)
+            when = f"{seconds}s" if seconds < 60 else format_duration(seconds)
+            hint = f"Wait {when}, then send again · {_SWITCH_MODEL}"
+    return ExecutionErrorCopy(headline, hint, details)
 
 
 def _reasoning_stream_payload(event_data, mode: str) -> dict | None:
@@ -427,6 +570,7 @@ class AgentScheduler:
         project_root: str | Path | None = None,
         plugin_root: str | Path | None = None,
         agent_service: Any = None,
+        queued_input: QueuedInputManager | None = None,
     ):
         runtime_cwd = Path(project_root or os.getcwd()).expanduser().resolve()
         self.session = EnhancedSQLiteSession(session_id=session_id)
@@ -439,14 +583,15 @@ class AgentScheduler:
         self.agent_definition = agent_definition
         self.instructions_override = instructions_override
         self.instructions_append = instructions_append
-        self.queued_input = QueuedInputManager()
+        self.queued_input = queued_input if queued_input is not None else QueuedInputManager()
         base_tools = (
             filter_tools_for_agent_definition(agent_definition, get_all_tools())
             if agent_definition is not None
             else get_all_tools()
         )
         self.tools = [
-            wrap_function_tool_for_queued_input(tool, self.queued_input) for tool in base_tools
+            wrap_function_tool_for_queued_input(copy(tool), self.queued_input)
+            for tool in base_tools
         ]
         self.dev_agent = None  # Will be initialized in async method
         self.streaming = streaming
@@ -469,7 +614,11 @@ class AgentScheduler:
                 permission_service=permission_service,
             )
         else:
-            self.hooks = ApprovalHooks(display_hooks, permission_service=permission_service)
+            self.hooks = ApprovalHooks(
+                display_hooks,
+                permission_service=permission_service,
+                tool_call_journal=self._journal_started_tool_call,
+            )
         self._agent_initialized = False
         self._mcp_servers = []  # Track MCP servers for cleanup
         self.usage_tracker = UsageTracker()  # Track token usage and cost
@@ -619,6 +768,7 @@ class AgentScheduler:
                 )
             try:
                 tracked_servers = getattr(dev_agent, "_koder_mcp_servers", None)
+                self._bind_queued_input_to_agent_tools(dev_agent)
                 # Initialize AutoCompactManager with model's context window
                 model_name = model_override or get_model_name()
                 self._context_model_name = model_name
@@ -644,6 +794,21 @@ class AgentScheduler:
             self.dev_agent = dev_agent
             self._mcp_servers = tracked_servers if tracked_servers is not None else []
             self._agent_initialized = True
+
+    def _bind_queued_input_to_agent_tools(self, dev_agent: Any) -> None:
+        """Deliver steer messages at every tool boundary, MCP tools included (§13.1).
+
+        Built-in tools were bound on copies in ``__init__``; MCP tools are built
+        per agent inside ``create_dev_agent``, so they are bound here in place.
+        Binding is idempotent for tools already bound to this queue.
+        """
+        queued_input = getattr(self, "queued_input", None)
+        tools = getattr(dev_agent, "tools", None)
+        if queued_input is None or not isinstance(tools, list):
+            return
+        dev_agent.tools = [
+            wrap_function_tool_for_queued_input(tool, queued_input) for tool in tools
+        ]
 
     async def _reconnect_unhealthy_mcp_servers(self) -> None:
         """Probe retained MCP servers and reconnect any that dropped.
@@ -760,7 +925,7 @@ class AgentScheduler:
         continuations never carry images.
         """
         async with self._turn_lock:
-            with skill_invocation_scope():
+            with skill_invocation_scope(), console_output_scope(render_output):
                 # Bind file checkpointing to this session and open a new checkpoint
                 # for this user turn, so file tools snapshot pre-edit content that
                 # /rewind (code mode) can restore. Hidden goal continuations below
@@ -919,6 +1084,15 @@ class AgentScheduler:
                 console.print("[dim red]Agent not initialized[/dim red]")
             return "Agent not initialized"
 
+        # Refuse a new paid model call once the ceiling is already crossed;
+        # the post-turn check alone lets every later turn overshoot it.
+        cost_error = self._check_session_cost_limit()
+        if cost_error:
+            goal_turn.mark_error()
+            if render_output:
+                print_reflowable(console, Text(cost_error, style="red"))
+            return cost_error
+
         await self._repair_unreplayable_session_items()
         if cancellation_scope is not None:
             cancellation_scope.raise_if_cancelled()
@@ -946,7 +1120,7 @@ class AgentScheduler:
             error = ContextPreflightError(initial_estimate, subject="Current input")
             response = str(error)
             if render_output:
-                print_reflowable(console, f"[red]{response}[/red]")
+                print_reflowable(console, Text(response, style="red"))
             return response
 
         if first_turn:
@@ -988,7 +1162,7 @@ class AgentScheduler:
             goal_turn.mark_error()
             response = str(error)
             if render_output:
-                print_reflowable(console, f"[red]{response}[/red]")
+                print_reflowable(console, Text(response, style="red"))
             return response
 
         if first_turn:
@@ -997,8 +1171,10 @@ class AgentScheduler:
             )
 
         if render_output and streaming_ui is None:
-            console.print()
-            console.print("[dim]thinking...[/dim]")
+            # A progress notice, not answer text: keep piped stdout clean.
+            status_console = console if console.is_terminal else get_adaptive_console(stderr=True)
+            status_console.print()
+            status_console.print("[dim]thinking...[/dim]")
 
         # Run the agent with session - history is managed automatically.
         companion_config = self._runtime_config_service.load()
@@ -1011,6 +1187,7 @@ class AgentScheduler:
             if self.streaming:
                 return await self._handle_streaming(
                     user_input,
+                    render_output=render_output,
                     streaming_ui=streaming_ui,
                     run_input=run_input,
                 )
@@ -1039,9 +1216,17 @@ class AgentScheduler:
 
             # Clean response output without heavy panels
             if render_output:
-                print()  # Add space before response
-                print_reflowable(console, turn_response)
-                print()  # Add space after response
+                if streaming_ui is not None:
+                    presentation = StreamingDisplayManager(console)
+                    presentation.handle_text_delta(0, turn_response)
+                    presentation.finalize_text_sections()
+                    _observe_presentation(streaming_ui.update_sections, presentation)
+                    if not _observe_presentation(streaming_ui.finish_sections):
+                        _observe_presentation(streaming_ui.set_final_text, turn_response)
+                else:
+                    print()  # Add space before response
+                    print_reflowable(console, Text(turn_response))
+                    print()  # Add space after response
             return turn_response
 
         # Single-shot guard: a CONTEXT_OVERFLOW on the first attempt triggers one
@@ -1075,7 +1260,9 @@ class AgentScheduler:
                         if render_output:
                             print_reflowable(
                                 console,
-                                f"[red]{error_text}[/red]\n\nPlease provide new instructions.",
+                                Text.assemble(
+                                    (error_text, "red"), "\n\nPlease provide new instructions."
+                                ),
                             )
                         return response
                 else:
@@ -1086,7 +1273,9 @@ class AgentScheduler:
                     if render_output:
                         print_reflowable(
                             console,
-                            f"[red]{error_text}[/red]\n\nPlease provide new instructions.",
+                            Text.assemble(
+                                (error_text, "red"), "\n\nPlease provide new instructions."
+                            ),
                         )
                     return response
         finally:
@@ -1100,7 +1289,7 @@ class AgentScheduler:
         if cost_error:
             goal_turn.mark_error()
             if render_output:
-                print_reflowable(console, f"[red]{cost_error}[/red]")
+                print_reflowable(console, Text(cost_error, style="red"))
             return cost_error
 
         if companion is not None and not companion_config.harness.companion_muted:
@@ -1129,7 +1318,7 @@ class AgentScheduler:
         """Handle headless stream-json execution and emit NDJSON-friendly events."""
         turn_timeout = get_turn_timeout()
         async with self._turn_lock:
-            with skill_invocation_scope():
+            with skill_invocation_scope(), console_output_scope(False):
                 deadline = (
                     asyncio.get_running_loop().time() + turn_timeout if turn_timeout > 0 else None
                 )
@@ -1322,6 +1511,7 @@ class AgentScheduler:
         # Check session cost ceiling after each headless turn
         cost_error = self._check_session_cost_limit()
         if cost_error:
+            self._last_turn_errored = True
             on_event({"type": "error", "error": cost_error})
             return cost_error
 
@@ -1388,6 +1578,7 @@ class AgentScheduler:
         self,
         user_input: str,
         *,
+        render_output: bool = True,
         streaming_ui: StreamingOutputUI | None = None,
         run_input: Any = None,
     ) -> str:
@@ -1397,58 +1588,71 @@ class AgentScheduler:
         string). When ``None`` we fall back to the ``user_input`` string so the
         plain-text path is unchanged. ``user_input`` remains the string used for
         display/bookkeeping regardless.
+        Disabling rendering keeps the SDK stream, result and existing cancellation
+        owner, but must not mount Rich Live or write human output.
         """
         import sys
 
         if run_input is None:
             run_input = user_input
 
+        render_console = render_output and streaming_ui is None
         # Create the streaming display manager
         display_manager = StreamingDisplayManager(console)
+        # Two presentations only: the interactive TUI's semantic sections, or
+        # (headless) Rich Live / plain output on the console.
+        semantic_ui = streaming_ui if render_output else None
+        display_manager.strict_identity = semantic_ui is not None
 
         # The raw-terminal ESC listener only works when we own stdin (Unix TTY,
-        # no fixed-bottom TUI). In interactive fixed-bottom mode, prompt_toolkit
-        # owns stdin, so cancellation is routed via the streaming UI's ESC
-        # keybinding instead (set_cancel_callback below).
+        # no interactive TUI). In the TUI, prompt_toolkit owns stdin, so
+        # cancellation is routed via the stream's ESC keybinding instead
+        # (set_cancel_callback below).
         esc_enabled = streaming_ui is None and sys.platform != "win32" and sys.stdin.isatty()
 
         def _body_with_indicator():
             # Rich Live refreshes on its own timer thread, so the indicator
-            # animates during silent gaps. Interactive mode renders the
-            # indicator in its own prompt_toolkit window instead.
+            # animates during silent gaps.
             body = display_manager.get_display_content()
             if not working_indicator.is_active:
                 return body
             status = working_indicator.status_text(esc_hint=esc_enabled)
             return Group(body, Text(status, style="dim"))
 
-        live_renderable = BuddyLiveLayout(
-            body_getter=(
-                display_manager.get_display_content
-                if streaming_ui is not None
-                else _body_with_indicator
-            ),
-            config_getter=self._runtime_config_service.load,
-        )
-        refresh_subagent_display = (
-            (lambda: streaming_ui.update_output(live_renderable))
-            if streaming_ui is not None
-            else (lambda: None)
-        )
+        live_renderable = None
+        if render_console:
+            live_renderable = BuddyLiveLayout(
+                body_getter=_body_with_indicator,
+                config_getter=self._runtime_config_service.load,
+            )
+
+        def refresh_external_display():
+            if semantic_ui is not None:
+                _observe_presentation(semantic_ui.update_sections, display_manager)
+
+        def finish_external_display(*args, **kwargs):
+            if not _observe_presentation(semantic_ui.finish_sections, *args, **kwargs):
+                text = display_manager.get_final_text()
+                if kwargs.get("notice"):
+                    text = text + "\n" + kwargs["notice"]
+                _observe_presentation(semantic_ui.set_final_text, text)
+
+        refresh_subagent_display = refresh_external_display
 
         def handle_subagent_display_event(event: SubagentDisplayEvent) -> None:
             if display_manager.handle_subagent_event(event):
                 refresh_subagent_display()
 
         # Add space before streaming starts
-        if streaming_ui is None:
+        if render_console:
             print()
-        else:
-            streaming_ui.update_output(live_renderable)
+        elif semantic_ui is not None:
+            refresh_external_display()
 
         # Run the agent in streaming mode
         if self.dev_agent is None:
-            console.print("[dim red]Agent not initialized[/dim red]")
+            if render_output:
+                console.print("[dim red]Agent not initialized[/dim red]")
             return "Agent not initialized"
 
         skill_scope = ExitStack()
@@ -1489,7 +1693,7 @@ class AgentScheduler:
             lambda: result.cancel(mode="immediate")
         )
 
-        # In fixed-bottom mode, register cancellation with the TUI's ESC binding.
+        # In the interactive TUI, register cancellation with its ESC binding.
         ui_set_cancel = (
             getattr(streaming_ui, "set_cancel_callback", None) if streaming_ui is not None else None
         )
@@ -1519,11 +1723,31 @@ class AgentScheduler:
                             should_update = False
 
                             if isinstance(event, RawResponsesStreamEvent):
+                                # Spinner "↓ N tokens" and "thinking" substatus.
+                                stream_delta = getattr(event.data, "delta", None)
+                                if isinstance(stream_delta, str) and stream_delta:
+                                    working_indicator.note_output(
+                                        stream_delta,
+                                        reasoning=str(
+                                            getattr(event.data, "type", "") or ""
+                                        ).startswith("response.reasoning"),
+                                    )
                                 reasoning_payload = _reasoning_stream_payload(
                                     event.data,
                                     reasoning_display_mode,
                                 )
                                 if reasoning_payload is not None:
+                                    if reasoning_payload["kind"] == "summary":
+                                        # Latest summary title becomes the spinner verb.
+                                        working_indicator.note_reasoning_summary(
+                                            reasoning_payload["text"],
+                                            key=(
+                                                reasoning_payload["item_id"],
+                                                reasoning_payload["output_index"],
+                                                reasoning_payload["part_index"],
+                                            ),
+                                            done=reasoning_payload["done"],
+                                        )
                                     if reasoning_payload["done"]:
                                         should_update = display_manager.handle_reasoning_done(
                                             reasoning_payload["item_id"],
@@ -1580,14 +1804,30 @@ class AgentScheduler:
                                 elif event.name == "handoff_requested":
                                     buddy_runtime.mark_tool_call("agent_handoff")
                                     working_indicator.set_activity("agent_handoff")
-                                    should_update = display_manager.handle_tool_called(
-                                        _HandoffToolItem()
-                                    )
+                                    if semantic_ui is not None:
+                                        should_update = display_manager.handle_notice(
+                                            "Agent handoff requested",
+                                            source_id=_stream_item_source_id(
+                                                getattr(event, "item", None)
+                                            ),
+                                        )
+                                    else:
+                                        should_update = display_manager.handle_tool_called(
+                                            _HandoffToolItem()
+                                        )
                                 elif event.name == "handoff_occured":
                                     working_indicator.set_activity(None)
-                                    should_update = display_manager.handle_tool_output(
-                                        _HandoffOutputItem()
-                                    )
+                                    if semantic_ui is not None:
+                                        should_update = display_manager.handle_notice(
+                                            "Agent handoff completed",
+                                            source_id=_stream_item_source_id(
+                                                getattr(event, "item", None)
+                                            ),
+                                        )
+                                    else:
+                                        should_update = display_manager.handle_tool_output(
+                                            _HandoffOutputItem()
+                                        )
                                 elif event.name == "reasoning_item_created":
                                     if reasoning_display_mode != "off" and hasattr(event, "item"):
                                         should_update = display_manager.handle_reasoning_item(
@@ -1603,9 +1843,11 @@ class AgentScheduler:
 
                         except Exception as e:
                             logger.debug("Event processing error", exc_info=True)
-                            if streaming_ui is None:
+                            if render_console:
                                 console.print(f"[dim red]Event processing error: {e}[/dim red]")
-                            elif display_manager.handle_notice(f"Event processing error: {e}"):
+                            elif semantic_ui is not None and display_manager.handle_notice(
+                                f"Event processing error: {e}"
+                            ):
                                 on_update()
 
             except Exception as e:
@@ -1613,7 +1855,7 @@ class AgentScheduler:
 
         try:
             try:
-                if streaming_ui is None:
+                if render_console:
                     # Use Rich Live for proper formatting during streaming.
                     with Live(
                         live_renderable,
@@ -1625,7 +1867,7 @@ class AgentScheduler:
                         refresh_subagent_display = live.refresh
                         await consume_stream_events(live.refresh)
                 else:
-                    await consume_stream_events(lambda: streaming_ui.update_output(live_renderable))
+                    await consume_stream_events(refresh_external_display)
             except asyncio.CancelledError:
                 self._retain_cancelled_stream_settlement(result)
                 await self._capture_available_usage(result)
@@ -1646,8 +1888,8 @@ class AgentScheduler:
         # After Rich Live context ends, perform intelligent cleanup
         working_indicator.set_activity(None)
         display_manager.finalize_text_sections()
-        if streaming_ui is not None:
-            streaming_ui.update_output(live_renderable)
+        if semantic_ui is not None:
+            refresh_external_display()
 
         # Handle execution error after Live context has properly closed
         if execution_error is not None:
@@ -1664,6 +1906,17 @@ class AgentScheduler:
             # so automatic continuation cannot loop on the same failure.
             self._last_turn_errored = True
             error_msg = f"Execution error: {_format_execution_error(execution_error)}"
+            if semantic_ui is not None:
+                from ..ui.contracts import SectionPhase
+                from ..ui.copy import ui_debug_enabled
+
+                error_copy = _execution_error_copy(execution_error)
+                logger.info("Turn failed: %s", error_copy.details, exc_info=execution_error)
+                notice = error_copy.notice
+                if ui_debug_enabled():
+                    notice = f"{notice}\nDetails: {error_copy.details}"
+                finish_external_display(SectionPhase.FAILED, notice=notice)
+                return f"{error_msg}\n\nPlease provide new instructions."
             partial_content = display_manager.get_display_content()
             error_renderables: list[Any] = []
             if self._has_content(partial_content):
@@ -1676,12 +1929,10 @@ class AgentScheduler:
                 ]
             )
             final_content = Group(*error_renderables)
-            if streaming_ui is None:
+            if render_console:
                 print()
                 print_reflowable(console, final_content)
                 print()
-            else:
-                streaming_ui.set_final_content(final_content)
             return f"{error_msg}\n\nPlease provide new instructions."
 
         # Handle cancellation case
@@ -1689,34 +1940,47 @@ class AgentScheduler:
             self._retain_cancelled_stream_settlement(result)
             # Record for goal accounting: a user interrupt pauses the active goal.
             self._last_turn_cancelled = True
+            if semantic_ui is not None:
+                from ..ui.contracts import SectionPhase
+
+                finish_external_display(
+                    SectionPhase.CANCELLED, notice="Operation cancelled by user"
+                )
+                return (
+                    display_manager.get_final_text()
+                    or "Operation cancelled. You can provide additional instructions."
+                )
             # Rich Live with transient=True clears content on exit, so we need to re-print
             # Get partial content that was accumulated during streaming (as Rich renderable)
             partial_content = display_manager.get_display_content()
             partial_text = display_manager.get_final_text()
 
-            if streaming_ui is None:
+            if render_console:
                 # Show the partial output with proper formatting (colors and markdown preserved)
                 if self._has_content(partial_content):
                     print()  # Add spacing
                     print_reflowable(console, partial_content)
                 elif partial_text and partial_text.strip():
                     print()  # Add spacing
-                    print_reflowable(console, partial_text)
+                    print_reflowable(console, Text(partial_text))
 
                 # Show cancellation message
                 console.print("\n[yellow]Operation cancelled by user[/yellow]")
                 console.print()
-            else:
-                cancelled_content: list[Any] = []
-                if self._has_content(partial_content):
-                    cancelled_content.extend([partial_content, Text()])
-                elif partial_text and partial_text.strip():
-                    cancelled_content.extend([Text(partial_text), Text()])
-                cancelled_content.append(Text("Operation cancelled by user", style="yellow"))
-                streaming_ui.set_final_content(Group(*cancelled_content))
 
             # Return partial text for session history
             return partial_text or "Operation cancelled. You can provide additional instructions."
+
+        if semantic_ui is not None:
+            final_response = display_manager.get_final_text()
+            if not final_response:
+                final_response = self._filter_output(result.final_output)
+                if final_response:
+                    display_manager.handle_text_delta(0, final_response)
+                    display_manager.finalize_text_sections()
+                    refresh_external_display()
+            finish_external_display()
+            return self._filter_output(final_response)
 
         # Get final content for permanent display (Rich Group with proper formatting)
         final_content = display_manager.get_display_content()
@@ -1724,14 +1988,10 @@ class AgentScheduler:
         # Rich Live uses in-place updates while streaming. Re-print the final
         # renderable so the completed turn is written to scrollback and remains
         # reviewable after the next prompt is drawn.
-        has_content = self._has_content(final_content)
-        if has_content:
-            if streaming_ui is None:
-                print()  # Add spacing
-                print_reflowable(console, final_content)
-                print()  # Add spacing after
-            else:
-                streaming_ui.set_final_content(final_content)
+        if render_console and self._has_content(final_content):
+            print()  # Add spacing
+            print_reflowable(console, final_content)
+            print()  # Add spacing after
 
         # Get final text response for context saving
         final_response = display_manager.get_final_text()
@@ -1950,10 +2210,32 @@ class AgentScheduler:
         self._save_usage_snapshot()
         return context_tokens
 
+    async def _journal_started_tool_call(self, call_id: str, name: str, arguments: str) -> None:
+        """Record an admitted main-agent call until the SDK persists its result."""
+        record = getattr(self.session, "record_tool_call_started", None)
+        if callable(record):
+            await record(call_id, name, arguments)
+
+    async def recover_interrupted_tool_calls(self) -> list[str]:
+        """Close calls a killed/cancelled run left without a result; never re-run.
+
+        Call only at a startup or run boundary, after cancelled-stream
+        settlement, so no tool of this process is still executing.
+        """
+        recover = getattr(self.session, "recover_interrupted_tool_calls", None)
+        if not callable(recover):
+            return []
+        try:
+            return list(await recover())
+        except Exception:
+            logger.debug("Failed to recover interrupted tool calls", exc_info=True)
+            return []
+
     async def _repair_unreplayable_session_items(self) -> None:
         """Drop invalid persisted items that would make the SDK reject the next run."""
         if not hasattr(self.session, "get_items"):
             return
+        await self.recover_interrupted_tool_calls()
         if self._session_replace_items() is None and (
             not hasattr(self.session, "clear_session") or not hasattr(self.session, "add_items")
         ):
@@ -2276,7 +2558,7 @@ class AgentScheduler:
                     "context_tokens": context_before,
                 },
             )
-            console.print("[dim]compacting...[/dim]")
+            _print_scheduler_status("compacting...")
             # Keep more recent conversation so the model retains working context
             # after a compaction instead of re-reading everything.
             #
@@ -2324,6 +2606,7 @@ class AgentScheduler:
                     if not uses_atomic_replace:
                         await self._restore_session_items(original_snapshot)
                     self._auto_compact.record_failure()
+                    _print_scheduler_status(_AUTO_COMPACT_FAILED.format(reason="history not saved"))
                     return
 
                 # Restore recently-accessed files so edits/reads survive the
@@ -2351,8 +2634,8 @@ class AgentScheduler:
                         "context_after": context_after,
                     },
                 )
-                console.print(
-                    f"[dim]compacted, context size {context_before:,} -> {context_after:,}[/dim]"
+                _print_scheduler_status(
+                    f"compacted, context size {context_before:,} -> {context_after:,}"
                 )
             else:
                 # Legitimate no-op: history is already minimal, so compaction
@@ -2366,6 +2649,9 @@ class AgentScheduler:
             if self._auto_compact:
                 self._auto_compact.record_failure()
             logger.warning("Auto-compact failed: %s", e)
+            # The session was never rewritten; say so instead of leaving the
+            # earlier "compacting..." line as the last word.
+            _print_scheduler_status(_AUTO_COMPACT_FAILED.format(reason=e))
 
     async def _append_post_compact_file_restoration(self, original_items: list) -> list[dict]:
         """Re-attach recently-read files so they survive compaction.
@@ -2530,6 +2816,10 @@ class AgentScheduler:
         self._title_generation_task = None
         if task is None:
             return
+        if not task.done():
+            # Let a short in-flight call settle: cancelling LiteLLM while it
+            # hands its coroutine back from a worker thread drops it unawaited.
+            await asyncio.wait({task}, timeout=TITLE_SHUTDOWN_GRACE_SECONDS)
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)

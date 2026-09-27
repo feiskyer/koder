@@ -10,7 +10,6 @@ from typing import Optional
 
 from rich.panel import Panel
 
-from .mcp.server_config import MCPServerScope
 from .utils.terminal_theme import get_adaptive_console
 
 logging.basicConfig(level=logging.FATAL)
@@ -59,6 +58,8 @@ async def load_context() -> str:
 
 def create_mcp_subparsers(subparsers):
     """Create MCP subcommand parsers."""
+    from .mcp.server_config import MCPServerScope
+
     mcp_parser = subparsers.add_parser("mcp", help="Manage MCP servers")
     mcp_subparsers = mcp_parser.add_subparsers(dest="mcp_action", help="MCP actions")
 
@@ -634,6 +635,10 @@ def _format_fatal_error(error: Exception) -> str:
 
 def run():
     """Run the Koder CLI."""
+    from .harness.termination import install_termination_handlers
+
+    # Kill running tool process trees on SIGHUP/SIGTERM instead of orphaning them.
+    install_termination_handlers()
     try:
         exit_code = asyncio.run(main())
         exit(exit_code)

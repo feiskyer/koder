@@ -7,6 +7,10 @@ from koder_agent.agentic.hooks import get_subagent_display_hooks
 from koder_agent.core.display_context import (
     SubagentDisplayEvent,
     SubagentDisplayIdentity,
+    console_output_enabled,
+    console_output_scope,
+    detached_display_context,
+    has_subagent_display_sink,
     subagent_display_scope,
 )
 from koder_agent.core.streaming_display import OutputType, StreamingDisplayManager
@@ -51,7 +55,8 @@ def _subagent_tool_call(call_id: str, tool_name: str = "task_delegate") -> Simpl
 
 
 @pytest.mark.asyncio
-async def test_subagent_hooks_emit_structured_progress_without_stdout(capsys):
+@pytest.mark.parametrize("console_enabled", [True, False])
+async def test_subagent_hooks_emit_structured_progress_without_stdout(capsys, console_enabled):
     events = []
     hooks = get_subagent_display_hooks(
         group_id="batch-1",
@@ -62,7 +67,7 @@ async def test_subagent_hooks_emit_structured_progress_without_stdout(capsys):
     agent = SimpleNamespace(name="explorer")
     tool = SimpleNamespace(name="grep_search")
 
-    with subagent_display_scope(events.append):
+    with subagent_display_scope(events.append), console_output_scope(console_enabled):
         await hooks.on_agent_start(None, agent)
         await hooks.on_tool_start(None, agent, tool)
         await hooks.on_tool_end(None, agent, tool, "matches")
@@ -76,6 +81,14 @@ async def test_subagent_hooks_emit_structured_progress_without_stdout(capsys):
         "completed",
     ]
     assert all(event.identity.parent_call_id == "call-parent" for event in events)
+
+
+def test_detached_work_keeps_stdout_policy_without_retaining_display_sink():
+    with console_output_scope(False), subagent_display_scope(lambda _event: None):
+        context = detached_display_context()
+    assert console_output_enabled()
+    assert not context.run(console_output_enabled)
+    assert not context.run(has_subagent_display_sink)
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.e2e.tmux_prompt import prompt_ready, uv_env_prefix
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TMUX = shutil.which("tmux")
 
@@ -61,7 +63,7 @@ def _wait_prompt(session: str, *, timeout: int = 20) -> str:
     deadline = time.time() + timeout
     while time.time() < deadline:
         output = _capture(session)
-        if "Koder" in output or "koder>" in output.lower() or "❯" in output:
+        if prompt_ready(output):
             return output
         time.sleep(0.5)
     return _capture(session)
@@ -77,17 +79,36 @@ def _wait_for_text(session: str, text: str, *, timeout: int = 10) -> str:
     return _capture(session)
 
 
+def _full_skills_listing(session: str, expected: str) -> str:
+    """Run /skills and read its full listing in the details view.
+
+    The transcript shows a folded preview ("… (ctrl+o)"); plugin skills sort
+    after the bundled ones, below the fold. Ctrl+O opens the details pager at
+    this newest block and G jumps to its end.
+    """
+    _send_keys(session, "/skills")
+    _wait_for_text(session, "[bundled] batch", timeout=15)
+    _tmux("send-keys", "-t", session, "C-o")
+    time.sleep(1)
+    _tmux("send-keys", "-t", session, "G")
+    output = _wait_for_text(session, expected, timeout=10)
+    # The listing's last bundled entry proves the view reached the tail.
+    assert "[bundled] verify:" in output, output
+    _tmux("send-keys", "-t", session, "Escape")
+    time.sleep(1)
+    return output
+
+
 def _launch(session: str, home: Path) -> None:
     _tmux(
         "new-session",
         "-d",
         "-s",
         session,
-        f"export HOME={home} && cd {PROJECT_ROOT} && uv run koder",
+        f"export {uv_env_prefix(home)} && cd {PROJECT_ROOT} && uv run koder",
     )
     output = _wait_prompt(session)
-    if "Koder" not in output and "koder>" not in output.lower() and "❯" not in output:
-        pytest.skip("koder session did not start in time")
+    assert prompt_ready(output), f"koder did not start: {output!r}"
 
 
 def _kill(session: str) -> None:
@@ -201,8 +222,7 @@ def test_tmux_plugin_skill_appears_in_skills(tmp_path):
     session = "e2e-plug-skill"
     _launch(session, home)
 
-    _send_keys(session, "/skills")
-    output = _wait_for_text(session, "review-plugin:code-review", timeout=15)
+    output = _full_skills_listing(session, "review-plugin:code-review")
     assert "review-plugin:code-review" in output
 
 
@@ -225,8 +245,7 @@ def test_tmux_plugin_disable_hides_skill(tmp_path):
     _launch(session, home)
 
     # Verify skill present
-    _send_keys(session, "/skills")
-    output = _wait_for_text(session, "toggle-plugin:helper", timeout=15)
+    output = _full_skills_listing(session, "toggle-plugin:helper")
     assert "toggle-plugin:helper" in output
 
     # Wait for prompt to return before sending next command

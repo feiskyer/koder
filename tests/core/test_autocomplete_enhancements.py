@@ -16,7 +16,7 @@ from koder_agent.core.at_completer import (
 from koder_agent.core.auto_suggest import KoderAutoSuggest
 from koder_agent.core.file_index import find_common_prefix
 from koder_agent.core.interactive import InteractivePrompt, _accept_current_auto_suggestion
-from koder_agent.core.shell_completer import ShellCompleter
+from koder_agent.core.shell_completer import MAX_RESULTS, ShellCompleter
 from koder_agent.core.skill_usage import SkillUsageTracker
 
 # ---------------------------------------------------------------------------
@@ -310,6 +310,29 @@ class TestShellCompleter:
         # Should try to complete file paths
         # May or may not find matches depending on cwd
         assert isinstance(results, list)
+
+    def test_command_candidates_are_unique_before_the_display_limit(self):
+        # `!` command position completes from history (P2-18): identical
+        # entries are deduplicated before the limit, keeping recency order
+        # and exact spelling.
+        names = ["pwd", "python", "pytest", *[f"program-{index}" for index in range(20)]]
+        history = [f"!{name}" for name in reversed(names)] + ["!pwd"] * 20
+        completer = ShellCompleter(history_getter=lambda: history)
+        doc = Document("!p", cursor_position=2)
+        results = list(completer.get_completions(doc, CompleteEvent()))
+        assert [item.text for item in results] == names[:MAX_RESULTS]
+        assert all(item.start_position == -1 for item in results)
+
+    def test_completion_deduplication_keeps_literal_paths_and_case(self, tmp_path, monkeypatch):
+        # Paths are listed from the filesystem (no compgen), each once, with
+        # their literal spelling, spaces and case preserved.
+        (tmp_path / "with space").write_text("")
+        (tmp_path / "With-Case").write_text("")
+        (tmp_path / "Sub Dir").mkdir()
+        monkeypatch.chdir(tmp_path)
+
+        results = self._completions("!cat ")
+        assert [item.text for item in results] == ["Sub Dir/", "With-Case", "with space"]
 
 
 # ---------------------------------------------------------------------------

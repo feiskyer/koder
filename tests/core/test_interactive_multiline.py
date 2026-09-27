@@ -20,7 +20,6 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.widgets import Frame
 
 from koder_agent.core import interactive
-from koder_agent.core.queued_input import QueuedInputManager
 
 _MISSING = object()
 
@@ -278,7 +277,8 @@ async def _submit_prompt(*chunks: str, columns: int = 80) -> str:
 async def test_shift_enter_inserts_newline_and_plain_enter_submits() -> None:
     result = await _submit_prompt(" first line", "\x1b[13;2u", "second line  \r")
 
-    assert result == "first line\nsecond line"
+    # The terminal host submits the exact draft text, surrounding spaces included.
+    assert result == " first line\nsecond line  "
 
 
 @pytest.mark.asyncio
@@ -305,29 +305,14 @@ async def test_existing_newline_fallback_keys_still_work(newline_sequence: str) 
 
 
 @pytest.mark.asyncio
-async def test_shift_enter_preserves_newline_in_streaming_queued_input() -> None:
-    prompt = interactive.InteractivePrompt(commands={})
-    manager = QueuedInputManager()
-    stop_event = asyncio.Event()
+async def test_shift_enter_preserves_newline_in_streaming_queued_input(monkeypatch) -> None:
+    from tests.ui.test_host import capture_stream, claim_all_attached, mounted_terminal, until
 
-    with create_pipe_input() as pipe_input:
-        with create_app_session(input=pipe_input, output=DummyOutput()):
-            task = asyncio.create_task(
-                prompt._run_input_app(queue_manager=manager, stop_event=stop_event)
-            )
-            try:
-                await asyncio.sleep(0)
-                pipe_input.send_text("queued first")
-                pipe_input.send_text("\x1b[27;2;13~")
-                pipe_input.send_text("queued second\r")
-
-                for _ in range(100):
-                    if manager.has_pending():
-                        break
-                    await asyncio.sleep(0.01)
-                assert manager.has_pending()
-            finally:
-                stop_event.set()
-                await asyncio.wait_for(task, timeout=2)
-
-    assert manager.drain_for_tool_result() == ["queued first\nqueued second"]
+    monkeypatch.setenv("TERM", "xterm-256color")
+    async with mounted_terminal() as (prompt, _host, queue, pipe, _output):
+        async with capture_stream(prompt, queue):
+            pipe.send_text("queued first")
+            pipe.send_text("\x1b[27;2;13~")
+            pipe.send_text("queued second\r")
+            await until(queue.has_pending)
+            assert claim_all_attached(queue) == ["queued first\nqueued second"]

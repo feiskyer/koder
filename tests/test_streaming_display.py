@@ -553,3 +553,61 @@ def test_todo_list_formatter_uses_plan_markers():
     )
 
     assert output == "Updated Plan\n  └ ✔ done\n    □ active\n    □ later"
+
+
+# =============================================================================
+# Logic failures returned as tool text (D6)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("tool", "output"),
+    [
+        ("edit_file", "File has not been read yet. Read it first before editing it."),
+        ("edit_file", "File was only partially read. Read the full file before editing."),
+        ("edit_file", "String not found in file.\nString: line 3"),
+        (
+            "edit_file",
+            "Found 2 matches of the string to replace, but replace_all is false. "
+            "To replace all occurrences, set replace_all to true.\nString: x",
+        ),
+        ("edit_file", "No changes to make: old_string and new_string are the same."),
+        ("edit_file", "No changes were applied."),
+        ("edit_file", "Cannot create new file — file already exists with content."),
+        ("edit_file", "Either (old_string + new_string) or diff must be provided."),
+        ("edit_file", "Refusing to write through a symlink: a.txt"),
+        ("write_file", "File has not been read yet. Read it first before writing to it."),
+        ("write_file", "Error writing file: disk full"),
+        ("append_file", "File has not been read yet. Read it first before appending to it."),
+        ("append_file", "Refusing to append through a symlink: a.txt"),
+        ("list_directory", "Path does not exist"),
+        ("list_directory", "Path is not a directory"),
+        ("glob_search", "Glob search error: bad pattern"),
+        ("glob_search", "Path does not exist: /nope"),
+        ("grep_search", "Grep search error: Search timed out after 30 seconds"),
+        ("read_file", "An error occurred while running the tool. Please try again. Error: boom"),
+        ("custom_tool", "An error occurred while parsing tool arguments. Please try again."),
+    ],
+)
+def test_is_error_output_detects_known_logic_failures(display_manager, tool, output):
+    assert display_manager._is_error_output(output, tool) is True
+
+
+@pytest.mark.parametrize(
+    ("tool", "output"),
+    [
+        (
+            "edit_file",
+            "Successfully edited a.py\n---DIFF---\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n"
+            '-raise ValueError("Error: not found")\n+pass',
+        ),
+        ("write_file", "Created a.py (10 bytes)\n---DIFF---\n+print('Traceback')"),
+        ("append_file", "Appended 3 bytes to a.log\n---DIFF---\n+Error: sample"),
+        ("grep_search", "src/a.py:3:    raise KeyError('not found')"),
+        ("grep_search", "No matches found"),
+        ("glob_search", "[FILE] error_not_found.py (20 bytes)"),
+        ("list_directory", "[FILE] Error: odd name.txt"),
+    ],
+)
+def test_is_error_output_does_not_flag_successful_content(display_manager, tool, output):
+    assert display_manager._is_error_output(output, tool) is False

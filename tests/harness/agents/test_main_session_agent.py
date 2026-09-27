@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from koder_agent.harness import session_flow
 from koder_agent.tools.todo import TodoRuntimeIdentity, TodoStore
+from tests.harness.test_session_flow_stdin import _FakeInteractivePrompt
 
 
 class _FakeSchedulerSession:
@@ -55,6 +56,7 @@ class _FakeScheduler:
         )
         self._title_generation_task = None
         self._mcp_servers = []
+        self.queued_input = None
         self.cleanup_calls = 0
         _FakeScheduler.last_agent = agent_definition
         _FakeScheduler.instances.append(self)
@@ -66,7 +68,7 @@ class _FakeScheduler:
         self.cleanup_calls += 1
 
 
-def _patch_runtime(monkeypatch):
+def _patch_runtime(monkeypatch, *, interactive=False):
     fake_config = SimpleNamespace(cli=SimpleNamespace(stream=False, session=None))
     fake_manager = SimpleNamespace(get_effective_value=lambda _value, _default: None)
 
@@ -76,6 +78,10 @@ def _patch_runtime(monkeypatch):
     monkeypatch.setattr("koder_agent.utils.setup_openai_client", lambda: None)
     monkeypatch.setattr("koder_agent.core.scheduler.AgentScheduler", _FakeScheduler)
     monkeypatch.setattr("koder_agent.harness.session_flow._read_piped_stdin", lambda: None)
+    if interactive:
+        monkeypatch.setattr(session_flow.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(session_flow.sys.stdout, "isatty", lambda: True)
+        monkeypatch.setenv("TERM", "xterm-256color")
     _FakeScheduler.instances = []
 
 
@@ -254,7 +260,7 @@ def test_failed_startup_resume_does_not_rewrite_saved_cwd(monkeypatch, tmp_path)
 
 
 def test_session_switch_restores_agent_and_reuses_store_by_session_and_agent(monkeypatch, tmp_path):
-    _patch_runtime(monkeypatch)
+    _patch_runtime(monkeypatch, interactive=True)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
@@ -283,7 +289,7 @@ def test_session_switch_restores_agent_and_reuses_store_by_session_and_agent(mon
         async def record_session_agent(session_id: str, agent_name: str) -> None:
             recorded_agents[session_id] = agent_name
 
-    class _Prompt:
+    class _Prompt(_FakeInteractivePrompt):
         status_line = None
         inputs = iter(
             [
@@ -359,7 +365,7 @@ def test_session_switch_restores_agent_and_reuses_store_by_session_and_agent(mon
 def test_session_switch_loads_target_project_agent_before_replacing_scheduler(
     monkeypatch, tmp_path
 ):
-    _patch_runtime(monkeypatch)
+    _patch_runtime(monkeypatch, interactive=True)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     current_project = tmp_path / "current"
     target_project = tmp_path / "target"
@@ -401,7 +407,7 @@ def test_session_switch_loads_target_project_agent_before_replacing_scheduler(
         async def record_session_agent(session_id: str, agent_name: str) -> None:
             recorded_agents[session_id] = agent_name
 
-    class _Prompt:
+    class _Prompt(_FakeInteractivePrompt):
         status_line = None
         inputs = iter(["/switch target-session", "exit"])
 
@@ -456,7 +462,7 @@ def test_session_switch_loads_target_project_agent_before_replacing_scheduler(
 
 
 def test_session_switch_missing_target_agent_keeps_original_scheduler(monkeypatch, tmp_path):
-    _patch_runtime(monkeypatch)
+    _patch_runtime(monkeypatch, interactive=True)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     current_project = tmp_path / "current"
     target_project = tmp_path / "target"
@@ -494,7 +500,7 @@ def test_session_switch_missing_target_agent_keeps_original_scheduler(monkeypatc
         async def record_session_agent(session_id: str, agent_name: str) -> None:
             recorded_agents[session_id] = agent_name
 
-    class _Prompt:
+    class _Prompt(_FakeInteractivePrompt):
         status_line = None
         inputs = iter(["/switch target-session", "exit"])
 

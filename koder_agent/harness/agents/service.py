@@ -13,6 +13,7 @@ import threading
 import uuid
 from collections.abc import Coroutine
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,21 +77,50 @@ AgentRunExecutor = Callable[..., Awaitable[str]]
 
 
 async def _deny_approver(tool_name, arguments, decision):
-    """Always-deny approver used for subagents.
+    """Always-deny approver used for subagents without a managed channel.
 
-    A subagent has no interactive terminal, so an approval-gated call must fail
-    CLOSED. Passing approver=None instead would hit enforce_tool_permission's
-    TTY-aware fallback, which fails OPEN in an interactive session. Returning
-    "deny" is the verdict enforce_tool_permission understands as a block.
+    Without the interactive TUI's host broker (headless ``-p``, non-TTY: D4)
+    nobody can answer a child's request, so an approval-gated
+    call must fail CLOSED. Passing approver=None instead would hit
+    enforce_tool_permission's TTY-aware fallback, which fails OPEN in an
+    interactive session. Returning "deny" is the verdict
+    enforce_tool_permission understands as a block. With a managed channel,
+    ``subagent_permission_scope`` routes to the main session instead (§13.3).
     """
     return "deny"
 
 
+# ``(label, agent id)`` of the background run executing in this context; set
+# by ``_run_background`` so its child scope is marked "background" (§13.3).
+_BACKGROUND_REQUESTER: ContextVar[tuple[str, str] | None] = ContextVar(
+    "koder_background_agent_requester", default=None
+)
+
+
+def _requester_identity(
+    agent_definition: AgentDefinition,
+    session_id: str,
+    display_identity: SubagentDisplayIdentity | None,
+) -> tuple[str, str, bool]:
+    """``(label, agent id, background)`` from the child's own spawn context."""
+    background = _BACKGROUND_REQUESTER.get()
+    if background is not None:
+        return background[0], background[1], True
+    if display_identity is not None:
+        return display_identity.label, display_identity.agent_id, False
+    return agent_definition.agent_type, session_id, False
+
+
 def _create_detached_task(coroutine: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
-    """Create a background task without retaining parent display routing."""
+    """Create background work without parent display, Session or human input."""
+
+    from koder_agent.ui.interactions import bind_input_port
 
     context = detached_display_context()
     context.run(set_agent_session, None)
+    # Mask only the copied context. The launching Host remains alive and its
+    # foreground work must retain the port; retiring that port here is wrong.
+    context.run(bind_input_port, None)
     return context.run(asyncio.create_task, coroutine)
 
 
@@ -303,7 +333,16 @@ async def _execute_agent_run(
 
         if todo_store.identity.session_id != session_id:
             raise ValueError("todo store session identity does not match subagent session")
-        perm_token = subagent_permission_scope(permission_service, deny_approver=_deny_approver)
+        requester_label, requester_id, background = _requester_identity(
+            agent_definition, session_id, display_identity
+        )
+        perm_token = subagent_permission_scope(
+            permission_service,
+            deny_approver=_deny_approver,
+            requester_label=requester_label,
+            requester_id=requester_id,
+            background=background,
+        )
         todo_token = set_todo_context(todo_store)
         perm_ctx = get_tool_permission_context()
         effective_service = perm_ctx.permission_service if perm_ctx else None
@@ -1058,10 +1097,15 @@ class AgentService:
                     if team_context is not None:
                         execute_kwargs["team_context"] = team_context
                     todo_token = set_todo_context(todo_store)
+                    label = agent_definition.agent_type
+                    if record.description and record.description != label:
+                        label = f"{label} · {record.description}"
+                    requester_token = _BACKGROUND_REQUESTER.set((label, agent_id))
                     try:
                         execute = _execute_agent_run if executor is None else executor
                         result = await execute(**execute_kwargs)
                     finally:
+                        _BACKGROUND_REQUESTER.reset(requester_token)
                         reset_todo_context(todo_token)
                     outputs.append(result)
                     self._acknowledge_messages(agent_id, record.execution_id)

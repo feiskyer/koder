@@ -292,10 +292,12 @@ def test_agent_tool_threads_active_permission_service(monkeypatch):
 
 
 def test_subagent_uses_deny_approver_not_fail_open_none(monkeypatch):
-    """Fix 3 (review finding 3): a subagent must be given an explicit always-DENY
+    """Fix 3 (review finding 3): without a managed approval channel (headless,
+    unmanaged broker: D4) a subagent must be given an explicit always-DENY
     approver, not approver=None. With None, enforce_tool_permission's TTY-aware
     fallback fails OPEN in an interactive session; an approval-gated call in a
-    subagent must instead be denied (a subagent cannot prompt)."""
+    subagent must instead be denied. Routing to the main session on the next
+    renderer is pinned in ``test_subagent_approval_routing.py``."""
     captured = {}
 
     async def fake_create_dev_agent(*a, **k):

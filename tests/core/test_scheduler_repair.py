@@ -551,3 +551,48 @@ async def test_cancelled_stream_settlement_then_atomic_repair_appends_marker_onc
     ]
     assert len(markers) == 1
     await scheduler.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_run_boundary_closes_journalled_call_of_killed_process(tmp_path):
+    """A call journalled by a process killed mid-tool is closed, never re-run."""
+    import subprocess
+
+    from koder_agent.core.scheduler import AgentScheduler
+    from koder_agent.core.session import EnhancedSQLiteSession
+    from koder_agent.core.tool_interruption import is_interrupted_tool_output
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    session = EnhancedSQLiteSession("killed-mid-tool", db_path=str(tmp_path / "k.db"))
+    try:
+        await session.add_items([{"role": "user", "content": "run the tool"}])
+        await session.record_tool_call_started(
+            "call_k", "run_shell", '{"command": "sh tool.sh"}', pid=dead.pid
+        )
+        with (
+            patch("koder_agent.core.scheduler.get_all_tools", return_value=[]),
+            patch("koder_agent.core.scheduler.get_display_hooks"),
+            patch("koder_agent.core.scheduler.EnhancedSQLiteSession", return_value=session),
+        ):
+            scheduler = AgentScheduler(session_id="killed-mid-tool")
+        scheduler.refresh_context_usage_from_session = AsyncMock()
+
+        # The live hooks journal through the scheduler's actual session.
+        assert scheduler.hooks._tool_call_journal == scheduler._journal_started_tool_call
+
+        await scheduler._repair_unreplayable_session_items()
+        await scheduler._repair_unreplayable_session_items()
+
+        items = await session.get_items()
+        assert [item.get("type") or item.get("role") for item in items] == [
+            "user",
+            "function_call",
+            "function_call_output",
+            "assistant",
+        ]
+        assert is_interrupted_tool_output(items[2]["output"])
+        assert "synthetic interruption marker" in items[3]["content"].lower()
+        assert replayable_session_items(items) == items
+    finally:
+        session.close()

@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -87,6 +88,10 @@ def main() -> None:
                         }
                     )
                 else:
+                    delay = request["params"].get("arguments", {}).get("delay")
+                    if isinstance(delay, (int, float)) and delay > 0:
+                        # A slow call: lets a tmux scenario steer at its boundary.
+                        time.sleep(min(float(delay), 30.0))
                     if request["params"].get("arguments", {}).get("channel"):
                         send(
                             {

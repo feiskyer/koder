@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.e2e.tmux_prompt import prompt_ready
+
 TEST_DIR = Path(__file__).resolve().parent
 TMUX = shutil.which("tmux")
 CHANNEL_PORT = 18787
@@ -60,7 +62,7 @@ def _wait_prompt(session: str, *, timeout: int = 25) -> str:
     deadline = time.time() + timeout
     while time.time() < deadline:
         output = _capture(session)
-        if "Koder" in output or "koder>" in output.lower() or "❯" in output:
+        if prompt_ready(output):
             return output
         time.sleep(0.5)
     return _capture(session)
@@ -150,9 +152,8 @@ def test_tmux_channels_startup(channel_mcp_json):
     )
 
     output = _wait_prompt(session, timeout=25)
-    has_prompt = "Koder" in output or "❯" in output
     has_error = "unrecognized arguments" in output or "error:" in output.lower()
-    assert has_prompt or not has_error, f"koder --channels startup failed: {output}"
+    assert prompt_ready(output) and not has_error, f"koder --channels startup failed: {output}"
 
 
 # ── Test: channel message arrives in session ─────────────────────────────
@@ -170,8 +171,7 @@ def test_tmux_channel_message_delivery(channel_mcp_json):
     )
 
     output = _wait_prompt(session, timeout=25)
-    if "Koder" not in output and "❯" not in output:
-        pytest.skip("koder session did not start in time")
+    assert prompt_ready(output), f"koder --channels startup failed: {output}"
 
     # Trigger MCP server initialization by sending a prompt
     # (MCP servers are lazily connected on first agent interaction)

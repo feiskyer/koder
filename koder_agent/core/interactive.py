@@ -1,17 +1,18 @@
 """Interactive prompt with slash command completion using prompt_toolkit."""
 
 import asyncio
-import io
+import os
+import string
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import contextmanager, suppress
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from prompt_toolkit import search as prompt_search
-from prompt_toolkit.application import Application, get_app
+from prompt_toolkit.application import Application, get_app, get_app_session
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion, merge_completers
-from prompt_toolkit.data_structures import Point
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import (
     Condition,
@@ -20,37 +21,85 @@ from prompt_toolkit.filters import (
     vi_insert_mode,
 )
 from prompt_toolkit.history import InMemoryHistory
-from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Layout
-from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, VSplit, Window
+from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.layout.processors import AppendAutoSuggestion, BeforeInput
-from prompt_toolkit.patch_stdout import patch_stdout
-from prompt_toolkit.shortcuts import confirm
+from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.utils import get_cwidth
-from prompt_toolkit.widgets import Frame, SearchToolbar
-from rich.console import Console
+from prompt_toolkit.widgets import SearchToolbar
 
 from ..config import get_config
-from ..harness.buddy import MIN_COLS_FOR_FULL_SPRITE, build_prompt_toolkit_text, get_companion
+from ..harness.buddy import build_prompt_toolkit_text, get_companion
 from ..harness.config.service import RuntimeConfigService
-from ..harness.tips import TipManager
 from ..harness.voice.service import VoiceDictationController, should_start_voice_shortcut
-from ..utils.client import get_model_name
+from ..ui.copy import PRESS_CTRL_C_AGAIN
 from ..utils.terminal_theme import get_adaptive_console, get_adaptive_prompt_style
-from .keybindings import KeybindingManager
-from .terminal_reflow import attach_prompt_resize_reflow, print_reflowable
+from .keybindings import (
+    EXIT_CONFIRM_SECONDS,
+    DoublePressGate,
+    KeybindingManager,
+    should_recall_history,
+)
 from .vim_mode import VimModeManager
 from .working_indicator import working_indicator
 
 if TYPE_CHECKING:
+    from ..ui.host import TerminalHost
+    from ..ui.selection import RendererSelection
     from .file_index import ProjectFileIndex
     from .queued_input import QueuedInputManager
     from .usage_tracker import UsageTracker
 
 console = get_adaptive_console()
+
+
+@contextmanager
+def _render_failures_exit(app: Application):
+    """Turn a failed repaint into the application's own failure.
+
+    prompt_toolkit's default loop handler prints the traceback and opens a
+    nested "Press ENTER to continue..." prompt. A repaint that raised once
+    raises on every frame, so the owner then fails while that nested prompt
+    still holds raw mode and bracketed paste: the process exits with a broken
+    terminal. Exiting the application instead runs its normal teardown, so
+    the renderer failure reaches the owner as a concise error. Every other
+    loop exception keeps prompt_toolkit's usual handling.
+    """
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    redraw = Application._redraw.__code__
+
+    def handle(event_loop, context) -> None:
+        error = context.get("exception")
+        frame = getattr(error, "__traceback__", None)
+        while frame is not None and frame.tb_frame.f_code is not redraw:
+            frame = frame.tb_next
+        if frame is None:
+            app._handle_exception(event_loop, context)
+            return
+        future = getattr(app, "future", None)
+        if future is not None and not future.done():
+            app.exit(exception=error)
+
+    loop.set_exception_handler(handle)
+    try:
+        yield
+    finally:
+        loop.set_exception_handler(previous)
+
+
+def get_model_name():
+    # Model/provider resolution belongs to the actual use boundary, not editor
+    # import. The wrapper also preserves the existing patchable public helper.
+    from ..utils.client import get_model_name as resolve_model
+
+    return resolve_model()
+
 
 MIN_COMPLETION_MENU_COLUMNS = 50
 MIN_COMPLETION_MENU_ROWS_WITH_STATUS = 12
@@ -65,15 +114,67 @@ MIN_STATUS_LINE_ROWS = 7
 INPUT_FRAME_ROWS = 3
 STATUS_LINE_HEIGHT = 1
 BOTTOM_PADDING_ROWS = 1
-FULL_BUDDY_HEIGHT = 11
-FULL_BUDDY_WIDTH = 38
 COMPACT_BUDDY_HEIGHT = 1
 VOICE_RECORDING_MESSAGE = "[voice] Recording... Press Space or Enter to stop."
 VOICE_TRANSCRIBING_MESSAGE = "[voice] Transcribing..."
+NEXT_PROMPT = "› "
+# Continuation rows line up under the text after the prompt (P2-17).
+CONTINUATION_PREFIX = " " * get_cwidth(NEXT_PROMPT)
+
+
+# Pseudo-keys that are events, not user key presses.
+_NON_KEYPRESS_KEYS = frozenset(
+    {
+        Keys.CPRResponse,
+        Keys.Vt100MouseEvent,
+        Keys.WindowsMouseEvent,
+        Keys.BracketedPaste,
+        Keys.SIGINT,
+        Keys.Ignore,
+        Keys.ScrollUp,
+        Keys.ScrollDown,
+    }
+)
+# Every key press that closes the `?` overlay. Printable characters are listed
+# explicitly because specific bindings (vim navigation, space) outrank Any.
+_OVERLAY_CLOSE_KEYS = (
+    *(key for key in Keys if key not in _NON_KEYPRESS_KEYS),
+    *(char for char in string.printable if char.isprintable()),
+)
+
+
+def composer_prompt_fragments(text: str) -> list[tuple[str, str]]:
+    """Next composer prompt; ``!`` shell drafts color it (P2-18)."""
+    from ..ui.theme import ptk_style
+
+    if text.startswith("!"):
+        return [(f"class:prompt-shell {ptk_style('warning')} bold".strip(), NEXT_PROMPT)]
+    return [("", NEXT_PROMPT)]
+
+
+def _reload_history_lines(buffer: Buffer) -> None:
+    """Make a long-lived buffer browse the history it was just given.
+
+    prompt_toolkit copies history into a buffer's working lines once per
+    ``reset()``. The next composer keeps one Buffer for the whole session, so
+    without this ↑ and Ctrl+R never see entries submitted after the first
+    paint (D3). Text, cursor, selection and the visible suggestion survive.
+    """
+    document, selection, suggestion = buffer.document, buffer.selection_state, buffer.suggestion
+    buffer.reset(document=document)
+    buffer.selection_state = selection
+    buffer.suggestion = suggestion
+    with suppress(Exception):
+        # Outside a running Application the next paint loads it instead.
+        buffer.load_history_if_not_yet_loaded()
 
 
 class _InputWindow(Window):
     """Wrapping input window that keeps boundary cursors on screen."""
+
+    # Width of the continuation prefix drawn before every row except the
+    # first row of the first logical line (0 = no prefix).
+    continuation_width = 0
 
     @staticmethod
     def _wrapped_line_metrics(
@@ -81,12 +182,14 @@ class _InputWindow(Window):
         width: int,
         lineno: int,
         cursor_column: int | None = None,
+        *,
+        continuation_width: int = 0,
     ) -> tuple[int | None, int]:
         """Return an optional cursor row and rendered rows for one logical line."""
         cursor_row: int | None = None
         row = 0
         column = 0
-        x = 0
+        x = continuation_width if lineno > 0 else 0
 
         for style, text, *_ in ui_content.get_line(lineno):
             if "[ZeroWidthEscape]" in style:
@@ -95,7 +198,7 @@ class _InputWindow(Window):
                 char_width = get_cwidth(char)
                 if x + char_width > width:
                     row += 1
-                    x = 0
+                    x = continuation_width
                 if cursor_column is not None and column == cursor_column:
                     cursor_row = row
                 column += 1
@@ -113,10 +216,10 @@ class _InputWindow(Window):
         if width <= 0 or height <= 0:
             return
 
-        # This input window uses BeforeInput for its prompt instead of a
-        # Window-level line prefix, so the transformed content contains every
-        # visible character needed to reproduce prompt_toolkit's copy loop.
-        if self.get_line_prefix is not None:
+        # The first-row prompt comes from BeforeInput, so the transformed
+        # content holds it; the only Window-level prefix allowed is the fixed
+        # continuation indent, which the metrics below account for.
+        if self.get_line_prefix is not None and not self.continuation_width:
             return
 
         cursor = ui_content.cursor_position
@@ -129,6 +232,7 @@ class _InputWindow(Window):
                     width,
                     lineno,
                     cursor.x if lineno == cursor.y else None,
+                    continuation_width=self.continuation_width,
                 )
             return metrics_cache[lineno]
 
@@ -200,14 +304,28 @@ class _InputWindow(Window):
         self.vertical_scroll = max(0, self.vertical_scroll)
 
 
-def _create_input_window(buffer_control: BufferControl) -> Window:
-    """Create the wrapping prompt input window with a bounded visible height."""
-    return _InputWindow(
+def _create_input_window(buffer_control: BufferControl, *, continuation_prefix: str = "") -> Window:
+    """Create the wrapping prompt input window with a bounded visible height.
+
+    ``continuation_prefix`` indents every row after the prompt row: later
+    logical lines and soft-wrapped rows alike.
+    """
+    get_line_prefix = None
+    if continuation_prefix:
+        indent = [("class:prompt-continuation", continuation_prefix)]
+
+        def get_line_prefix(lineno: int, wrap_count: int):
+            return [] if lineno == 0 and wrap_count == 0 else indent
+
+    window = _InputWindow(
         content=buffer_control,
         height=Dimension(min=1, max=MAX_INPUT_VISIBLE_LINES),
         wrap_lines=True,
         dont_extend_height=True,
+        get_line_prefix=get_line_prefix,
     )
+    window.continuation_width = get_cwidth(continuation_prefix)
+    return window
 
 
 def _register_shift_enter_sequences() -> bool:
@@ -287,33 +405,6 @@ def _get_completion_menu_max_rows(
         input_rows + (STATUS_LINE_HEIGHT if has_status_line else 0) + bottom_padding_rows
     )
     return min(MAX_COMPLETION_MENU_VISIBLE_ROWS, max(0, rows - reserved_rows))
-
-
-def _get_idle_prompt_spacer_height() -> Dimension:
-    """Return flexible live space above an idle prompt without fixed scrollback rows."""
-    return Dimension(weight=1)
-
-
-def _get_prompt_scroll_padding_rows(
-    *,
-    rows_below_cursor: int,
-    input_rows: int,
-    has_status_line: bool,
-    bottom_padding_rows: int,
-) -> int:
-    """Return only the extra rows needed to make room for prompt chrome."""
-    prompt_rows = input_rows + (STATUS_LINE_HEIGHT if has_status_line else 0) + bottom_padding_rows
-    return max(0, prompt_rows - max(0, rows_below_cursor))
-
-
-def _should_show_prompt_tip(
-    tip_text: str | None,
-    *,
-    queue_mode: bool,
-    has_pending_queue: bool,
-) -> bool:
-    """Return True when a pending tip belongs with the idle bottom prompt."""
-    return bool(tip_text) and not queue_mode and not has_pending_queue
 
 
 def _get_completion_menu_height(
@@ -412,112 +503,27 @@ class DynamicCompletionsMenu(CompletionsMenu):
             return Dimension.exact(0)
 
 
-class StreamingOutputController:
-    """Prompt-toolkit owned output pane for interactive streaming turns."""
-
-    def __init__(self) -> None:
-        # Empty until the first stream event; the working-indicator line above
-        # the input box carries the "esc to interrupt" affordance meanwhile.
-        self._text = ""
-        self._app: Application | None = None
-        self._final_content: Any = None
-        self._final_text: str | None = None
-        self._cancel_callback: Optional[Callable[[], None]] = None
-
-    def attach_app(self, app: Application) -> None:
-        self._app = app
-        app.invalidate()
-
-    def set_cancel_callback(self, callback: Optional[Callable[[], None]]) -> None:
-        """Register (or clear) the scheduler's turn-cancellation hook.
-
-        While the fixed-bottom input box is active, prompt_toolkit owns stdin,
-        so the raw-terminal ESC listener cannot run; the ESC keybinding routes
-        through this callback instead.
-        """
-        self._cancel_callback = callback
-
-    def request_cancel(self) -> bool:
-        """Dispatch a user cancellation (ESC) to the active streaming turn."""
-        callback = self._cancel_callback
-        if callback is None:
-            return False
-        callback()
-        return True
-
-    def set_message(self, text: str) -> None:
-        self._text = text
-        self._invalidate()
-
-    def update_output(self, renderable: Any) -> None:
-        self._text = self._render_to_text(renderable)
-        self._invalidate()
-
-    def set_final_content(self, renderable: Any) -> None:
-        self._final_content = renderable
-
-    def set_final_text(self, text: str) -> None:
-        self._final_text = text
-
-    def visible_fragments(self):
-        text = self._text
-        if text and not text.endswith("\n"):
-            text = f"{text}\n"
-        return [("class:stream-output", text)]
-
-    def line_count(self) -> int:
-        if not self._text:
-            return 1
-        return max(1, len(self._text.splitlines()))
-
-    def cursor_position(self) -> Point:
-        return Point(x=0, y=self.line_count() - 1)
-
-    def render_final(self) -> None:
-        if self._final_content is not None:
-            print()
-            print_reflowable(console, self._final_content)
-            print()
-        elif self._final_text:
-            print()
-            print_reflowable(console, self._final_text)
-            print()
-
-    def _invalidate(self) -> None:
-        if self._app is not None:
-            self._app.invalidate()
-
-    def _render_to_text(self, renderable: Any) -> str:
-        stream = io.StringIO()
-        render_console = Console(
-            file=stream,
-            force_terminal=False,
-            color_system=None,
-            width=self._terminal_width(),
-            soft_wrap=False,
-        )
-        render_console.print(renderable)
-        return stream.getvalue().rstrip()
-
-    def _terminal_width(self) -> int:
-        if self._app is not None:
-            try:
-                return max(20, self._app.output.get_size().columns)
-            except Exception:
-                pass
-        return 80
-
-
 class SlashCommandCompleter(Completer):
     """Custom completer for slash commands with descriptions."""
 
-    def __init__(self, commands: Dict[str, str], usage_tracker=None):
+    # Slash commands never run mid-turn: they queue and run when it ends.
+    RUNNING_HINT = "runs after this turn · "
+
+    def __init__(
+        self,
+        commands: Dict[str, str],
+        usage_tracker=None,
+        turn_running: Callable[[], bool] | None = None,
+    ):
         """Initialize with command name -> description mapping."""
         self.commands = commands
         self._usage_tracker = usage_tracker
+        self._turn_running = turn_running
 
     def get_completions(self, document: Document, complete_event: CompleteEvent):
         """Generate completions for slash commands."""
+        from koder_agent.harness.commands.next_view import menu_display
+
         text = document.text_before_cursor
 
         # Only show completions if we're at the start and typing a slash
@@ -526,6 +532,9 @@ class SlashCommandCompleter(Completer):
             search_text = text[1:] if text.startswith("/") else text
 
             items = list(self.commands.items())
+            hint = ""
+            if self._turn_running is not None and self._turn_running():
+                hint = self.RUNNING_HINT
 
             # Sort by recent usage when query is empty (just "/")
             if not search_text and self._usage_tracker is not None:
@@ -538,8 +547,9 @@ class SlashCommandCompleter(Completer):
                     yield Completion(
                         text=command,
                         start_position=-len(search_text),
-                        display=f"/{command}",
-                        display_meta=description,
+                        # Typed prefix in bold (§11.1 `/` menu).
+                        display=menu_display(command, search_text),
+                        display_meta=f"{hint}{description}" if hint else description,
                     )
 
 
@@ -567,12 +577,25 @@ class InteractivePrompt:
         """
         self.commands = commands
 
+        self.session_id = session_id
+        self._terminal_host: "TerminalHost | None" = None
+        self._renderer_selection: "RendererSelection | None" = None
+        self._terminal_lock = asyncio.Lock()
+        self._terminal_closing = False
+        self._terminal_close_task: asyncio.Task | None = None
+        self._session_drafts: dict[str, Any] = {}
+
         # Skill usage tracker for recently-used sorting
         from .skill_usage import SkillUsageTracker
 
         self.usage_tracker_skills = SkillUsageTracker()
 
-        slash_completer = SlashCommandCompleter(commands, usage_tracker=self.usage_tracker_skills)
+        slash_completer = SlashCommandCompleter(
+            commands,
+            usage_tracker=self.usage_tracker_skills,
+            turn_running=self._turn_running,
+        )
+        self.slash_completer = slash_completer
 
         self.at_completer = None
         completers: list[Completer] = [slash_completer]
@@ -588,7 +611,7 @@ class InteractivePrompt:
         # Shell completer for ! prefix
         from .shell_completer import ShellCompleter
 
-        completers.append(ShellCompleter())
+        completers.append(ShellCompleter(history_getter=lambda: self.history.get_strings()))
 
         self.completer = merge_completers(completers)
 
@@ -607,6 +630,11 @@ class InteractivePrompt:
         )
         self._last_space_pressed_at: Optional[float] = None
         self.history = InMemoryHistory()
+        # Large pastes shown as placeholders in the next composer (P2-16).
+        from ..ui.paste import PasteStore
+
+        self._paste_store = PasteStore()
+        self.shortcuts_open = False
         # Status line (optional)
         self.status_line = None
         if usage_tracker is not None:
@@ -625,15 +653,30 @@ class InteractivePrompt:
         # Keybinding manager
         self.keybinding_manager = KeybindingManager(config_path=koder_dir / "keybindings.json")
 
-        # Tip manager
-        self.tip_manager = TipManager()
-        self._pending_tip_text: str | None = None
-
-        # Response completion tracking for tips/notifications
+        # Response completion tracking for notifications
         self._last_response_start_time: Optional[float] = None
 
-    def _apply_keybinding_overrides(self, kb: KeyBindings) -> None:
-        """Apply user-configured keybinding overrides on top of defaults."""
+    def _turn_running(self) -> bool:
+        """True while the next renderer is running (or cancelling) a turn."""
+        host = self._terminal_host
+        if host is None:
+            return False
+        from ..ui.contracts import InputMode
+
+        return host.state.mode is not InputMode.IDLE
+
+    def _apply_keybinding_overrides(
+        self,
+        kb: KeyBindings,
+        *,
+        host: "TerminalHost",
+        submit_to_host: "Callable[[Application], None]",
+    ) -> None:
+        """Apply user-configured keybinding overrides on top of defaults.
+
+        ``submit_to_host`` is the next composer's own submit path; a custom
+        submit key must use it so paste placeholders expand exactly as Enter.
+        """
         from .keybindings import DEFAULT_KEYBINDINGS
 
         all_bindings = self.keybinding_manager.get_all_bindings()
@@ -652,13 +695,13 @@ class InteractivePrompt:
                 def _submit_override(event):
                     buf = event.app.current_buffer
                     if buf.text.strip():
-                        buf.validate_and_handle()
+                        submit_to_host(event.app)
 
             elif action == "cancel":
 
                 @kb.add(*key.split())
                 def _cancel_override(event):
-                    event.app.exit(exception=KeyboardInterrupt())
+                    host.request_exit()
 
             elif action == "exit":
 
@@ -666,32 +709,12 @@ class InteractivePrompt:
                 def _exit_override(event):
                     event.app.current_buffer.text = ""
 
-    def show_tip(self, context: dict | None = None) -> None:
-        """Show a contextual tip if available and not in cooldown.
-
-        Args:
-            context: Optional context dict for relevance checking (e.g., vim_mode, model).
-        """
-        tip = self.tip_manager.get_tip(context or {})
-        self._pending_tip_text = tip
-
     def mark_response_start(self) -> None:
         """Mark the start of an agent response for timing notifications."""
         self._last_response_start_time = time.monotonic()
 
-    def mark_response_complete(self, show_tip: bool = True, context: dict | None = None) -> None:
-        """Mark response completion, show tip, and notify if long-running.
-
-        Args:
-            show_tip: Whether to show a tip after the response.
-            context: Optional context for tip relevance.
-        """
-        # Show tip after response
-        if show_tip:
-            self.show_tip(context)
-        else:
-            self._pending_tip_text = None
-
+    def mark_response_complete(self) -> None:
+        """Mark response completion and notify if long-running."""
         # Send notification for long operations
         if self._last_response_start_time is not None:
             elapsed = time.monotonic() - self._last_response_start_time
@@ -705,6 +728,8 @@ class InteractivePrompt:
         self,
         user_input: str,
         assistant_output: str,
+        *,
+        result_kind: str = "assistant",
     ) -> str | None:
         """Generate the next empty-prompt ghost suggestion after a completed turn."""
 
@@ -713,8 +738,9 @@ class InteractivePrompt:
             prompt_suggestions_enabled,
         )
 
-        if not prompt_suggestions_enabled():
+        if result_kind not in {"assistant", "shell"} or not prompt_suggestions_enabled():
             self.auto_suggest.clear_speculative_suggestion()
+            self._refresh_live_suggestion()
             return None
 
         history = list(self.history.get_strings())
@@ -723,93 +749,186 @@ class InteractivePrompt:
             engine.suggest_next_prompt,
             user_input,
             assistant_output,
+            result_kind=result_kind,
         )
         if suggestion:
             self.auto_suggest.set_speculative_suggestion(suggestion)
         else:
             self.auto_suggest.clear_speculative_suggestion()
+        self._refresh_live_suggestion()
         return suggestion
 
-    async def get_input(self) -> str:
-        """Get user input with Rich panel display and prompt_toolkit completion."""
-        result = await self._run_input_app()
-        if result is None:
-            raise EOFError("Empty input received")
-        return result.strip()
-
-    @asynccontextmanager
-    async def capture_queued_input(self, queue_manager: "QueuedInputManager"):
-        """Keep a bottom input box alive while a response is streaming."""
-        stop_event = asyncio.Event()
-        stream_output = StreamingOutputController()
-        task = asyncio.create_task(
-            self._run_input_app(
-                queue_manager=queue_manager,
-                stop_event=stop_event,
-                stream_output=stream_output,
+    def _refresh_live_suggestion(self) -> None:
+        host = self._terminal_host
+        if host is not None and host.buffer is not None and not host.closed:
+            host.buffer.suggestion = self.auto_suggest.get_suggestion(
+                host.buffer, host.buffer.document
             )
-        )
-        try:
-            await asyncio.sleep(0)
-            yield stream_output
-        finally:
-            stop_event.set()
-            with suppress(asyncio.CancelledError, EOFError, KeyboardInterrupt):
-                await task
-            stream_output.render_final()
+            host.invalidate()
+
+    async def get_input(self) -> str:
+        """Read the next submission from the mounted terminal host."""
+        host = await self.start_terminal()
+        return await host.get_input()
+
+    def configure_renderer(self, selection: "RendererSelection") -> None:
+        self._renderer_selection = selection
+
+    async def start_terminal(
+        self, queue_manager: "QueuedInputManager | None" = None
+    ) -> "TerminalHost":
+        from ..ui.host import TerminalHost
+        from ..ui.selection import resolve_renderer
+
+        async with self._terminal_lock:
+            if self._terminal_closing:
+                raise EOFError("Terminal owner is closing")
+            host = self._terminal_host
+            banked_count = 0
+            if host is not None and (
+                host.state.owner.session_id != (self.session_id or "local")
+                or (
+                    queue_manager is not None
+                    and getattr(host, "queue_manager", None) is not queue_manager
+                )
+            ):
+                snapshot = getattr(host, "save_drafts_for_rotation", None)
+                if callable(snapshot) and not host.closed:
+                    banked = snapshot()
+                    self._session_drafts[host.state.owner.session_id] = banked
+                    # Queued work stays with the session it was typed in.
+                    banked_count = getattr(banked, "queued_count", 0)
+                await host.aclose()
+                host = None
+                self._terminal_host = None
+            if host is None:
+                host = TerminalHost(
+                    self,
+                    session_id=self.session_id,
+                    selection=self._renderer_selection or resolve_renderer(),
+                    queue_manager=queue_manager,
+                )
+                self._terminal_host = host
+                saved = self._session_drafts.pop(self.session_id or "local", None)
+                if saved is not None:
+                    host.restore_drafts(saved)
+                if banked_count:
+                    from ..ui.host import banked_queue_notice
+
+                    host.post_notice(banked_queue_notice(banked_count))
+            await host.start()
+            return host
+
+    async def show_result(self, text: str, *, kind: str) -> None:
+        from ..ui.adapters import SectionContent
+        from ..ui.contracts import SectionKind
+
+        if self._terminal_host is not None:
+            self._terminal_host.add_output(
+                SectionContent(SectionKind(kind), text), kind=SectionKind(kind), text=text
+            )
+            await self._terminal_host.flush()
+
+    async def aclose(self) -> None:
+        from ..utils.async_tasks import await_owned_task
+
+        self._terminal_closing = True
+        if self._terminal_close_task is None:
+            self._terminal_close_task = asyncio.create_task(self._close_terminal())
+        await await_owned_task(self._terminal_close_task)
+
+    async def _close_terminal(self) -> None:
+        async with self._terminal_lock:
+            host = self._terminal_host
+            if host is not None:
+                await host.aclose()
+            if self.status_line is not None:
+                close = getattr(self.status_line, "aclose", None)
+                if close is not None:
+                    await close()
 
     async def _run_input_app(
         self,
         *,
-        queue_manager: "QueuedInputManager | None" = None,
-        stop_event: asyncio.Event | None = None,
-        stream_output: StreamingOutputController | None = None,
+        queue_manager: "QueuedInputManager",
+        stop_event: asyncio.Event,
+        stream_output: Any,
+        host: "TerminalHost",
     ) -> str | None:
-        """Run the prompt application once, or continuously for queued input."""
+        """Run the host-owned composer application until the host stops it."""
         _register_shift_enter_sequences()
         voice_message_visible = False
-        queue_mode = queue_manager is not None
-        initial_text = "" if queue_mode else self._next_input_text
-        if not queue_mode:
-            self._next_input_text = ""
+        initial_text = self._next_input_text
+        self._next_input_text = ""
 
         # Create buffer
         buffer = Buffer(
-            completer=self.completer,
+            completer=host.completer,
             complete_while_typing=True,
-            read_only=Condition(lambda: self._voice_controller.is_busy),
+            read_only=Condition(lambda: self._voice_controller.is_busy or not host.accepting),
             auto_suggest=self.auto_suggest,
             history=self.history,
-            document=Document(initial_text, cursor_position=len(initial_text)),
+            document=(
+                host.initial_document
+                if host.initial_document is not None
+                else Document(initial_text, cursor_position=len(initial_text))
+            ),
         )
+        if host.initial_document is not None:
+            # Buffer(document=...) restores text/cursor, but PTK resets the
+            # selection separately. Preserve its type as well as its anchor.
+            buffer.selection_state = copy(host.initial_document.selection)
         initial_suggestion = self.auto_suggest.get_suggestion(buffer, buffer.document)
         if initial_suggestion is not None:
             buffer.suggestion = initial_suggestion
 
+        paste_store = self._paste_store
+        recall: dict[str, str | None] = {"text": None}
+        exit_gate = DoublePressGate(EXIT_CONFIRM_SECONDS)
+
+        def composer_idle() -> bool:
+            """Main composer focused with no interaction, details or search."""
+            return (
+                host.state.interaction is None
+                and not host.state.details_open
+                and not host.interaction_details_open
+                and get_app().current_buffer is buffer
+            )
+
+        def submit_to_host(app: Application) -> None:
+            current = app.current_buffer
+            folded = buffer.document
+            expanded = paste_store.expand(folded.text) if current is buffer else folded.text
+            if expanded != folded.text:
+                # The placeholder is presentation only: submit the exact paste.
+                buffer.set_document(Document(expanded, len(expanded)), bypass_readonly=True)
+            history_size = len(self.history.get_strings())
+            host.submit(current)
+            if expanded != folded.text and buffer.text == expanded:
+                buffer.set_document(folded, bypass_readonly=True)  # not accepted
+            if len(self.history.get_strings()) != history_size:
+                recall["text"] = None
+                _reload_history_lines(buffer)
+
         def submit_buffer(app: Application) -> None:
             """Record and submit the current prompt buffer."""
             nonlocal voice_message_visible
-            text = buffer.text
-            if queue_manager is not None:
-                approval_submitted = queue_manager.approval_broker.submit(text)
-                if not approval_submitted and text.strip():
-                    self.auto_suggest.record_input(text)
-                    self.history.append_string(text)
-                    queue_manager.enqueue(text)
-                self._pending_tip_text = None
-                buffer.set_document(Document(""), bypass_readonly=True)
-                voice_message_visible = False
-                app.invalidate()
-                return
-            self.auto_suggest.record_input(text)
-            self.history.append_string(text)
-            self._pending_tip_text = None
-            app.exit(result=text)
+            submit_to_host(app)
+            voice_message_visible = False
+
+        def accepted_search_match() -> None:
+            """An accepted match reads like a recalled entry, cursor at end."""
+            buffer.cursor_position = len(buffer.text)
+            recall["text"] = buffer.text
 
         def submit_search_match(app: Application) -> None:
-            """Accept and submit the active history-search match."""
+            """Accept the active history-search match.
+
+            This only fills the composer, so the match can be reviewed or
+            edited before sending (§11.4).
+            """
             prompt_search.accept_search()
-            submit_buffer(app)
+            accepted_search_match()
 
         def submit_search_buffer(_search_buffer: Buffer) -> bool:
             """Submit the active history-search match from the search buffer."""
@@ -827,20 +946,30 @@ class InteractivePrompt:
         # Key bindings are attached both to the input control and the app so
         # prompt-editing keys can override BufferControl defaults.
         kb = KeyBindings()
-        self._apply_keybinding_overrides(kb)
+        self._apply_keybinding_overrides(kb, host=host, submit_to_host=submit_to_host)
 
-        if stream_output is not None:
-            # While streaming, prompt_toolkit owns stdin, so the raw-terminal
-            # ESC listener in the scheduler cannot see key presses. Route a
-            # standalone ESC through the streaming controller to cancel the
-            # in-flight turn. Non-eager so escape-prefixed sequences (arrow
-            # keys, Alt+Enter) keep working; excluded in vi insert mode so ESC
-            # still exits to normal mode first (press ESC again to cancel).
-            @kb.add("escape", filter=~is_searching & ~vi_insert_mode)
-            def cancel_streaming_turn(event):
-                stream_output.request_cancel()
+        # Inside an approval/question, Esc answers the interaction at once,
+        # even in vim insert mode (no detour to normal mode).
+        @kb.add(
+            "escape",
+            filter=~is_searching & Condition(lambda: host.state.interaction is not None),
+        )
+        def cancel_interaction(event):
+            host.request_cancel()
 
-        # Create buffer control with "> " prefix and ghost text
+        # Non-eager so escape-prefixed sequences (arrow keys, Alt+Enter) keep
+        # working; excluded in vi insert mode so ESC still exits to normal mode
+        # first (press ESC again to cancel).
+        @kb.add("escape", filter=~is_searching & ~vi_insert_mode)
+        def cancel_streaming_turn(event):
+            if event.app.current_buffer.complete_state:
+                event.app.current_buffer.cancel_completion()
+                return
+            # Esc interrupts AND sends pending steer messages (§13.1, D1);
+            # Ctrl+C interrupts and keeps them.
+            host.request_cancel(send_steer=True)
+
+        # Create buffer control with the composer prompt and ghost text
         search_toolbar = SearchToolbar(search_buffer=Buffer(accept_handler=submit_search_buffer))
         search_toolbar.control.key_bindings = search_key_bindings
         buffer_control = BufferControl(
@@ -848,40 +977,37 @@ class InteractivePrompt:
             search_buffer_control=search_toolbar.control,
             key_bindings=kb,
             input_processors=[
-                BeforeInput("> "),
+                BeforeInput(lambda: composer_prompt_fragments(buffer.text)),
                 AppendAutoSuggestion(),
             ],
             preview_search=True,
         )
 
         # Create input window with dynamic height
-        input_window = _create_input_window(buffer_control)
+        input_window = _create_input_window(buffer_control, continuation_prefix=CONTINUATION_PREFIX)
 
-        # Create simple frame without heavy styling
-        framed_input = Frame(
-            body=input_window,
-            title="⚡ Koder",
+        response_buffer = Buffer()
+        answer_escape_kb = KeyBindings()
+
+        @answer_escape_kb.add("escape", eager=True)
+        def cancel_answer(event):
+            # A pending answer is cancelled at once, also in vi insert mode,
+            # instead of first switching the field to normal mode.
+            host.request_cancel()
+
+        response_control = BufferControl(
+            buffer=response_buffer,
+            key_bindings=merge_key_bindings([kb, answer_escape_kb]),
+            input_processors=[BeforeInput("answer › ")],
         )
-
-        def _runtime_config():
-            return self._config_service.load()
+        response_window = _create_input_window(response_control)
 
         def _buddy_visible() -> bool:
-            config = _runtime_config()
+            config = host.chrome_config
             return get_companion(config) is not None and not config.harness.companion_muted
 
-        def _buddy_is_full() -> bool:
-            return _buddy_visible() and _get_terminal_size()[0] >= MIN_COLS_FOR_FULL_SPRITE
-
-        def _buddy_is_compact() -> bool:
-            return _buddy_visible() and _get_terminal_size()[0] < MIN_COLS_FOR_FULL_SPRITE
-
         def _input_reserved_rows() -> int:
-            if _buddy_is_full():
-                return max(INPUT_FRAME_ROWS, FULL_BUDDY_HEIGHT)
-            if _buddy_is_compact():
-                return INPUT_FRAME_ROWS + COMPACT_BUDDY_HEIGHT
-            return INPUT_FRAME_ROWS
+            return min(MAX_INPUT_VISIBLE_LINES, max(1, buffer.document.line_count))
 
         def _bottom_padding_rows() -> int:
             return (
@@ -890,29 +1016,19 @@ class InteractivePrompt:
                 else 0
             )
 
-        buddy_control = FormattedTextControl(
-            lambda: build_prompt_toolkit_text(
-                _runtime_config(),
-                columns=_get_terminal_size()[0],
-                show_reaction=True,
-            )
-        )
-        buddy_full_window = Window(
-            content=buddy_control,
-            width=Dimension.exact(FULL_BUDDY_WIDTH),
-            height=Dimension.exact(FULL_BUDDY_HEIGHT),
-            dont_extend_width=True,
-            dont_extend_height=True,
-        )
         buddy_compact_window = Window(
-            content=buddy_control,
+            content=FormattedTextControl(
+                lambda: build_prompt_toolkit_text(
+                    host.chrome_config,
+                    columns=_get_terminal_size()[0],
+                    show_reaction=True,
+                )
+            ),
             height=Dimension.exact(COMPACT_BUDDY_HEIGHT),
             dont_extend_height=True,
         )
 
         def _queued_lines_text():
-            if queue_manager is None:
-                return []
             lines = queue_manager.visible_lines()
             fragments = []
             for index, line in enumerate(lines):
@@ -926,35 +1042,62 @@ class InteractivePrompt:
         )
 
         def _approval_prompt_text():
-            if queue_manager is None:
+            interaction = host.state.interaction
+            if interaction is None:
                 return []
-            prompt = queue_manager.approval_broker.prompt
-            if not prompt:
-                return []
-            return [("class:approval-prompt", prompt.lstrip("\n"))]
+            if host.option_prompt is not None:
+                return host.option_fragments()
+            from ..ui.segments import sanitize_text
 
+            return [("class:approval-prompt", sanitize_text(interaction.prompt.lstrip("\n")))]
+
+        from ..ui.panels.approvals import option_key_bindings
+
+        # One control shows either the plain request text or, for structured
+        # requests, the focusable option list (§11.3).
+        approval_prompt_control = FormattedTextControl(
+            _approval_prompt_text,
+            focusable=Condition(lambda: host.option_prompt is not None),
+            key_bindings=option_key_bindings(host),
+            show_cursor=False,
+        )
         approval_prompt_window = Window(
-            content=FormattedTextControl(_approval_prompt_text),
+            content=approval_prompt_control,
+            height=lambda: (
+                Dimension.exact(host.option_block_height())
+                if host.option_prompt is not None
+                else Dimension(max=8)
+            ),
             dont_extend_height=True,
             wrap_lines=True,
         )
 
-        def _tip_line_text():
-            if not self._pending_tip_text:
-                return []
-            return [("class:tip-line", self._pending_tip_text)]
+        def _notice_line_text():
+            if host.notice:
+                from ..ui.segments import sanitize_text
 
-        tip_line_window = Window(
-            content=FormattedTextControl(_tip_line_text),
+                return [("class:tip-line", sanitize_text(host.notice))]
+            if host.presentation_degraded:
+                return [
+                    (
+                        "class:tip-line",
+                        "Display fallback: literal content · execution outcome unchanged",
+                    )
+                ]
+            return []
+
+        notice_line_window = Window(
+            content=FormattedTextControl(_notice_line_text),
             height=Dimension.exact(1),
             wrap_lines=False,
             dont_extend_height=True,
         )
 
         def _working_line_text():
-            if stream_output is None or not working_indicator.is_active:
+            if not working_indicator.is_active:
                 return []
-            head, detail = working_indicator.status_parts()
+            # Names Esc's interrupt-and-send when steer is pending (D1).
+            head, detail = working_indicator.status_parts(esc_label=host.interrupt_hint())
             return [
                 ("class:working-indicator", f"{head} "),
                 ("class:working-indicator-detail", detail),
@@ -971,21 +1114,21 @@ class InteractivePrompt:
             visible_height = 1
             if window.render_info is not None:
                 visible_height = max(1, window.render_info.window_height)
-            return max(0, stream_output.line_count() - visible_height) if stream_output else 0
+            return host.scroll_position(visible_height)
 
-        stream_output_window = None
-        if stream_output is not None:
-            stream_output_window = Window(
-                content=FormattedTextControl(
-                    stream_output.visible_fragments,
-                    show_cursor=False,
-                    get_cursor_position=stream_output.cursor_position,
-                ),
-                height=Dimension(weight=1, min=1),
-                wrap_lines=False,
-                get_vertical_scroll=_stream_output_scroll,
-                always_hide_cursor=True,
-            )
+        stream_control = FormattedTextControl(
+            stream_output.visible_fragments,
+            show_cursor=False,
+            get_cursor_position=stream_output.cursor_position,
+            focusable=True,
+        )
+        stream_output_window = Window(
+            content=stream_control,
+            height=lambda: Dimension(min=1, max=host.live_height(), preferred=host.live_height()),
+            wrap_lines=False,
+            get_vertical_scroll=_stream_output_scroll,
+            always_hide_cursor=True,
+        )
 
         @kb.add("right", eager=True)
         @kb.add("escape", "[", "C", eager=True)
@@ -1023,14 +1166,21 @@ class InteractivePrompt:
         @kb.add("c-m", filter=is_searching, eager=True)
         @kb.add("c-j", filter=is_searching, eager=True)
         def accept_history_search_and_submit(event):
-            """Accept the current search match and execute it immediately."""
+            """Accept the current search match into the composer."""
             submit_search_match(event.app)
 
         @kb.add("tab", filter=is_searching, eager=True)
         @kb.add("escape", filter=is_searching, eager=True)
         def accept_history_search(event):
-            """Accept the current search match and continue editing."""
+            """Tab accepts the current search match and continues editing.
+
+            Esc cancels instead and restores the original draft.
+            """
+            if event.key_sequence[0].key == Keys.Escape:
+                prompt_search.stop_search()
+                return
             prompt_search.accept_search()
+            accepted_search_match()
 
         @kb.add("c-c", filter=is_searching, eager=True)
         def cancel_history_search(event):
@@ -1039,6 +1189,9 @@ class InteractivePrompt:
 
         @kb.add("enter", eager=True)
         def accept_input(event):
+            if host.state.interaction is not None or host.state.details_open:
+                host.submit(event.app.current_buffer)
+                return
             if self._voice_controller.is_recording:
                 event.app.create_background_task(stop_voice(event.app))
                 return
@@ -1064,27 +1217,163 @@ class InteractivePrompt:
             # Insert a newline for multi-line input
             event.app.current_buffer.insert_text("\n")
 
+        notice_before_exit_prompt = {"text": ""}
+
+        def disarm_exit_notice() -> None:
+            exit_gate.reset()
+            if host.notice == PRESS_CTRL_C_AGAIN:
+                host.notice = notice_before_exit_prompt["text"]
+                host.invalidate()
+
+        def clear_draft_to_history() -> None:
+            """Ctrl+C on a draft: keep it recallable with ↑, then clear."""
+            text = paste_store.expand(buffer.text)
+            if text.strip():
+                self.history.append_string(text)
+            buffer.set_document(Document(""), bypass_readonly=True)
+            recall["text"] = None
+            _reload_history_lines(buffer)
+            host.restore_vi_insert_for_empty_draft()
+
         @kb.add("c-c")
         def cancel_input(event):
+            """Ctrl+C ladder (§11.4): popup → running turn → draft → exit."""
             nonlocal voice_message_visible
+            current = event.app.current_buffer
+            if (
+                host.state.interaction is not None
+                or host.state.details_open
+                or host.interaction_details_open
+            ):
+                # A foreground child's approval: deny and interrupt its parent.
+                host.request_cancel(interrupt_owner=True)
+                return
             if self._voice_controller.is_busy:
                 self._voice_controller.cancel()
-                _set_voice_notice(event.app, None)
-                _set_buffer_text(event.app, _voice_prompt_text("cancelled"), from_voice=True)
+                host.cancel_voice()
                 return
-            event.app.exit(exception=KeyboardInterrupt())
+            if current.complete_state is not None and current.complete_state.completions:
+                current.cancel_completion()
+                return
+            if host.initialization_failed:
+                # Nothing can run in this session; the notice offers exit.
+                host.request_exit()
+                return
+            if host.request_cancel():
+                exit_gate.reset()
+                return
+            if buffer.text:
+                disarm_exit_notice()
+                clear_draft_to_history()
+                voice_message_visible = False
+                return
+            if exit_gate.press():
+                host.request_exit()
+                return
+            if host.notice != PRESS_CTRL_C_AGAIN:
+                notice_before_exit_prompt["text"] = host.notice
+            host.notice = PRESS_CTRL_C_AGAIN
+            host.invalidate()
+            asyncio.get_running_loop().call_later(EXIT_CONFIRM_SECONDS, disarm_exit_notice)
+
+        def delete_forward(b: Buffer) -> None:
+            """Delete the character, or whole paste placeholder, after the cursor."""
+            span = paste_store.token_starting_at(b.text, b.cursor_position) if b is buffer else None
+            if span is not None:
+                b.cursor_position = span[0]
+                b.delete(span[1] - span[0])
+            else:
+                b.delete()
 
         @kb.add("c-d")
         def clear_input(event):
-            # Clear the input content
-            event.app.current_buffer.text = ""
             nonlocal voice_message_visible
+            current = event.app.current_buffer
+            if host.state.interaction is not None and not current.text:
+                host.request_cancel()
+                return
+            if current is buffer:
+                # EOF on an empty draft; otherwise delete forward (§11.4).
+                if not buffer.text:
+                    host.request_exit()
+                else:
+                    delete_forward(buffer)
+                voice_message_visible = False
+                return
+            if host.state.details_open or host.interaction_details_open:
+                return
+            # Clear the input content
+            current.text = ""
             voice_message_visible = False
 
-        # Add Tab key for completion navigation
+        @kb.add("up", filter=~is_searching & Condition(composer_idle))
+        def history_up(event):
+            """↑: completion, else history per the Codex rule, else cursor up."""
+            b = event.current_buffer
+            if b.complete_state:
+                b.complete_previous(count=event.arg)
+                return
+            document = b.document
+            if should_recall_history(
+                b.text,
+                cursor_row=document.cursor_position_row,
+                line_count=document.line_count,
+                recalled=recall["text"],
+                direction="up",
+            ):
+                b.history_backward(count=event.arg)
+                if b.text:
+                    recall["text"] = b.text
+            else:
+                b.cursor_up(count=event.arg)
+
+        @kb.add("down", filter=~is_searching & Condition(composer_idle))
+        def history_down(event):
+            """↓: completion, else newer history per the Codex rule, else cursor down."""
+            b = event.current_buffer
+            if b.complete_state:
+                b.complete_next(count=event.arg)
+                return
+            document = b.document
+            if recall["text"] is not None and should_recall_history(
+                b.text,
+                cursor_row=document.cursor_position_row,
+                line_count=document.line_count,
+                recalled=recall["text"],
+                direction="down",
+            ):
+                b.history_forward(count=event.arg)
+                recall["text"] = b.text or None
+            else:
+                b.cursor_down(count=event.arg)
+
+        @kb.add(Keys.BracketedPaste, filter=Condition(composer_idle))
+        def paste_into_composer(event):
+            """Fold a large paste into one placeholder; small pastes insert as-is."""
+            from ..ui.paste import normalize_paste, should_fold
+
+            data = normalize_paste(event.data)
+            event.current_buffer.insert_text(paste_store.fold(data) if should_fold(data) else data)
+
+        @kb.add(
+            "?",
+            filter=Condition(
+                lambda: composer_idle() and not buffer.text and not self._voice_controller.is_busy
+            ),
+        )
+        def open_shortcuts(event):
+            self.shortcuts_open = True
+            host.invalidate()
+
         @kb.add(" ")
         def handle_space(event):
             nonlocal voice_message_visible
+            if event.app.current_buffer is not buffer:
+                if host.state.details_open or host.interaction_details_open:
+                    host.scroll_details(8)
+                else:
+                    event.app.current_buffer.insert_text(" ")
+                return
             if self._voice_controller.is_recording:
                 event.app.create_background_task(stop_voice(event.app))
                 return
@@ -1092,12 +1381,13 @@ class InteractivePrompt:
                 return
 
             now = time.monotonic()
+            voice_enabled = bool(host.chrome_config.voice.enabled) and not host.initializing
             if should_start_voice_shortcut(
                 buffer_text=buffer.text,
                 cursor_position=buffer.cursor_position,
                 last_space_at=self._last_space_pressed_at,
                 now=now,
-                enabled=self._voice_controller.is_enabled(),
+                enabled=voice_enabled,
                 busy=self._voice_controller.is_busy,
             ):
                 buffer.set_document(Document(""), bypass_readonly=True)
@@ -1107,11 +1397,7 @@ class InteractivePrompt:
 
             event.app.current_buffer.insert_text(" ")
             voice_message_visible = False
-            if (
-                self._voice_controller.is_enabled()
-                and buffer.text == " "
-                and buffer.cursor_position == 1
-            ):
+            if voice_enabled and buffer.text == " " and buffer.cursor_position == 1:
                 self._last_space_pressed_at = now
             else:
                 self._last_space_pressed_at = None
@@ -1177,8 +1463,13 @@ class InteractivePrompt:
             nonlocal voice_message_visible
             # Handle backspace and retrigger completion if needed
             b = event.app.current_buffer
-            # First perform the backspace
-            b.delete_before_cursor()
+            # First perform the backspace; a paste placeholder goes as a unit.
+            span = paste_store.token_ending_at(b.text, b.cursor_position) if b is buffer else None
+            if span is not None:
+                b.cursor_position = span[1]
+                b.delete_before_cursor(span[1] - span[0])
+            else:
+                b.delete_before_cursor()
             # Retrigger completion if still in a completable context
             b.cancel_completion()
             if _should_retrigger_completion(b):
@@ -1191,7 +1482,7 @@ class InteractivePrompt:
             # Handle delete key and retrigger completion if needed
             b = event.app.current_buffer
             # First perform the delete
-            b.delete()
+            delete_forward(b)
             # Retrigger completion if still in a completable context
             b.cancel_completion()
             if _should_retrigger_completion(b):
@@ -1213,110 +1504,195 @@ class InteractivePrompt:
                 and _should_show_status_line(rows=_get_terminal_size()[1])
             )
         )
-        show_completion_menu = Condition(
-            lambda: (
-                lambda size: _should_show_completion_menu(
-                    columns=size[0],
-                    rows=size[1],
-                    has_status_line=self.status_line is not None
-                    and _should_show_status_line(rows=size[1]),
-                )
-            )(_get_terminal_size())
-        )
 
-        # Create layout with completion menu and optional status line
-        components = []
-        if stream_output_window is not None:
-            components.append(stream_output_window)
-        else:
-            components.append(
-                Window(
-                    height=_get_idle_prompt_spacer_height(),
-                    dont_extend_height=False,
-                )
+        def _completion_visible() -> bool:
+            if host.state.interaction is not None or host.state.details_open:
+                return False
+            columns, rows = _get_terminal_size()
+            return _should_show_completion_menu(
+                columns=columns,
+                rows=rows,
+                has_status_line=self.status_line is not None
+                and _should_show_status_line(rows=rows),
             )
-        if stream_output is not None:
-            # Working indicator sits between the stream pane and the queued
-            # lines; refresh_interval re-evaluates the filter and text, so the
-            # animation ticks without explicit invalidation.
-            components.append(
-                ConditionalContainer(
-                    working_line_window,
-                    filter=Condition(lambda: working_indicator.is_active),
-                )
-            )
-        if queue_manager is not None:
-            components.append(
-                ConditionalContainer(
-                    queued_lines_window,
-                    filter=Condition(lambda: queue_manager.has_pending()),
-                )
-            )
-            components.append(
-                ConditionalContainer(
-                    approval_prompt_window,
-                    filter=Condition(lambda: queue_manager.approval_broker.has_pending_request),
-                )
-            )
-        components.append(
-            ConditionalContainer(
-                tip_line_window,
-                filter=Condition(
-                    lambda: _should_show_prompt_tip(
-                        self._pending_tip_text,
-                        queue_mode=queue_manager is not None,
-                        has_pending_queue=(
-                            queue_manager.has_pending() if queue_manager is not None else False
-                        ),
-                    )
-                ),
-            )
-        )
-        components.extend(
-            [
-                ConditionalContainer(
-                    VSplit([framed_input, buddy_full_window], padding=1),
-                    filter=Condition(_buddy_is_full),
-                ),
-                ConditionalContainer(
-                    framed_input,
-                    filter=Condition(lambda: not _buddy_is_full()),
-                ),
-                ConditionalContainer(
-                    buddy_compact_window,
-                    filter=Condition(_buddy_is_compact),
-                ),
-                search_toolbar,
-                ConditionalContainer(
-                    DynamicCompletionsMenu(
-                        scroll_offset=1,
-                        max_visible_rows_getter=lambda: _get_completion_menu_max_rows(
-                            rows=_get_terminal_size()[1],
-                            has_status_line=self.status_line is not None
-                            and _should_show_status_line(rows=_get_terminal_size()[1]),
-                            input_rows=_input_reserved_rows(),
-                            bottom_padding_rows=_bottom_padding_rows(),
+
+        show_completion_menu = Condition(_completion_visible)
+
+        from ..ui.shortcuts import overlay_fragments
+
+        # The working indicator sits between the stream pane and queued lines.
+        layout = Layout(
+            HSplit(
+                [
+                    ConditionalContainer(
+                        stream_output_window, filter=Condition(host.has_live_content)
+                    ),
+                    ConditionalContainer(
+                        working_line_window,
+                        filter=Condition(lambda: working_indicator.is_active),
+                    ),
+                    ConditionalContainer(
+                        queued_lines_window,
+                        filter=Condition(lambda: queue_manager.has_pending()),
+                    ),
+                    ConditionalContainer(
+                        approval_prompt_window,
+                        filter=Condition(lambda: host.state.interaction is not None),
+                    ),
+                    ConditionalContainer(
+                        response_window,
+                        filter=Condition(
+                            lambda: (
+                                host.state.interaction is not None and host.option_prompt is None
+                            )
                         ),
                     ),
-                    filter=show_completion_menu,
-                ),
-            ]
-        )
-        if self.status_line:
-            components.append(
-                ConditionalContainer(self.status_line.create_window(), filter=show_status_line)
-            )
-        components.append(
-            ConditionalContainer(
-                Window(
-                    height=Dimension.exact(BOTTOM_PADDING_ROWS),
-                    dont_extend_height=True,
-                ),
-                filter=Condition(lambda: _should_show_bottom_padding(rows=_get_terminal_size()[1])),
-            )
+                    ConditionalContainer(
+                        notice_line_window,
+                        filter=Condition(lambda: bool(host.notice or host.presentation_degraded)),
+                    ),
+                    ConditionalContainer(
+                        Window(
+                            content=FormattedTextControl(
+                                # The composer and status rows stay below it.
+                                lambda: overlay_fragments(
+                                    _get_terminal_size()[0], max(4, _get_terminal_size()[1] - 3)
+                                )
+                            ),
+                            dont_extend_height=True,
+                            wrap_lines=False,
+                        ),
+                        filter=Condition(lambda: self.shortcuts_open),
+                    ),
+                    ConditionalContainer(
+                        input_window,
+                        filter=Condition(lambda: host.state.interaction is None),
+                    ),
+                    ConditionalContainer(buddy_compact_window, filter=Condition(_buddy_visible)),
+                    search_toolbar,
+                    ConditionalContainer(
+                        DynamicCompletionsMenu(
+                            scroll_offset=1,
+                            max_visible_rows_getter=lambda: _get_completion_menu_max_rows(
+                                rows=_get_terminal_size()[1],
+                                has_status_line=self.status_line is not None
+                                and _should_show_status_line(rows=_get_terminal_size()[1]),
+                                input_rows=_input_reserved_rows(),
+                                bottom_padding_rows=_bottom_padding_rows(),
+                            ),
+                        ),
+                        filter=show_completion_menu,
+                    ),
+                    ConditionalContainer(
+                        Window(
+                            content=FormattedTextControl(lambda: list(host.status_fragments)),
+                            height=1,
+                            dont_extend_height=True,
+                        ),
+                        filter=show_status_line,
+                    ),
+                    ConditionalContainer(
+                        Window(
+                            height=Dimension.exact(BOTTOM_PADDING_ROWS),
+                            dont_extend_height=True,
+                        ),
+                        filter=Condition(
+                            lambda: _should_show_bottom_padding(rows=_get_terminal_size()[1])
+                        ),
+                    ),
+                ]
+            ),
+            focused_element=buffer_control,
         )
 
-        layout = Layout(HSplit(components))
+        from ..ui.window import adapt_layout_windows
+
+        host.window_body_adapter_count = adapt_layout_windows(layout)
+
+        @kb.add("c-o")
+        def show_details(event):
+            host.toggle_details()
+
+        @kb.add("escape", "u")
+        def retrieve_restored(event):
+            host.retrieve_restored()
+
+        @kb.add("escape", "up")
+        def retrieve_queued(event):
+            host.retrieve_queued()
+
+        for key, delta in (("pageup", -8), ("pagedown", 8), ("up", -1), ("down", 1)):
+
+            def scroll_details(event, amount=delta):
+                host.scroll_details(amount)
+
+            kb.add(
+                key,
+                filter=Condition(lambda: host.state.details_open or host.interaction_details_open),
+            )(scroll_details)
+
+        # Details pager keys (§11.3). While the "/" query is being typed,
+        # printable keys are query text, so browse keys yield to it.
+        pager_searching = Condition(lambda: host.pager_visible() and host.pager.typing)
+        pager_browsing = Condition(lambda: host.pager_visible() and not host.pager.typing)
+
+        @kb.add("q", filter=pager_browsing)
+        def close_details(event):
+            host.toggle_details()
+
+        @kb.add("escape", filter=Condition(host.pager_visible), eager=True)
+        def escape_details(event):
+            host.details_escape()
+
+        for keys, action, args in (
+            (("g",), "home", ()),
+            (("home",), "home", ()),
+            (("G",), "end", ()),
+            (("end",), "end", ()),
+            (("pageup",), "page", (-1,)),
+            (("pagedown",), "page", (1,)),
+            ((" ",), "page", (1,)),
+            (("j",), "scroll", (1,)),
+            (("k",), "scroll", (-1,)),
+            (("{",), "jump_prompt", (-1,)),
+            (("}",), "jump_prompt", (1,)),
+            (("/",), "search_begin", ()),
+            (("n",), "search_next", (1,)),
+            (("N",), "search_next", (-1,)),
+        ):
+
+            def pager_key(event, action=action, args=args):
+                host.details_action(action, *args)
+
+            kb.add(*keys, filter=pager_browsing, eager=True)(pager_key)
+
+        def search_type(event):
+            host.details_action("search_type", event.data)
+
+        # ASCII keys are listed one by one so they outrank other single-key
+        # bindings; `Keys.Any` catches the remaining text.
+        for char in (char for char in string.printable if char.isprintable()):
+            kb.add(char, filter=pager_searching, eager=True)(search_type)
+        kb.add(Keys.Any, filter=pager_searching)(search_type)
+
+        @kb.add("backspace", filter=pager_searching, eager=True)
+        def search_backspace(event):
+            host.details_action("search_backspace")
+
+        @kb.add("enter", filter=pager_searching, eager=True)
+        def search_accept(event):
+            host.details_action("search_accept")
+
+        # The `?` overlay closes on any key, which is consumed. Registered
+        # last: among equally specific bindings the latest one wins, and keys
+        # are listed one by one because `Keys.Any` ranks below them.
+        def close_shortcuts(event):
+            self.shortcuts_open = False
+            host.invalidate()
+
+        shortcuts_visible = Condition(lambda: self.shortcuts_open)
+        for key in _OVERLAY_CLOSE_KEYS:
+            kb.add(key, filter=shortcuts_visible, eager=True)(close_shortcuts)
 
         def _set_buffer_text(app: Application, text: str, *, from_voice: bool) -> None:
             nonlocal voice_message_visible
@@ -1324,89 +1700,76 @@ class InteractivePrompt:
             voice_message_visible = from_voice
             app.invalidate()
 
-        def _set_voice_notice(app: Application, notice: Optional[str]) -> None:
-            if self.status_line:
-                self.status_line.set_notice(notice)
-            app.invalidate()
-
         async def start_voice(app: Application) -> None:
+            token = host.begin_voice()
             try:
                 await self._voice_controller.start_recording(
-                    on_status=lambda value: (
-                        _set_voice_notice(app, None),
-                        _set_buffer_text(
-                            app,
-                            _voice_prompt_text(value),
-                            from_voice=value in {"recording", "transcribing"},
-                        ),
+                    on_status=lambda value: host.voice_text(
+                        token, _voice_prompt_text(value), notice=True
                     )
                 )
             except Exception as exc:
-                _set_voice_notice(app, None)
-                _set_buffer_text(app, _voice_prompt_text("error", str(exc)), from_voice=True)
+                host.cancel_voice(_voice_prompt_text("error", str(exc)), token=token)
 
         async def stop_voice(app: Application) -> None:
+            token = host.voice_token
             try:
                 transcript = await self._voice_controller.stop_recording(
                     on_status=lambda value: (
-                        _set_voice_notice(app, None),
-                        (
-                            _set_buffer_text(
-                                app,
-                                _voice_prompt_text(value),
-                                from_voice=value in {"recording", "transcribing"},
-                            )
-                            if value
-                            else None
-                        ),
+                        host.voice_text(token, _voice_prompt_text(value), notice=True)
+                        if value
+                        else None
                     ),
-                    on_partial=lambda text: _set_buffer_text(app, text, from_voice=False),
+                    on_partial=lambda text: host.voice_text(token, text),
                 )
             except Exception as exc:
-                _set_voice_notice(app, None)
-                _set_buffer_text(app, _voice_prompt_text("error", str(exc)), from_voice=True)
+                host.cancel_voice(_voice_prompt_text("error", str(exc)), token=token)
                 return
-
-            final_text = transcript.strip()
-            if not final_text:
-                _set_voice_notice(app, None)
-                _set_buffer_text(app, _voice_prompt_text("no_text"), from_voice=True)
-                return
-            _set_voice_notice(app, None)
-            _set_buffer_text(app, _voice_prompt_text("result", final_text), from_voice=False)
-            await asyncio.sleep(0.12)
-            app.exit(result=final_text)
-
-        # Adaptive style that works with both light and dark terminals
-        style = get_adaptive_prompt_style()
+            if not transcript.strip():
+                host.cancel_voice(_voice_prompt_text("no_text"), token=token)
+            else:
+                host.finish_voice(token, transcript.strip())
 
         # Create application
+        from ..ui.terminal import attach_reflow_aware_resize, inline_output
+
         app = Application(
             layout=layout,
             key_bindings=kb,
-            style=style,
+            # Adaptive style that works with both light and dark terminals
+            style=get_adaptive_prompt_style(),
             full_screen=False,
-            erase_when_done=stream_output is not None,
+            erase_when_done=True,
             mouse_support=False,  # Disable mouse support to allow terminal scrolling
-            refresh_interval=0.25,
+            refresh_interval=None,
+            min_redraw_interval=1 / 30,
             editing_mode=self.vim_mode_manager.get_editing_mode(),
+            after_render=host.first_frame,
+            output=inline_output(get_app_session().output),
+            color_depth=(
+                ColorDepth.DEPTH_1_BIT
+                if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"
+                else None
+            ),
         )
-        attach_prompt_resize_reflow(app)
-        if stream_output is not None:
-            stream_output.attach_app(app)
+        # A standalone Escape should not wait PTK's one-second multi-key
+        # default. Native arrow/Alt/CSI-u byte sequences still parse first.
+        app.ttimeoutlen = 0.04
+        app.timeoutlen = 0.04
+        attach_reflow_aware_resize(app)
+        stream_output.attach_app(app)
+        host.attach(
+            app,
+            buffer,
+            response_buffer,
+            input_control=buffer_control,
+            response_control=response_control,
+            stream_control=stream_control,
+            option_control=approval_prompt_control,
+        )
 
-        remove_queue_callback = None
-        remove_approval_callback = None
-        if queue_manager is not None:
-            remove_queue_callback = queue_manager.on_change(app.invalidate)
-            remove_approval_callback = queue_manager.approval_broker.on_change(app.invalidate)
-            queue_manager.approval_broker.activate()
-
-        async def _run_until_stopped() -> str | None:
-            run_task = asyncio.create_task(app.run_async())
-            if stop_event is None:
-                return await run_task
-
+        async def _run_app_until_stopped() -> str | None:
+            run_task = asyncio.create_task(app.run_async(set_exception_handler=False))
             stop_task = asyncio.create_task(stop_event.wait())
             try:
                 done, _pending = await asyncio.wait(
@@ -1421,36 +1784,17 @@ class InteractivePrompt:
                 with suppress(asyncio.CancelledError):
                     await stop_task
 
-        try:
-            # The prompt application is the only terminal renderer while it is
-            # mounted. Any legacy or third-party stdout writes are routed above
-            # the prompt instead of overwriting the composer/status region.
-            with patch_stdout():
-                return await _run_until_stopped()
-        finally:
-            if queue_manager is not None:
-                queue_manager.approval_broker.deactivate()
-            if remove_approval_callback is not None:
-                remove_approval_callback()
-            if remove_queue_callback is not None:
-                remove_queue_callback()
+        # The prompt application is the only terminal renderer while it is
+        # mounted; even context-free third-party writes route through the
+        # host's semantic frontier.
+        from ..ui.output import capture_host_stdout
 
-    def confirm_action(self, message: str) -> bool:
-        """Ask for confirmation with yes/no prompt."""
-        try:
-            return confirm(message)
-        except (EOFError, KeyboardInterrupt):
-            return False
-
-    def show_command_help(self) -> None:
-        """Display available commands in a formatted way."""
-        console.print("\n[bold cyan]Available Slash Commands:[/bold cyan]")
-        for command, description in self.commands.items():
-            console.print(f"  [cyan]/{command}[/cyan] - {description}")
-        console.print()
+        with capture_host_stdout(host), _render_failures_exit(app):
+            return await _run_app_until_stopped()
 
     def update_session(self, session_id: str) -> None:
         """Update the session ID displayed in the status line."""
+        self.session_id = session_id
         if self.status_line:
             self.status_line.update_session(session_id)
 
@@ -1458,10 +1802,20 @@ class InteractivePrompt:
         """Reset interactive input history for a fresh session."""
         self.history = InMemoryHistory()
         self.auto_suggest.reset_history()
+        if self._terminal_host is not None and self._terminal_host.buffer is not None:
+            self._terminal_host.buffer.history = self.history
+            _reload_history_lines(self._terminal_host.buffer)
 
     def set_next_input_text(self, text: str) -> None:
         """Prefill the next prompt buffer with restored user input."""
-        self._next_input_text = text
+        if (
+            self._terminal_host is not None
+            and self._terminal_host.state.owner.session_id == (self.session_id or "local")
+            and not self._terminal_host.closed
+        ):
+            self._terminal_host.prefill(text)
+        else:
+            self._next_input_text = text
 
     def set_vim_mode(self, enabled: bool) -> None:
         """Set vim mode state and persist it."""
@@ -1470,9 +1824,15 @@ class InteractivePrompt:
         else:
             self.vim_mode_manager.disable()
         self.vim_mode_manager.save()
+        if self._terminal_host is not None and self._terminal_host.app is not None:
+            self._terminal_host.app.editing_mode = self.vim_mode_manager.get_editing_mode()
+            self._terminal_host.invalidate()
 
     def toggle_vim_mode(self) -> bool:
         """Toggle vim mode and return new state."""
         self.vim_mode_manager.toggle()
         self.vim_mode_manager.save()
+        if self._terminal_host is not None and self._terminal_host.app is not None:
+            self._terminal_host.app.editing_mode = self.vim_mode_manager.get_editing_mode()
+            self._terminal_host.invalidate()
         return self.vim_mode_manager.enabled

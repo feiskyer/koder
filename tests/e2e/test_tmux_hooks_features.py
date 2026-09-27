@@ -14,6 +14,8 @@ import time
 import uuid
 from pathlib import Path
 
+from tests.e2e.tmux_prompt import prompt_ready, uv_env_prefix
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -47,7 +49,14 @@ def _wait_for(session: str, expected: str, *, timeout: float = 12.0) -> str:
 
 
 def _wait_prompt(session: str, *, timeout: float = 15.0) -> str:
-    return _wait_for(session, "⚡ Koder", timeout=timeout)
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        last = _capture(session)
+        if prompt_ready(last):
+            return last
+        time.sleep(0.5)
+    return last
 
 
 def _skip_no_tmux():
@@ -71,10 +80,10 @@ def _launch(session: str, home: Path) -> None:
         "-d",
         "-s",
         session,
-        f"export HOME={home} && cd {PROJECT_ROOT} && uv run koder",
+        f"export {uv_env_prefix(home)} && cd {PROJECT_ROOT} && uv run koder",
     )
     prompt_output = _wait_prompt(session)
-    assert "⚡ Koder" in prompt_output, f"koder did not start: {prompt_output!r}"
+    assert prompt_ready(prompt_output), f"koder did not start: {prompt_output!r}"
 
 
 # ---------------------------------------------------------------------------

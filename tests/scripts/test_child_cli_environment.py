@@ -58,7 +58,7 @@ def test_tmux_launch_passes_test_environment_to_the_server(tmp_path, monkeypatch
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(scenarios, "_tmux", fake_tmux)
-    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_kw: "| ⚡ Koder | │>")
+    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_kw: "›")
     monkeypatch.setattr(scenarios, "_session_exists", lambda _session: True)
     monkeypatch.setattr(scenarios.sys, "prefix", "/test/virtual environment")
     monkeypatch.setattr(scenarios.sys, "base_prefix", "/test/base")
@@ -70,6 +70,8 @@ def test_tmux_launch_passes_test_environment_to_the_server(tmp_path, monkeypatch
     tokens = launches[0]
     assert "UV_PROJECT_ENVIRONMENT=/test/virtual environment" in tokens
     assert "UV_PYTHON=/test/virtual environment/bin/python" in tokens
+    # next is the only interactive renderer; the driver never selects one.
+    assert not any(str(token).startswith("KODER_UI=") for token in tokens)
 
 
 def test_tmux_launch_passes_paths_and_cli_arguments_without_a_shell(tmp_path, monkeypatch):
@@ -80,7 +82,7 @@ def test_tmux_launch_passes_paths_and_cli_arguments_without_a_shell(tmp_path, mo
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(scenarios, "_tmux", fake_tmux)
-    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_kw: "| ⚡ Koder | │>")
+    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_kw: "›")
     monkeypatch.setattr(scenarios, "_session_exists", lambda _session: True)
     monkeypatch.setattr(scenarios.shutil, "which", lambda _name: "/tools with spaces/uv")
     repo = tmp_path / "repo with spaces"

@@ -10,7 +10,6 @@ from koder_agent.config import reset_config_manager
 from koder_agent.config.manager import ConfigManager
 from koder_agent.harness.memory.budget import ContextPreflightError, estimate_messages_tokens
 from koder_agent.utils.client import LLMCompletionResult, llm_completion
-from koder_agent.utils.model_info import UnknownModelContextWindowError
 
 
 def _write_config(tmp_path, data: dict) -> None:
@@ -302,7 +301,7 @@ def test_llm_completion_skips_when_preserved_system_prompt_cannot_fit(monkeypatc
     assert "response reserve=20" in str(exc_info.value)
 
 
-def test_unknown_custom_model_requires_context_window(monkeypatch, tmp_path):
+def test_unknown_custom_model_uses_the_default_context_window(monkeypatch, tmp_path):
     _write_config(
         tmp_path,
         {"model": {"name": "custom-tiny-model", "provider": "custom"}},
@@ -313,15 +312,16 @@ def test_unknown_custom_model_requires_context_window(monkeypatch, tmp_path):
     async def fake_acompletion(**_kwargs):
         nonlocal calls
         calls += 1
+        message = SimpleNamespace(content="ok")
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
     import koder_agent.utils.client as client_mod
 
     monkeypatch.setattr(client_mod.litellm, "acompletion", fake_acompletion, raising=False)
 
-    with pytest.raises(UnknownModelContextWindowError, match="model.context_window"):
-        asyncio.run(llm_completion([{"role": "user", "content": "hello"}]))
-
-    assert calls == 0
+    # No configured window: the 256K default applies instead of refusing the call.
+    assert asyncio.run(llm_completion([{"role": "user", "content": "hello"}])) == "ok"
+    assert calls == 1
 
 
 def test_custom_context_window_applies_to_scheduler_and_auxiliary_calls(monkeypatch, tmp_path):

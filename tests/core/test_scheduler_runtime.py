@@ -64,6 +64,54 @@ def test_format_execution_error_hides_copilot_raw_details():
     assert "original model" not in message
 
 
+def test_format_execution_error_does_not_dump_proxy_html_or_embedded_images():
+    from koder_agent.core.scheduler import _format_execution_error
+
+    error = Exception(
+        "Connection failed: <!DOCTYPE html><html><head><style>"
+        "body{background:url(data:image/png;base64," + "A" * 100_000 + ")}"
+        "</style></head><body><h1>Unable to connect</h1>"
+        "<p>Connection refused</p></body></html>"
+    )
+    message = _format_execution_error(error)
+
+    assert "Connection refused" in message
+    assert "Unable to connect" in message
+    assert "[HTML markup/payload omitted]" in message
+    assert "base64" not in message
+    assert "<style>" not in message
+    assert len(message) < 2400
+
+
+@pytest.mark.parametrize(
+    ("status", "summary"),
+    [
+        (429, "Rate limit exceeded."),
+        (529, "API is overloaded (529)."),
+        (500, "Server error."),
+        (503, "Server error."),
+    ],
+)
+def test_final_execution_error_does_not_claim_another_attempt(status, summary):
+    from koder_agent.core.scheduler import _format_execution_error
+
+    error = Exception("provider stopped after partial output")
+    error.status_code = status
+    message = _format_execution_error(error)
+
+    assert message.splitlines()[0] == summary
+    assert "Details: provider stopped after partial output" in message
+
+
+def test_final_timeout_does_not_claim_another_attempt():
+    from koder_agent.core.scheduler import _format_execution_error
+
+    message = _format_execution_error(TimeoutError("synthetic timeout detail"))
+
+    assert message.splitlines()[0] == "Request timed out."
+    assert "synthetic timeout detail" in message
+
+
 @pytest.mark.asyncio
 async def test_scheduler_serializes_concurrent_handle_calls():
     from koder_agent.core.scheduler import AgentScheduler
@@ -267,7 +315,7 @@ async def test_stream_json_continues_active_goal_until_complete(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_streaming_ui_receives_stream_updates_without_rich_live(monkeypatch):
-    """Interactive streaming should let the fixed-bottom TUI own terminal rendering."""
+    """Interactive streaming should let the TUI own terminal rendering."""
     from agents import RawResponsesStreamEvent
     from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
 
@@ -290,13 +338,16 @@ async def test_streaming_ui_receives_stream_updates_without_rich_live(monkeypatc
     class FakeStreamingUI:
         def __init__(self):
             self.updates = []
-            self.final_content = None
+            self.finished = []
 
-        def update_output(self, renderable):
-            self.updates.append(renderable)
+        def update_sections(self, manager):
+            self.updates.append(manager.get_final_text())
 
-        def set_final_content(self, renderable):
-            self.final_content = renderable
+        def finish_sections(self, phase=None, *, notice=None):
+            self.finished.append((phase, notice))
+
+        def set_final_text(self, text):
+            raise AssertionError("semantic finish must own the final answer")
 
     with (
         patch("koder_agent.core.scheduler.get_all_tools", return_value=[]),
@@ -324,8 +375,8 @@ async def test_streaming_ui_receives_stream_updates_without_rich_live(monkeypatc
         response = await scheduler._handle_streaming("hello", streaming_ui=streaming_ui)
 
     assert response == "Visible answer."
-    assert streaming_ui.updates
-    assert streaming_ui.final_content is not None
+    assert streaming_ui.updates[-1] == "Visible answer."
+    assert streaming_ui.finished == [(None, None)]
     mock_live.assert_not_called()
 
 
@@ -1128,7 +1179,7 @@ class TestCaptureUsageIntegration:
 
 @pytest.mark.asyncio
 async def test_streaming_ui_esc_callback_registered_and_cleared(monkeypatch):
-    """Fixed-bottom streaming must wire ESC cancellation through the TUI."""
+    """TUI streaming must wire ESC cancellation through the host."""
     from agents import RawResponsesStreamEvent
     from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
 
@@ -1154,13 +1205,12 @@ async def test_streaming_ui_esc_callback_registered_and_cleared(monkeypatch):
     class FakeStreamingUI:
         def __init__(self):
             self.cancel_callbacks = []
-            self.final_content = None
 
-        def update_output(self, renderable):
+        def update_sections(self, manager):
             pass
 
-        def set_final_content(self, renderable):
-            self.final_content = renderable
+        def finish_sections(self, phase=None, *, notice=None):
+            pass
 
         def set_final_text(self, text):
             pass
@@ -1234,12 +1284,13 @@ async def test_streaming_ui_esc_callback_cancels_turn(monkeypatch):
         def __init__(self):
             self.cancel_callback = None
             self.final_texts = []
+            self.finished = []
 
-        def update_output(self, renderable):
+        def update_sections(self, manager):
             pass
 
-        def set_final_content(self, renderable):
-            pass
+        def finish_sections(self, phase=None, *, notice=None):
+            self.finished.append(phase)
 
         def set_final_text(self, text):
             self.final_texts.append(text)
@@ -1287,3 +1338,95 @@ async def test_streaming_ui_esc_callback_cancels_turn(monkeypatch):
     assert fake_result.cancelled_mode == "immediate"
     assert scheduler._last_turn_cancelled is True
     assert "partial" in response or "cancelled" in response.lower()
+    from koder_agent.ui.contracts import SectionPhase
+
+    assert streaming_ui.finished == [SectionPhase.CANCELLED]
+
+
+@pytest.mark.asyncio
+async def test_streaming_reasoning_summary_title_becomes_the_spinner_verb(tmp_path, monkeypatch):
+    """§11.3: the latest server summary title replaces the random verb."""
+    from agents import RawResponsesStreamEvent
+    from openai.types.responses.response_reasoning_summary_text_delta_event import (
+        ResponseReasoningSummaryTextDeltaEvent,
+    )
+    from openai.types.responses.response_text_delta_event import ResponseTextDeltaEvent
+
+    from koder_agent.core.working_indicator import working_indicator
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("KODER_REASONING_DISPLAY", "summary")
+    seen = {}
+
+    class FakeResult:
+        final_output = "Answer."
+
+        def cancel(self, mode="immediate"):
+            pass
+
+        async def stream_events(self):
+            for index, delta in enumerate(("**Reading the", " config files**\n\nLooking")):
+                yield RawResponsesStreamEvent(
+                    data=ResponseReasoningSummaryTextDeltaEvent(
+                        delta=delta,
+                        item_id="rs_1",
+                        output_index=0,
+                        sequence_number=index + 1,
+                        summary_index=0,
+                        type="response.reasoning_summary_text.delta",
+                    )
+                )
+            seen["head"] = working_indicator.status_parts()[0]
+            yield RawResponsesStreamEvent(
+                data=ResponseTextDeltaEvent(
+                    content_index=0,
+                    delta="Answer.",
+                    item_id="msg_1",
+                    logprobs=[],
+                    output_index=1,
+                    sequence_number=3,
+                    type="response.output_text.delta",
+                )
+            )
+
+    class FakeStreamingUI:
+        def update_sections(self, manager):
+            pass
+
+        def finish_sections(self, phase=None, *, notice=None):
+            pass
+
+        def set_final_text(self, text):
+            pass
+
+        def set_cancel_callback(self, callback):
+            pass
+
+    with (
+        patch("koder_agent.core.scheduler.get_all_tools", return_value=[]),
+        patch("koder_agent.core.scheduler.get_display_hooks"),
+        patch("koder_agent.core.scheduler.ApprovalHooks"),
+        patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as mock_session_cls,
+        patch("koder_agent.core.scheduler.Runner.run_streamed", return_value=FakeResult()),
+    ):
+        mock_session = AsyncMock()
+        mock_session.session_id = "test-session"
+        mock_session.get_items = AsyncMock(return_value=[])
+        mock_session.db_path = ":memory:"
+        mock_session_cls.return_value = mock_session
+
+        from koder_agent.core.scheduler import AgentScheduler
+
+        scheduler = AgentScheduler(session_id="test-session", streaming=True)
+        scheduler.dev_agent = object()
+        scheduler._agent_initialized = True
+        scheduler._migration_done = True
+        scheduler._capture_usage = AsyncMock()
+        working_indicator.begin()  # _handle_unlocked starts it in production
+        try:
+            await scheduler._handle_streaming("hello", streaming_ui=FakeStreamingUI())
+        finally:
+            working_indicator.finish()
+            await scheduler.cleanup()
+
+    assert seen["head"].endswith(" Reading the config files…")

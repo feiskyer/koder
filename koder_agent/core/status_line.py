@@ -1,15 +1,17 @@
 """Status line UI component for displaying model, session, and usage info."""
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
 import threading
 import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
-from prompt_toolkit.layout import FormattedTextControl, Window
 
 from ..harness.statusline_settings import resolve_statusline_config
 from ..harness.version_info import resolve_runtime_version
@@ -42,6 +44,14 @@ _PR_STATE_LABELS: dict[str, str] = {
 _DEFAULT_ABSOLUTE_TOKEN_LIMIT = 200_000
 
 
+@dataclass(frozen=True)
+class _CommandSnapshot:
+    generation: int
+    signature: str
+    command: str
+    payload: dict[str, object]
+
+
 def _absolute_token_limit() -> int:
     """Resolve the absolute token warning threshold (env-overridable)."""
     raw = os.environ.get("KODER_TOKEN_WARN_LIMIT")
@@ -53,6 +63,72 @@ def _absolute_token_limit() -> int:
         except (TypeError, ValueError):
             pass
     return _DEFAULT_ABSOLUTE_TOKEN_LIMIT
+
+
+_SEPARATOR = " · "
+
+# Permission mode -> (label, style). Risky modes borrow the warning palette.
+_PERMISSION_MODE_LABELS: dict[str, tuple[str, str]] = {
+    "default": ("default mode", "class:status-label"),
+    "strict": ("strict mode", "class:status-label"),
+    "plan": ("plan mode", "class:status-context-warn"),
+    "acceptEdits": ("accept edits mode", "class:status-context-warn"),
+    "dontAsk": ("don't ask mode", "class:status-context-critical"),
+    "bypass": ("bypass mode", "class:status-context-critical"),
+}
+
+
+def display_model_name(model: str) -> str:
+    """Short model name shared by the status line, startup header and /status.
+
+    ``litellm/openai/koder-fixture`` -> ``koder-fixture``;
+    ``github_copilot/gpt-5.1-codex`` -> ``gpt-5.1-codex``.
+    """
+    name = str(model or "").removeprefix("litellm/")
+    return name.rsplit("/", 1)[-1]
+
+
+def logical_cwd() -> str:
+    """The directory the user ``cd``-ed into (``$PWD``) when it is still current.
+
+    ``os.getcwd()`` resolves symlinks (``/tmp`` -> ``/private/tmp`` on macOS);
+    the shell's ``$PWD`` keeps the user's spelling. A stale ``$PWD`` (after an
+    in-process ``chdir``) is ignored.
+    """
+    real = os.getcwd()
+    pwd = os.environ.get("PWD")
+    if pwd and pwd != real and os.path.isabs(pwd):
+        try:
+            if os.path.samefile(pwd, real):
+                return pwd
+        except OSError:
+            pass
+    return real
+
+
+def _find_vcs_head(start: str) -> str | None:
+    """Locate the HEAD file for ``start`` (supports ``.git`` files of worktrees)."""
+    current = os.path.abspath(start)
+    while True:
+        dotgit = os.path.join(current, ".git")
+        if os.path.isdir(dotgit):
+            return os.path.join(dotgit, "HEAD")
+        if os.path.isfile(dotgit):
+            try:
+                with open(dotgit, encoding="utf-8") as handle:
+                    content = handle.read(4096).strip()
+            except OSError:
+                return None
+            if content.startswith("gitdir:"):
+                target = content[len("gitdir:") :].strip()
+                if not os.path.isabs(target):
+                    target = os.path.join(current, target)
+                return os.path.join(target, "HEAD")
+            return None
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
 
 
 class StatusLine:
@@ -78,12 +154,135 @@ class StatusLine:
         self.session_id = session_id
         self._display_name: Optional[str] = None  # AI-generated display name
         self._notice: Optional[str] = None
-        self.pr_poller: Optional["PrStatusPoller"] = None
+        self._pr_poller: Optional["PrStatusPoller"] = None
+        self._remove_pr_callback: Callable[[], None] | None = None
         self._project_dir = os.getcwd()
         self._cached_command_signature: str | None = None
         self._cached_command_output: str | None = None
-        self._command_lock = threading.Lock()
-        self._command_refresh_pending = False
+        self._command_identity: tuple[str, str, str] | None = None
+        self._command_generation = 0
+        self._command_lock = threading.RLock()
+        self._command_ready = threading.Condition(self._command_lock)
+        self._pending_command: _CommandSnapshot | None = None
+        self._command_thread: threading.Thread | None = None
+        self._command_join_task: asyncio.Task[None] | None = None
+        self._closed = False
+        self._change_callbacks: dict[
+            object, tuple[Callable[[], None], asyncio.AbstractEventLoop | None]
+        ] = {}
+        # Returns the live permission mode (str or PermissionMode). The owner
+        # wires this to its PermissionService; without it the field is omitted
+        # rather than guessed (env/config are only inputs to the live mode).
+        self.permission_mode_getter: Callable[[], object] | None = None
+        self._branch_cache: tuple[str, int, str | None] | None = None
+
+    def on_change(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe a lightweight invalidator; return an idempotent unsubscribe.
+
+        A subscription made on a running asyncio loop delivers on that loop.
+        Otherwise the callback can run on the command worker and must be
+        thread-safe. Queued deliveries recheck subscription and retirement.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        token = object()
+        with self._command_lock:
+            if not self._closed:
+                self._change_callbacks[token] = (callback, loop)
+
+        def unsubscribe() -> None:
+            with self._command_lock:
+                self._change_callbacks.pop(token, None)
+
+        return unsubscribe
+
+    @property
+    def pr_poller(self):
+        return self._pr_poller
+
+    @pr_poller.setter
+    def pr_poller(self, poller):
+        if self._remove_pr_callback is not None:
+            self._remove_pr_callback()
+            self._remove_pr_callback = None
+        self._pr_poller = poller
+        if poller is not None and not self._closed:
+            subscribe = getattr(poller, "on_change", None)
+            if callable(subscribe):
+                self._remove_pr_callback = subscribe(self._notify_change)
+        self._notify_change()
+
+    def _deliver_change(self, token: object, generation: int | None) -> None:
+        # Serialize callback entry with unsubscribe/retirement. The reentrant
+        # lock also permits an invalidator to read state or unsubscribe itself.
+        with self._command_lock:
+            if self._closed or (generation is not None and generation != self._command_generation):
+                return
+            subscription = self._change_callbacks.get(token)
+            if subscription is not None:
+                try:
+                    subscription[0]()
+                except Exception:
+                    # A failed invalidator must not stop command refreshes.
+                    pass
+
+    def _notify_change(self, generation: int | None = None) -> None:
+        with self._command_lock:
+            if self._closed:
+                return
+            subscriptions = list(self._change_callbacks.items())
+        for token, (_, loop) in subscriptions:
+            if loop is None:
+                self._deliver_change(token, generation)
+            else:
+                try:
+                    loop.call_soon_threadsafe(self._deliver_change, token, generation)
+                except RuntimeError:
+                    # The subscriber's loop may already have shut down.
+                    pass
+
+    def _invalidate_command_locked(self) -> None:
+        """Discard command ownership while holding ``_command_lock``."""
+        self._command_generation += 1
+        self._cached_command_signature = None
+        self._cached_command_output = None
+        self._command_identity = None
+        self._pending_command = None
+
+    async def aclose(self) -> None:
+        """Retire notifications/work and join the owned worker off the event loop.
+
+        The in-flight subprocess retains its timeout. Cancellation is propagated
+        only after joining; repeated/concurrent closes share the same join.
+        """
+        if self._remove_pr_callback is not None:
+            self._remove_pr_callback()
+            self._remove_pr_callback = None
+        with self._command_ready:
+            if not self._closed:
+                self._closed = True
+                self._invalidate_command_locked()
+                self._change_callbacks.clear()
+                self._command_ready.notify_all()
+            if self._command_thread is None:
+                return
+            if self._command_join_task is None:
+                self._command_join_task = asyncio.create_task(
+                    asyncio.to_thread(self._command_thread.join)
+                )
+            join_task = self._command_join_task
+
+        cancelled = None
+        while not join_task.done():
+            try:
+                await asyncio.shield(join_task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        join_task.result()
+        if cancelled is not None:
+            raise cancelled
 
     def _format_tokens(self, n: int) -> str:
         """Format token count with k/M suffix for readability."""
@@ -164,25 +363,6 @@ class StatusLine:
             return compact
         return self._truncate(cwd, max_len)
 
-    def _append_field(
-        self,
-        fragments: list[tuple[str, str]],
-        label: str,
-        value: str,
-        *,
-        value_style: str = "class:status-value",
-    ) -> None:
-        if fragments:
-            fragments.append(("class:status-separator", " | "))
-        else:
-            fragments.append(("", " "))
-        fragments.extend(
-            [
-                ("class:status-label", label),
-                (value_style, value),
-            ]
-        )
-
     def _get_context_style(self, percentage: float) -> str:
         """Get style class based on context usage percentage."""
         if percentage >= 90:
@@ -243,24 +423,56 @@ class StatusLine:
             cost_unavailable=total_cost <= 0.0,
         )
 
-    def _format_token_cost_segment(self) -> str:
-        """Build the compact live token/cost segment.
+    def _format_cost_segment(self) -> str | None:
+        """Running session cost (``~$0.14``), or ``None`` when pricing is unknown.
 
-        Example: ``▽ 45.2k tok (12k cached) · ~$0.14``. When per-token pricing
-        is unknown (subscription/OAuth backends), the cost portion is shown as
-        ``· $?`` instead of a misleading ``$0.00``. The ``(N cached)`` clause is
-        omitted when no cache-read tokens have been recorded.
+        Subscription/OAuth backends have no per-token price; hiding the field
+        beats a misleading ``$0.00`` or a cryptic ``$?``.
         """
         summary = self._usage_summary()
-        billed = summary.input_tokens + summary.output_tokens
-        parts = [f"▽ {self._format_tokens(billed)} tok"]
-        if summary.cache_read_tokens > 0:
-            parts.append(f"({self._format_tokens(summary.cache_read_tokens)} cached)")
-        if summary.cost_unavailable:
-            cost_part = "· $?"
+        if summary.cost_unavailable or summary.total_cost <= 0:
+            return None
+        return f"~${summary.total_cost:.2f}"
+
+    def _permission_mode(self) -> str | None:
+        getter = self.permission_mode_getter
+        value: object = None
+        if getter is not None:
+            try:
+                value = getter()
+            except Exception:
+                value = None
+        if value is None:
+            return None
+        mode = str(getattr(value, "value", value)).strip()
+        return mode or None
+
+    def _vcs_branch(self, cwd: str) -> str | None:
+        """Current branch (or short detached SHA), cached on HEAD's mtime."""
+        head = _find_vcs_head(cwd)
+        if head is None:
+            return None
+        try:
+            mtime = os.stat(head).st_mtime_ns
+        except OSError:
+            return None
+        cached = self._branch_cache
+        if cached is not None and cached[0] == head and cached[1] == mtime:
+            return cached[2]
+        try:
+            with open(head, encoding="utf-8") as handle:
+                content = handle.read(512).strip()
+        except OSError:
+            return None
+        if content.startswith("ref:"):
+            ref = content[len("ref:") :].strip()
+            branch = ref.removeprefix("refs/heads/") or None
+        elif len(content) >= 7 and all(ch in "0123456789abcdef" for ch in content.lower()):
+            branch = content[:7]
         else:
-            cost_part = f"· ~${summary.total_cost:.2f}"
-        return f"{' '.join(parts)} {cost_part}"
+            branch = None
+        self._branch_cache = (head, mtime, branch)
+        return branch
 
     def _build_statusline_payload(self) -> dict[str, object]:
         usage = self.usage_tracker.session_usage
@@ -282,7 +494,7 @@ class StatusLine:
             "transcript_path": None,
             "model": {
                 "id": model,
-                "display_name": model.replace("litellm/", "").split("/")[-1],
+                "display_name": display_model_name(model),
             },
             "workspace": {
                 "current_dir": current_dir,
@@ -290,6 +502,7 @@ class StatusLine:
                 "added_dirs": added_dirs,
             },
             "version": resolve_runtime_version(),
+            "permission_mode": self._permission_mode(),
             "output_style": {
                 "name": "default",
             },
@@ -342,187 +555,216 @@ class StatusLine:
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         return " | ".join(lines)
 
-    def _refresh_command_in_background(self, command: str, payload: dict[str, object]) -> None:
-        """Run the configured statusline command in a background thread."""
-        try:
-            output = self._run_configured_command(command, payload)
-            with self._command_lock:
+    def _refresh_command_in_background(self) -> None:
+        """Consume a single replaceable pending snapshot on one owned thread."""
+        while True:
+            with self._command_ready:
+                self._command_ready.wait_for(
+                    lambda: self._closed or self._pending_command is not None
+                )
+                if self._closed:
+                    return
+                snapshot = self._pending_command
+                assert snapshot is not None
+                self._pending_command = None
+            try:
+                output = self._run_configured_command(snapshot.command, snapshot.payload)
+            except Exception:
+                # Keep a same-command cached result on timeout/execution failure.
+                # A newer pending snapshot must still get its turn.
+                continue
+            with self._command_ready:
+                if (
+                    self._closed
+                    or snapshot.generation != self._command_generation
+                    or snapshot.signature != self._cached_command_signature
+                    or snapshot.payload.get("session_id", self.session_id) != self.session_id
+                    or snapshot.payload.get("session_name", self._display_name)
+                    != self._display_name
+                ):
+                    continue
+                changed = self._normalize_command_output(output) != self._normalize_command_output(
+                    self._cached_command_output or ""
+                )
                 self._cached_command_output = output
-        except Exception:
-            pass
-        finally:
-            with self._command_lock:
-                self._command_refresh_pending = False
+            if changed:
+                self._notify_change(snapshot.generation)
 
     def _render_custom_statusline(self) -> FormattedText | None:
-        config = resolve_statusline_config(os.getcwd())
-        if config is None:
-            return None
-        payload = self._build_statusline_payload()
-        signature = json.dumps(
-            {"command": config.command, "padding": config.padding, "payload": payload},
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        if signature != self._cached_command_signature:
-            self._cached_command_signature = signature
-            if self._cached_command_output is None:
-                # First render (cold start): run synchronously so the status
-                # line is populated immediately. Subsequent refreshes (signature
-                # unchanged or changed again) dispatch to a background thread.
-                self._refresh_command_in_background(config.command, payload)
-            else:
-                # Dispatch subprocess to a background thread so the render
-                # callback never blocks on subsequent refreshes.
-                with self._command_lock:
-                    if not self._command_refresh_pending:
-                        self._command_refresh_pending = True
-                        t = threading.Thread(
-                            target=self._refresh_command_in_background,
-                            args=(config.command, payload),
-                            daemon=True,
-                        )
-                        t.start()
-        with self._command_lock:
+        with self._command_ready:
+            if self._closed:
+                return None
+            generation = self._command_generation
+        # The Host calls this off-loop. Never retain the publication lock over
+        # filesystem/configuration work: session changes must remain prompt.
+        cwd = os.getcwd()
+        config = resolve_statusline_config(cwd)
+        payload = self._build_statusline_payload() if config is not None else None
+        with self._command_ready:
+            if self._closed or generation != self._command_generation:
+                return None
+            if config is None:
+                if self._cached_command_signature is not None:
+                    self._invalidate_command_locked()
+                return None
+            signature = json.dumps(
+                {"command": config.command, "padding": config.padding, "payload": payload},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            if signature != self._cached_command_signature:
+                # Retain a warm result across usage refreshes, but never show a
+                # different command/session/directory's output while refreshing.
+                identity = (config.command, self.session_id, cwd)
+                if identity != self._command_identity:
+                    self._cached_command_output = None
+                self._command_identity = identity
+                self._command_generation += 1
+                self._cached_command_signature = signature
+                self._pending_command = _CommandSnapshot(
+                    self._command_generation, signature, config.command, payload
+                )
+                self._command_ready.notify()
+            if self._pending_command is not None and self._command_thread is None:
+                thread = threading.Thread(
+                    target=self._refresh_command_in_background,
+                    name="koder-status-line",
+                    daemon=True,
+                )
+                try:
+                    thread.start()
+                except RuntimeError:
+                    # Leave the pending snapshot available for a later paint.
+                    pass
+                else:
+                    self._command_thread = thread
             cached = self._cached_command_output
+            notice = self._notice
         normalized = self._normalize_command_output(cached or "")
-        if not normalized and not self._notice:
+        if not normalized and not notice:
             return None
         fragments: list[tuple[str, str]] = []
         if config.padding:
             fragments.append(("", " " * config.padding))
         if normalized:
             fragments.extend(list(to_formatted_text(ANSI(normalized))))
-        if self._notice:
+        if notice:
             if normalized:
                 fragments.append(("class:status-separator", " | "))
             fragments.extend(
                 [
                     ("class:status-label", "Notice: "),
-                    ("class:status-value", self._notice),
+                    ("class:status-value", notice),
                 ]
             )
         return FormattedText(fragments)
 
-    def get_formatted_text(self) -> FormattedText:
-        """Generate the formatted status line text."""
+    def _compose(self, fields: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        fragments: list[tuple[str, str]] = [("", " ")]
+        for index, fragment in enumerate(fields):
+            if index:
+                fragments.append(("class:status-separator", _SEPARATOR))
+            fragments.append(fragment)
+        return fragments
+
+    def _fragments_width(self, fragments: list[tuple[str, str]]) -> int:
+        return sum(self._display_width(text) for _, text in fragments)
+
+    def get_formatted_text(self, *, columns: int | None = None) -> FormattedText:
+        """``model · ~/rel/cwd (branch) · 12% context · permission mode``.
+
+        Missing data is omitted rather than shown as a placeholder. When the
+        line is too wide the least useful detail goes first: cost, then the
+        branch and mode, while the directory is compacted and the model
+        truncated.
+        """
         custom = self._render_custom_statusline()
         if custom is not None:
             return custom
 
         # Resolve the active model so /model changes are visible before the next request.
         model = self.usage_tracker.model
-        if "/" in model:
-            display_model = model.replace("litellm/", "")
-            # If still has provider prefix (e.g., openai/gpt-4o), show just the model
-            if "/" in display_model:
-                display_model = display_model.split("/")[-1]
-        else:
-            display_model = model
+        display_model = display_model_name(model)
 
-        # Session: use display name if available, otherwise session ID (truncated)
-        session_display = self._display_name or self.session_id
-
-        # Usage data
         usage = self.usage_tracker.session_usage
-        # Compact live token/cost segment (fresh vs cached split + running $).
-        # Resilient to unknown pricing (shows "$?" rather than a blank/zero).
-        token_cost_segment = self._format_token_cost_segment()
-
-        # Context window usage: current_context_tokens
-        # This represents the total context that will be sent in the next turn
-        # (assuming sessions automatically include previous conversation history)
+        # Context window usage: the context that will be sent on the next turn.
         current_tokens = usage.current_context_tokens
         max_context = get_configured_context_window(model)
         context_pct = (current_tokens / max_context * 100) if max_context > 0 else 0
-        context_style = self._get_context_style(context_pct)
+        context_field: tuple[str, str] | None = None
+        if usage.request_count > 0 or current_tokens > 0:
+            percent = "<1%" if 0 < context_pct < 1 else f"{int(context_pct + 0.5)}%"
+            context_field = (self._get_context_style(context_pct), f"{percent} context")
 
-        # Format tokens - show dash before first API call for clearer UX
-        if usage.request_count == 0:
-            tokens_str = f"–/{self._format_tokens(max_context)}"
-        else:
-            tokens_str = f"{self._format_tokens(current_tokens)}/{self._format_tokens(max_context)}"
+        mode = self._permission_mode()
+        mode_field: tuple[str, str] | None = None
+        if mode is not None:
+            label, style = _PERMISSION_MODE_LABELS.get(mode, (f"{mode} mode", "class:status-label"))
+            mode_field = (style, label)
+
+        cost = self._format_cost_segment()
+        cost_field = ("class:status-label", cost) if cost else None
+
+        columns = self._terminal_columns() if columns is None else columns
+        branch = self._vcs_branch(os.getcwd())
+        cwd = logical_cwd()
+
+        def build(model_len, cwd_len, with_branch, with_mode, with_cost):
+            fields: list[tuple[str, str]] = [
+                ("class:status-value", self._truncate(display_model, model_len)),
+            ]
+            if cwd_len:
+                location = self._compact_cwd(cwd, cwd_len)
+                if with_branch and branch:
+                    location = f"{location} ({branch})"
+                fields.append(("class:status-value", location))
+            if context_field is not None:
+                fields.append(context_field)
+            if with_mode and mode_field is not None:
+                fields.append(mode_field)
+            if with_cost and cost_field is not None:
+                fields.append(cost_field)
+            return self._compose(fields)
+
+        # (model width, cwd width, branch, mode, cost), widest first.
+        layouts = (
+            (32, 48, True, True, True),
+            (28, 32, True, True, False),
+            (24, 24, True, True, False),
+            (20, 20, False, True, False),
+            (18, 16, False, False, False),
+            (14, 12, False, False, False),
+            (14, 0, False, False, False),
+        )
+        fragments: list[tuple[str, str]] = []
+        for layout in layouts:
+            fragments = build(*layout)
+            if self._fragments_width(fragments) <= columns:
+                break
+        rendered_len = self._fragments_width(fragments)
+
+        def append_if_fits(extra: tuple[str, str]) -> None:
+            nonlocal rendered_len
+            addition = [("class:status-separator", _SEPARATOR), extra]
+            width = self._fragments_width(addition)
+            if rendered_len + width <= columns:
+                fragments.extend(addition)
+                rendered_len += width
 
         # PR review status (populated by the background poller).
-        pr_fragments: list[tuple[str, str]] = []
         if self.pr_poller is not None:
             pr_status = self.pr_poller.get_status()
             if pr_status is not None:
                 style = _PR_STATE_STYLES.get(pr_status.review_state, "class:status-value")
                 label = _PR_STATE_LABELS.get(pr_status.review_state, pr_status.review_state)
-                pr_fragments = [
-                    ("class:status-separator", " | "),
-                    (style, f"PR #{pr_status.number} {label}"),
-                ]
-
-        columns = self._terminal_columns()
-        cwd = os.getcwd()
-        fragments: list[tuple[str, str]] = []
-
-        if columns >= 140:
-            self._append_field(
-                fragments,
-                "Model: ",
-                self._truncate(display_model, 24),
-            )
-            self._append_field(fragments, "Dir: ", self._compact_cwd(cwd, 30))
-            self._append_field(
-                fragments,
-                "Session: ",
-                self._truncate(session_display, 18, from_start=True),
-            )
-            self._append_field(fragments, "Tokens: ", tokens_str + " ")
-            fragments.append((context_style, f"({context_pct:.1f}%)"))
-            # Compact live token/cost segment (fresh vs cached + running $).
-            self._append_field(fragments, "", token_cost_segment)
-        elif columns >= 100:
-            self._append_field(
-                fragments,
-                "M: ",
-                self._truncate(display_model, 22),
-            )
-            self._append_field(fragments, "Dir: ", self._compact_cwd(cwd, 28))
-            self._append_field(fragments, "Tok: ", tokens_str + " ")
-            fragments.append((context_style, f"({context_pct:.1f}%)"))
-            self._append_field(fragments, "", token_cost_segment)
-        elif columns >= 72:
-            self._append_field(
-                fragments,
-                "M: ",
-                self._truncate(display_model, 18),
-            )
-            self._append_field(fragments, "Dir: ", self._compact_cwd(cwd, 20))
-            self._append_field(fragments, "Tok: ", tokens_str)
-        else:
-            self._append_field(
-                fragments,
-                "",
-                self._truncate(display_model, 14),
-            )
-            self._append_field(fragments, "", self._compact_cwd(cwd, 14))
-            self._append_field(fragments, "", f"{context_pct:.1f}%")
-
-        rendered_len = sum(self._display_width(text) for _, text in fragments)
-
-        if pr_fragments:
-            pr_len = sum(self._display_width(text) for _, text in pr_fragments)
-            if rendered_len + pr_len <= columns:
-                fragments.extend(pr_fragments)
-                rendered_len += pr_len
+                append_if_fits((style, f"PR #{pr_status.number} {label}"))
 
         # Absolute-threshold token warning (independent of context %). Only shown
         # on wider terminals and when no transient notice is already occupying
         # the line, and only if it fits within the remaining width.
         token_warning = self.absolute_token_warning(current_tokens)
         if token_warning and not self._notice and columns >= 100:
-            warn_fragments = [
-                ("class:status-separator", " | "),
-                ("class:status-context-critical", f"⚠ {token_warning}"),
-            ]
-            warn_len = sum(self._display_width(text) for _, text in warn_fragments)
-            if rendered_len + warn_len <= columns:
-                fragments.extend(warn_fragments)
-                rendered_len += warn_len
+            append_if_fits(("class:status-context-critical", f"⚠ {token_warning}"))
 
         if self._notice:
             if self._notice.startswith("Voice error:"):
@@ -530,30 +772,38 @@ class StatusLine:
             else:
                 notice = self._truncate(
                     self._notice,
-                    max(10, columns - rendered_len - 12),
+                    max(10, columns - rendered_len - len(_SEPARATOR)),
                 )
             if notice:
-                self._append_field(fragments, "Notice: ", notice)
+                fragments.extend(
+                    [("class:status-separator", _SEPARATOR), ("class:status-value", notice)]
+                )
 
         return FormattedText(fragments)
 
-    def create_window(self) -> Window:
-        """Create a prompt_toolkit Window for the status line."""
-        return Window(
-            content=FormattedTextControl(self.get_formatted_text),
-            height=1,
-            dont_extend_height=True,
-        )
-
     def update_session(self, session_id: str) -> None:
         """Update the session ID displayed in the status line."""
-        self.session_id = session_id
-        self._display_name = None  # Reset display name on session change
+        with self._command_lock:
+            if self._closed or (session_id == self.session_id and self._display_name is None):
+                return
+            self.session_id = session_id
+            self._display_name = None  # Reset display name on session change
+            self._invalidate_command_locked()
+        self._notify_change()
 
     def update_display_name(self, display_name: str) -> None:
         """Update the display name (AI-generated title) for the status line."""
-        self._display_name = display_name
+        with self._command_lock:
+            if self._closed or display_name == self._display_name:
+                return
+            self._display_name = display_name
+            self._invalidate_command_locked()
+        self._notify_change()
 
     def set_notice(self, notice: Optional[str]) -> None:
         """Set a transient notice shown on the status line."""
-        self._notice = notice
+        with self._command_lock:
+            if self._closed or notice == self._notice:
+                return
+            self._notice = notice
+        self._notify_change()

@@ -1,5 +1,6 @@
 """Deterministic terminal drivers must not count echoed commands as outcomes."""
 
+import json
 import re
 import sysconfig
 from pathlib import Path
@@ -9,7 +10,28 @@ import pytest
 
 from scripts import tmux_feature_scenarios as scenarios
 
-PROMPT = "┌──| ⚡ Koder |──┐\n│> !echo fixture-ready │\n└────────────────┘\n"
+PROMPT = "› !echo fixture-ready\n"
+
+
+def _publish_renderer_receipt(environment):
+    """Synthetic first frame for launch tests; no application is started."""
+    Path(environment["KODER_TUI_PROBE_PATH"]).write_text(
+        json.dumps(
+            {
+                "protocol_version": 1,
+                "stage": "first_frame",
+                "run_id": environment["KODER_TUI_RUN_ID"],
+                "requested_renderer": "next",
+                "effective_renderer": "next",
+                "ui_epoch": "fixture",
+                "pid": 123,
+                "runtime_python": environment["UV_PYTHON"],
+                "columns": 160,
+                "rows": 48,
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def test_unattached_tmux_client_receives_the_scenario_path(tmp_path, monkeypatch):
@@ -20,7 +42,7 @@ def test_unattached_tmux_client_receives_the_scenario_path(tmp_path, monkeypatch
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(scenarios, "_tmux", tmux)
-    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_kw: "| ⚡ Koder |\n│>")
+    monkeypatch.setattr(scenarios, "_wait_for_prompt", lambda *_a, **_kw: "›")
     monkeypatch.setattr(scenarios, "_session_exists", lambda _session: True)
     monkeypatch.setattr(scenarios.shutil, "which", lambda _name: "/synthetic/uv")
     ref = scenarios.ScenarioRef("features", "path-test", {"env": {"PATH": "$REPO/bin:$PATH"}})
@@ -51,7 +73,8 @@ def test_manifest_fake_providers_use_ephemeral_ports():
             assert ref.payload["fake_openai"]["port"] == 0, ref.name
 
 
-def test_command_echo_does_not_satisfy_execution_assertions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("assertion", ["expect_all", "expect_any", "expect_regex"])
+def test_command_echo_does_not_satisfy_execution_assertions(tmp_path, monkeypatch, assertion):
     captures = []
     output = PROMPT + "fixture-ready\n"
 
@@ -63,7 +86,7 @@ def test_command_echo_does_not_satisfy_execution_assertions(tmp_path, monkeypatc
     monkeypatch.setattr(scenarios, "_session_exists", lambda _s: True)
     passed, actual = scenarios._wait_for_assertions(
         "test",
-        {"send": "!echo fixture-ready", "expect_all": ["fixture-ready"]},
+        {"send": "!echo fixture-ready", assertion: ["fixture-ready"]},
         home=tmp_path,
         repo=tmp_path,
         timeout=2,
@@ -86,9 +109,70 @@ def test_explicit_input_assertions_can_still_see_the_input_frame(tmp_path, monke
 
 
 def test_prompt_filter_preserves_layout_markers_but_not_typed_text():
-    filtered = scenarios._without_prompt_input(PROMPT)
-    assert "| ⚡ Koder |" in filtered and "│>" in filtered
+    filtered = scenarios._without_prompt_input(PROMPT, submitted_text="!echo fixture-ready")
+    assert [line.strip() for line in filtered.splitlines()] == ["›"]
     assert "fixture-ready" not in filtered
+
+
+def test_compact_prompt_filter_excludes_wrapped_and_multiline_input():
+    command = "!printf 'wrapped-fixture-ready\\n'\necho multiline-fixture-ready"
+    capture = (
+        "earlier model output\n"
+        "  › !printf 'wrapped-\n"
+        "    fixture-ready\\n'\n"
+        "    echo multiline-fixture-ready\n"
+        "  actual model output\n"
+        "› \n"
+    )
+    filtered = scenarios._without_prompt_input(capture, submitted_text=command)
+
+    assert "› " in filtered
+    assert "fixture-ready" not in filtered
+    assert "earlier model output" in filtered
+    assert "  actual model output" in filtered
+
+
+def test_compact_prompt_filter_does_not_drop_nonmatching_model_output():
+    filtered = scenarios._without_prompt_input(
+        "› !echo prefix\n  model-only-result\n",
+        submitted_text="!echo prefix continuation-not-rendered",
+    )
+
+    assert "prefix" not in filtered
+    assert "  model-only-result" in filtered
+
+
+def test_compact_prompt_filter_leaves_inline_chevrons_in_model_output():
+    capture = "model says x › y\n› !echo fixture-ready\nfixture-ready\n"
+    filtered = scenarios._without_prompt_input(capture, submitted_text="!echo fixture-ready")
+
+    assert "model says x › y" in filtered
+    assert "!echo" not in filtered
+    assert filtered.count("fixture-ready") == 1
+
+
+def test_negative_checks_still_scan_prompt_input(tmp_path, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(scenarios.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        scenarios.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
+    monkeypatch.setattr(scenarios, "_capture_for_turn", lambda *_a: PROMPT + "actual output\n")
+    monkeypatch.setattr(scenarios, "_session_exists", lambda _s: True)
+
+    passed, _ = scenarios._wait_for_assertions(
+        "test",
+        {
+            "send": "!echo fixture-ready",
+            "expect_all": ["actual output"],
+            "expect_not": ["fixture-ready"],
+        },
+        home=tmp_path,
+        repo=tmp_path,
+        timeout=1,
+    )
+
+    assert not passed
 
 
 def test_runtime_python_pattern_accepts_only_the_selected_environment(tmp_path):
@@ -128,11 +212,13 @@ def test_cold_cli_startup_has_a_bounded_readiness_budget(tmp_path, monkeypatch, 
 
     def capture(_session):
         if ready_after is not None and clock[0] >= ready_after:
-            return "| ⚡ Koder |\n│>"
+            return "›"
         return ""
 
-    def tmux(*args, **_kwargs):
+    def tmux(*args, **kwargs):
         calls.append(args)
+        if args[0] == "new-session":
+            _publish_renderer_receipt(kwargs["env"])
         return SimpleNamespace(returncode=0, stdout="")
 
     monkeypatch.setattr(scenarios.time, "time", lambda: clock[0])

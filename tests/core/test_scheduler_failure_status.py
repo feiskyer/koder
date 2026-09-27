@@ -90,3 +90,25 @@ async def test_reported_cost_limit_marks_turn_failed(monkeypatch):
         assert scheduler.goal_runtime.on_turn_end.await_args.kwargs["error"] is True
     finally:
         await scheduler.goal_store.close()
+
+
+@pytest.mark.asyncio
+async def test_crossed_cost_ceiling_refuses_the_next_model_call(monkeypatch):
+    """A queued follow-up after the ceiling must not start another paid turn."""
+    scheduler = _make_scheduler()
+    scheduler.dev_agent = object()
+    scheduler._ensure_agent_initialized = AsyncMock()
+    scheduler._reconnect_unhealthy_mcp_servers = AsyncMock()
+    scheduler._repair_unreplayable_session_items = AsyncMock()
+    scheduler._estimate_main_call_preflight = AsyncMock()
+    scheduler._check_session_cost_limit = lambda: "session cost limit reached"
+    run = AsyncMock(return_value=SimpleNamespace(final_output="finished"))
+    monkeypatch.setattr("koder_agent.core.scheduler.Runner.run", run)
+    try:
+        response = await scheduler.handle("request", render_output=False)
+        assert response == "session cost limit reached"
+        assert scheduler._last_turn_errored is True
+        run.assert_not_awaited()
+        scheduler._estimate_main_call_preflight.assert_not_awaited()
+    finally:
+        await scheduler.goal_store.close()

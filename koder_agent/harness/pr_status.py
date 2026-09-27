@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Optional
 
@@ -229,6 +230,31 @@ class PrStatusPoller:
         self._task: Optional[asyncio.Task[None]] = None
         self._last_interaction: float = time.monotonic()
         self._disabled: bool = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    def on_change(self, callback: Callable[[], None]) -> Callable[[], None]:
+        self._callbacks.append(callback)
+
+        def remove():
+            if callback in self._callbacks:
+                self._callbacks.remove(callback)
+
+        return remove
+
+    def _publish_status(self, status: Optional[PrStatus]) -> None:
+        previous = self._status
+        self._status = status
+
+        # A fresh timestamp alone does not invalidate an unchanged idle frame.
+        def fields(value):
+            return (value.number, value.url, value.review_state) if value is not None else None
+
+        if fields(previous) != fields(status):
+            for callback in tuple(self._callbacks):
+                try:
+                    callback()
+                except Exception:
+                    logger.debug("PR status observer failed", exc_info=True)
 
     # -- public API ---------------------------------------------------------
 
@@ -282,11 +308,9 @@ class PrStatusPoller:
                     self._disabled = True
                     return
 
-                if result is not None:
-                    self._status = result
-                else:
-                    # Clear stale status when there is no longer an open PR.
-                    self._status = None
+                # Clearing and changes notify the snapshot owner, not a timer
+                # in the terminal painter.
+                self._publish_status(result)
 
                 await asyncio.sleep(self._poll_interval)
         except asyncio.CancelledError:

@@ -9,6 +9,10 @@ def pytest_configure(config):
         "markers",
         "manual: marks tests as requiring manual user interaction (skipped by default)",
     )
+    config.addinivalue_line(
+        "markers",
+        "soak: marks minutes-long real-terminal soak gates (skipped unless --soak)",
+    )
 
 
 def pytest_addoption(parser):
@@ -19,10 +23,27 @@ def pytest_addoption(parser):
         default=False,
         help="Run manual integration tests that require user interaction",
     )
+    parser.addoption(
+        "--soak",
+        action="store_true",
+        default=False,
+        help="Run minutes-long soak gates (e.g. the J15 long-session memory budget)",
+    )
+    parser.addoption(
+        "--soak-turns",
+        type=int,
+        default=300,
+        help="User turns for the J15 memory soak (300 is ~50 compactions)",
+    )
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip explicitly marked manual tests unless --manual is provided."""
+    """Skip explicitly marked manual/soak tests unless their option is provided."""
+    if not config.getoption("--soak"):
+        skip_soak = pytest.mark.skip(reason="Soak gate - use --soak to run")
+        for item in items:
+            if item.get_closest_marker("soak") is not None:
+                item.add_marker(skip_soak)
     if config.getoption("--manual"):
         # --manual given: do not skip manual tests
         return
