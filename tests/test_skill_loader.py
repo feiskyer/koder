@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import sys
 import textwrap
 from pathlib import Path
@@ -616,3 +617,22 @@ def test_skill_description_valid_does_not_warn(tmp_path, caplog):
 
     assert skill is not None
     assert "exceeds" not in output
+
+
+def test_to_prompt_substitutes_skill_dir(tmp_path):
+    skill = skill_module.Skill(
+        name="router",
+        description="Route to docs",
+        content="See ${KODER_SKILL_DIR}/router/details.md when needed.",
+        base_dir=tmp_path,
+    )
+
+    assert f"See {tmp_path}/router/details.md when needed." in skill.to_prompt()
+
+
+def test_bundled_skill_supporting_file_references_exist():
+    from koder_agent.harness.skills.bundled import BUNDLED_SKILLS_DIR, get_bundled_skills
+
+    for skill in get_bundled_skills().values():
+        for match in re.finditer(r"\$\{KODER_SKILL_DIR\}/([\w./-]+\.md)", skill.content):
+            assert (BUNDLED_SKILLS_DIR / match.group(1)).is_file(), (skill.name, match.group(1))

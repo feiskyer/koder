@@ -1,68 +1,64 @@
 ---
 name: debug
-description: Debug an issue in the current Koder session by inspecting session state, enabling debug logging, and diagnosing errors from real output. Use when Koder itself misbehaves, a tool call fails unexpectedly, or the session acts strangely.
+description: Diagnose Koder itself (session, tools, config, providers, MCP servers) from real debug output. Use when Koder misbehaves, a tool call fails unexpectedly, or a provider or MCP error appears.
 argument_hint: "[issue description]"
 disable_model_invocation: true
 ---
 
-Debug the current Koder session. Issue as described by the user: $ARGUMENTS
-(if empty, ask what went wrong before touching anything).
+Debug the current Koder session. The user describes the issue as: $ARGUMENTS
+If that is empty, ask what went wrong before investigating.
 
-## Scope fence
+The goal is a root cause backed by output you actually observed, and a concrete next step.
+The report opens with the root cause (or the single most likely cause), then the evidence
+(exact error lines, stack traces, config values), then the fix or the minimal reproduction to
+file at https://github.com/feiskyer/koder.
 
-This skill debugs **Koder itself** — the session, its tools, configuration, providers, and
-MCP servers. It is NOT for debugging the user's application code; for that, investigate the
-app's own logs and tests directly. If the issue turns out to be in the user's project rather
-than in Koder, say so and switch to normal debugging.
+## Scope
 
-## The debug-logging boundary — read this first
+This skill covers Koder: its session, tools, configuration, providers, and MCP servers. If the
+problem turns out to be in the user's own application, say so and debug it the normal way,
+from that app's logs and tests.
 
-Debug logging captures **nothing from before it was enabled**. Koder runs at FATAL log level
-by default; verbose diagnostics exist only in sessions started with `koder --debug`.
+## Debug logging only covers what happens after it is enabled
 
-- If this session was NOT started with `--debug`: you have no debug trace of the failure.
-  Tell the user plainly, then ask them to restart with `koder --debug` (add `--resume` to
-  keep this session's history), **reproduce the issue**, and come back. Do not pretend the
-  missing trace exists or reconstruct it from memory.
-- If it WAS started with `--debug`: diagnostics stream to the terminal. Ask the user to
-  reproduce the issue now, then read what actually appeared — do not analyze stale output
-  from before the reproduction.
+Koder logs at FATAL level unless it was started with `koder --debug`, and nothing from before
+that point is recoverable. So:
 
-## Where session state lives
+- Session not started with `--debug`: there is no trace of the failure. Tell the user, ask them
+  to restart with `koder --debug` (plus `--resume` to keep this session's history), reproduce
+  the issue, and come back. Don't reconstruct a trace from memory.
+- Session started with `--debug`: diagnostics stream to the terminal. Ask the user to reproduce
+  now and read the fresh output rather than whatever was on screen before.
+
+Evidence from a real reproduction comes before any proposed fix. Guessing from "what usually
+breaks" tends to send the user down the wrong path.
+
+## Where to look
 
 | What | Where |
 |---|---|
-| Conversation history, session metadata, MCP server configs | SQLite DB at `~/.koder/koder.db` |
-| Persistent memory files | `.koder/memory/` (project) and `~/.koder/memory/` (user) |
-| Settings | `~/.koder/config.yaml`, `~/.koder/settings.json`, project `.koder/settings.json` |
-| Skills | `.koder/skills/` (project) and `~/.koder/skills/` (user) |
+| Conversation history, session metadata, MCP server configs | SQLite DB `~/.koder/koder.db` |
+| Settings | `~/.koder/config.yaml`, `~/.koder/settings.json`, project `.koder/settings.json` and `.koder/settings.local.json` |
+| Memory files | `.koder/memory/` (project), `~/.koder/memory/` (user) |
+| Skills | `.koder/skills/` (project), `~/.koder/skills/` (user) |
 | Project context | `AGENTS.md` in the working directory |
 
-Inspect the DB read-only when needed, e.g. via run_shell:
-`sqlite3 ~/.koder/koder.db ".tables"` then targeted `SELECT` queries. Never write to it.
+Useful probes:
 
-## Phases
+- `koder doctor` (or `koder doctor --json`) for environment diagnostics.
+- `koder mcp list` / `koder mcp get <name>` when MCP servers are involved.
+- `/debug-tool-call list` and `/debug-tool-call show <n>` (user-typed) to inspect recent tool
+  calls recorded in this session.
+- Environment variables: `KODER_MODEL`, `KODER_API_KEY`, `KODER_BASE_URL`, and provider keys.
+  Precedence is CLI args > environment variables > `~/.koder/config.yaml` > defaults, so a
+  stray env var often explains a setting that "won't take effect".
+- The session DB, read-only: `sqlite3 ~/.koder/koder.db ".tables"`, then targeted `SELECT`
+  queries.
 
-1. **Pin down the symptom.** Restate the issue in one sentence: what the user did, what they
-   expected, what happened instead. If $ARGUMENTS is vague, ask one clarifying question now.
-2. **Check the obvious environment causes.** With read_file and run_shell, look at the
-   settings files above, relevant environment variables (`KODER_MODEL`, `KODER_API_KEY`,
-   `KODER_BASE_URL`, provider keys), and `koder mcp list` output if MCP servers are involved.
-   Config precedence is CLI args > environment variables > `~/.koder/config.yaml` > defaults.
-3. **Get a real trace.** Apply the debug-logging boundary above: have the user reproduce the
-   issue under `--debug`, then read the actual output. Fetch real evidence before proposing
-   any fix — no assumption-based debugging.
-4. **Summarize errors and warnings.** Quote the exact error lines, stack traces, or failure
-   patterns you observed. Distinguish Koder errors (tool failures, provider/API errors, MCP
-   connection errors) from application errors that merely surfaced through Koder.
-5. **Suggest concrete next steps.** Each suggestion names the file or command involved: a
-   specific setting to change, a key to set, a server to re-add, or — if it looks like a
-   Koder bug — a minimal reproduction to report at https://github.com/feiskyer/koder.
+## Judgment calls
 
-## Anti-patterns
-
-- Diagnosing from memory of "what usually breaks" instead of from captured output.
-- Editing `~/.koder/koder.db` or deleting session data as a "fix."
-- Claiming the issue is resolved without having the user reproduce the original failure path.
-- Burying the finding: the first line of your report states the root cause or the single
-  most likely cause, then the evidence.
+- Separate Koder failures (tool errors, provider/API errors, MCP connection errors) from
+  application errors that merely surfaced through a Koder tool.
+- Don't write to `~/.koder/koder.db` or delete session data as a fix; that destroys the user's
+  history and rarely addresses the cause.
+- The issue is resolved only once the user has re-run the original failing path and it works.

@@ -1,119 +1,66 @@
 ---
 name: run
-description: Launch and drive this project's app to see it working - find the real entry point, start it with run_shell, and interact with it (CLI invocation, HTTP requests, or UI). Use when asked to run the app, start the server, demo a change working, or check the app launches.
+description: Launch and drive this project's app (CLI, server, TUI, web frontend, or library) to see it working. Use when asked to run the app, start the server, demo a change live, or check that the app launches.
 argument_hint: "[what to run or check]"
 ---
 
 Run this project's app. Target: $ARGUMENTS (if empty, run the primary app of
 this repository).
 
-**Running means launching the actual app and interacting with it** — not the
-test suite, not an import of an internal function with a print statement. Meet
-the app where a user would: the CLI at its command line, the server at its
-socket, the UI at its page. If the goal is to confirm a specific change works,
-this skill is the how-to-launch layer — hold your observations to the verify
-skill's evidence rules (runtime output only, no "tests pass" as proof).
+Running means launching the actual app and interacting with it where a user
+would: the CLI at its command line, the server at its socket, the UI at its
+page. The test suite and importing an internal function with a print statement
+do not count. When the goal is to confirm a specific change works, this skill
+is the how-to-launch layer; the `verify` skill's evidence rules apply to what
+you observe (runtime output only, "tests pass" is not proof).
 
-## Step 1 — Does a project skill already cover this?
+Done means you launched the app with an exact command, drove it until it
+produced output a user would see, quoted that output, and stopped every
+background process you started.
 
-A project-specific run/dev skill is the repo's verified path: its author
-already hit the obstacles and committed what worked. Check before improvising:
+## Check for a project skill first
 
-1. `glob_search` for `SKILL.md` under `.koder/skills/` and `~/.koder/skills/`.
-2. `grep_search` their `description:` lines for launching, running, serving,
-   or driving this app.
-3. If one matches, `read_file` it and **follow it verbatim** — the exact
-   commands, env vars, and workarounds it records. Do not paraphrase or skip
-   steps that look optional.
+A project-specific run or dev skill is the repo's tested path: its author
+already hit the obstacles and recorded what worked. `glob_search` for
+`SKILL.md` under `.koder/skills/` and `~/.koder/skills/`, and `grep_search`
+their `description:` lines for launching, running, serving, or driving this
+app. If one matches, `read_file` it and follow it as written, including the
+exact commands, env vars, and workarounds; steps that look optional are often
+the workarounds. If several match and the target does not pick one out, ask the
+user which to run. If none covers running, continue below.
 
-If several plausibly match and none is clearly right, ask the user which unit
-to run. If nothing covers running, fall back to the playbooks below.
+## Otherwise, work from the manifests
 
-## Step 2 — Detect the project type from real files
-
-Read the manifests, not your assumptions: `package.json` (`scripts`, `bin`),
+Detect the project type from real files: `package.json` (`scripts`, `bin`),
 `pyproject.toml` (`[project.scripts]`, entry points), `Makefile` targets,
-`docker-compose.yml`, `Procfile`, `Cargo.toml`, `go.mod`. The README is a
-hypothesis — if it says `npm run dev`, confirm `dev` exists in
-`package.json` scripts before trusting it. Then pick the matching playbook.
+`docker-compose.yml`, `Procfile`, `Cargo.toml`, `go.mod`. Treat the README as a
+hypothesis: if it says `npm run dev`, confirm `dev` exists in `package.json`
+scripts. When docs and manifest disagree, the manifest wins and the divergence
+is a finding.
 
-### CLI tool
+Per-type playbooks (CLI, server/API, TUI, web frontend, library/SDK,
+docker-compose/Procfile) are in `${KODER_SKILL_DIR}/run/project-types.md`. Read
+the section for the type you detected before launching; it covers backgrounding
+with `run_shell` `run_in_background=true`, readiness polling with
+`shell_output`, pty wrapping for TUIs, and what you can and cannot claim
+without a browser.
 
-- Find the real entry point: `[project.scripts]` in pyproject.toml,
-  `bin` in package.json, or the built binary path.
-- Run it through its runner so you exercise the installed surface:
-  `uv run <cli>`, `npx <cli>`, `./target/release/<cli>` — not
-  `python -m` a random module.
-- Drive it with a small realistic invocation that produces output, not
-  `--help` alone. `--help` proves the entry point resolves; a real
-  subcommand with real input proves the app works.
-- Capture stdout, stderr, and the exit code. A meaningful exit code
-  (linter returning 1 on findings) is part of the observation.
+## Judgment calls
 
-### Server / API
+- Drive it, don't just launch it. A process that starts and idles proves only
+  that the entry point resolves; `--help` alone proves the same. Interact with
+  a small realistic input until you see real output.
+- State limits plainly. If the environment cannot do what the target needs (no
+  pty driving for real TUI interaction, no browser for visual checks), say so
+  and report what you did observe instead of implying more.
+- Obstacles are content. Every error you hit (missing dependency, port in use,
+  unset env var, wrong runtime version) goes in the report with the fix that
+  worked; that trail is often more useful than the happy path.
+- Clean up. Kill every background process you started with `shell_kill`
+  before finishing, so no servers or watchers are left running.
 
-- Start it in the background: `run_shell` with `run_in_background=true`.
-  A foreground server blocks the shell and helps nobody.
-- Poll `shell_output` until the listening line appears ("Listening on",
-  "Uvicorn running", the port number) instead of sleeping a fixed time.
-- Exercise a real endpoint with `curl`: a health route first, then the
-  route relevant to the task. Read the response body, not just the code.
-- When done, terminate the process with `shell_kill`. Prefer an unused
-  port (`PORT=...`) if the default might collide.
+## Report
 
-### TUI / interactive terminal app
-
-- Direct stdin interactivity is not supported by run_shell — the app takes
-  over the terminal and the session hangs.
-- For a smoke run, wrap it in a pty (with a piped quit keystroke or a
-  timeout) to see startup output and confirm the app boots. The `script`
-  syntax differs by OS: macOS/BSD `script -q /dev/null <cmd>`; Linux
-  (util-linux) `script -qc "<cmd>" /dev/null`.
-- If the task needs real interaction (navigate menus, toggle options) and
-  no pty-driving tooling exists here, state that limitation explicitly and
-  report what the smoke run did show. Do not fake interaction or claim the
-  UI works from a boot log.
-
-### Web frontend
-
-- Start the dev server in the background (`run_shell` with
-  `run_in_background=true`), poll `shell_output` for the ready/compiled line.
-- `curl` the page URL to confirm it serves: check the HTTP status and that
-  the body contains expected markup (a title, a root element, mounted
-  content) — the first request may be slow while routes compile on demand.
-- Visual verification needs a browser. If no browser tooling is available
-  in this environment, say so explicitly: "the page serves and returns
-  expected HTML; visual rendering was not verified." Never claim it "looks
-  right" from an HTML string.
-- Kill the dev server with `shell_kill` when done.
-
-### Library / SDK
-
-- There is no app to run. Build the smallest real consumer instead: a
-  scratch script (in a temp dir) that imports the **installed package the
-  way a user would** — the public package name, not `./src/...` internals —
-  and calls its primary public API with realistic input.
-- Run that script and capture its output. Label the result as a consumer
-  demo of the public surface, not app verification — there is no app.
-
-If nothing fits, start from the closest playbook and adapt. Docker-compose
-or Procfile projects usually reduce to the server playbook with
-`docker compose up -d` / the Procfile command as the launch line.
-
-## Rules
-
-- **Obstacles are content.** Every error you hit — missing dependency, port
-  in use, unset env var, wrong node version — goes in the final report
-  along with the fix that worked. That trail is often more valuable than
-  the happy path.
-- **Docs are hypotheses.** Commands from README or comments get checked
-  against the manifest before you run them; when they diverge, the manifest
-  wins and the divergence is a finding.
-- **Drive it, don't just launch it.** A process that starts and idles proves
-  the entry point resolves. Interact until you observe output a user would
-  see, and quote that output.
-- **Always clean up.** Kill every background process you started with
-  `shell_kill` before finishing; leave no orphaned servers or watchers.
-- **Report precisely:** what you launched (exact command), what you drove
-  (invocations, requests, inputs), and what you observed (quoted output,
-  status codes, exit codes) — plus every obstacle and its fix.
+State what you launched (exact command), what you drove (invocations,
+requests, inputs), and what you observed (quoted output, status codes, exit
+codes), plus every obstacle and its fix.

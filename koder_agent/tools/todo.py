@@ -133,25 +133,14 @@ def _format_todo_list(todos: List[dict], *, title: str = "Current Plan") -> str:
 
 @function_tool
 def todo_write(todos: List[TodoItem]) -> str:
-    """Write/update the todo list.
+    """Write the todo list, replacing it entirely (an empty list clears it).
 
-    Replaces the entire list; pass an empty list to clear it.
-
-    When to use:
-      - Non-trivial work with 3+ distinct steps.
-      - The user gives multiple tasks or requests in one message.
-      - Multi-step work where the user benefits from visible progress.
-
-    When NOT to use:
-      - A single, trivial task - just do it.
-      - Purely conversational or informational requests.
-
-    Status discipline: mark exactly one item in_progress before starting
-    it, and mark it completed IMMEDIATELY after finishing - do not batch
-    several completions into one call at the end. NEVER mark an item
-    completed while tests are failing, the implementation is partial, or
-    errors remain unresolved; keep it in_progress and surface the blocker
-    (add a new item for it if needed).
+    Use it for work with three or more distinct steps or when the user asks for
+    several things at once; skip it for a single simple task or a conversational
+    request. Keep one item in_progress at a time and mark each item completed as
+    soon as it is done, so the user sees accurate progress. An item counts as
+    completed only when it actually works: while tests fail or errors remain,
+    leave it in_progress and add an item for the blocker.
 
     Args:
         todos: Full todo list; each item has content (task text), status

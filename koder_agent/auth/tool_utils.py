@@ -396,18 +396,8 @@ SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 
 # System instruction for Claude tool usage hardening
 # Prevents hallucinated parameters by explicitly stating the rules
-CLAUDE_TOOL_SYSTEM_INSTRUCTION = """CRITICAL TOOL USAGE INSTRUCTIONS:
-You are operating in a custom environment where tool definitions differ from your training data.
-You MUST follow these rules strictly:
-
-1. DO NOT use your internal training data to guess tool parameters
-2. ONLY use the exact parameter structure defined in the tool schema
-3. Parameter names in schemas are EXACT - do not substitute with similar names from your training
-4. Array parameters have specific item types - check the schema's 'items' field for the exact structure
-5. When you see "STRICT PARAMETERS" in a tool description, those type definitions override any assumptions
-6. Tool use in agentic workflows is REQUIRED - you must call tools with the exact parameters specified
-
-If you are unsure about a tool's parameters, YOU MUST read the schema definition carefully."""
+CLAUDE_TOOL_SYSTEM_INSTRUCTION = """Tool usage in this environment:
+The tools here are custom and may differ from similarly named tools you have seen before, so take parameter names, types, and array item structures from each tool's schema rather than from memory. Where a tool description lists "STRICT PARAMETERS", that signature is authoritative. Call tools whenever the task needs them."""
 
 # Template for parameter signature injection into tool descriptions
 CLAUDE_DESCRIPTION_PROMPT = "\n\n⚠️ STRICT PARAMETERS: {params}."

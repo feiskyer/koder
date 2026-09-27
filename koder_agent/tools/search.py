@@ -27,30 +27,15 @@ class GrepModel(BaseModel):
 def glob_search(pattern: str, path: Optional[str] = None) -> str:
     """Find files by name or path using a glob pattern.
 
-    Matches file NAMES and paths only; it never looks inside files (use
-    grep_search for contents). Prefer this over `find` or `ls` via
-    run_shell: it is faster and skips noise directories automatically.
+    Matches names and paths only; use grep_search to search file contents (it has
+    its own glob filter, so one grep_search call covers "search inside *.py").
+    `*` stays within one directory and `**` crosses directories. Omit path to
+    search the working directory.
 
-    When to use:
-      - Locate files by name, extension, or path (e.g. "**/*test*.py").
-      - Discover a codebase's layout before diving in.
-      - Find the most recently modified files matching a pattern.
-
-    Routing: file names/paths -> glob_search; file contents -> grep_search.
-    grep_search accepts its own glob filter, so "search inside these file
-    types" usually needs a single grep_search call, not both. For broad,
-    open-ended exploration likely to take many searches, prefer
-    task_delegate with an exploration prompt.
-
-    Output: paths relative to the base directory, sorted by modification
-    time (newest first), capped at 100 entries. Directories appear as
-    [DIR] and files as [FILE] with size. Hidden directories (except
-    .github and .vscode) plus __pycache__, node_modules, .venv, venv, and
-    .git are skipped. Returns "No matches found" (not an error) when
-    nothing matches.
-
-    Tips: `*` does not cross directory separators, `**` does. Omit path
-    to search the working directory; do not pass "" or a placeholder.
+    Returns up to 100 paths relative to the base directory, newest first, with
+    [DIR] or [FILE] (plus size) markers. Hidden entries (except .github and
+    .vscode), __pycache__, node_modules, venv, and .venv are skipped. Returns
+    "No matches found" when nothing matches.
 
     Args:
         pattern: Glob pattern matched against file names, e.g. "**/*test*" or "src/**/*.py"
@@ -135,25 +120,18 @@ def grep_search(
     context_before: Optional[int] = None,
     line_numbers: Optional[bool] = None,
 ) -> str:
-    """Search file CONTENTS for a regex pattern using ripgrep.
+    """Search file contents for a regex pattern using ripgrep.
 
-    Use to find where a function, class, string, or pattern is defined or
-    used. Always prefer this over `grep`/`rg` via run_shell: it is
-    purpose-built, respects .gitignore, and returns clean relative paths.
-    (To find files by NAME, use glob_search instead.)
+    The pattern uses ripgrep's Rust regex syntax, so escape literal ., (, [ and
+    similar. Matching is per line unless multiline is set. Searches include hidden
+    files, respect .gitignore, and skip VCS directories. Use glob_search to find
+    files by name.
 
-    Output modes: "files_with_matches" (default) lists matching files
-    sorted by modification time, newest first; "content" returns the
-    matching lines (supports line numbers and context flags); "count"
-    returns per-file match counts plus a total. Results are capped at
-    head_limit (default 250); use offset to paginate. Searches time out
-    after 30 seconds and lines are clipped at 500 columns.
-
-    Tips: pattern is a regex, not a literal string - escape ., (, [, etc.
-    Filter early with glob or type instead of searching everything; that
-    replaces a separate glob_search + grep_search chain. Patterns match
-    per line unless multiline=True. When context is set it overrides
-    context_after/context_before.
+    output_mode "files_with_matches" (default) lists matching files newest first;
+    "content" returns matching lines with line numbers and optional context;
+    "count" returns per-file counts plus a total. Results (files, output lines, or
+    count entries) are limited by head_limit and paged with offset. Lines are
+    clipped at 500 columns and searches time out after 30 seconds.
 
     Args:
         pattern: Regex pattern to search for
@@ -161,11 +139,11 @@ def grep_search(
         glob: File pattern filter (e.g., "*.py")
         include: Backward compat alias for glob
         output_mode: "files_with_matches" (default), "content", or "count"
-        context: Number of context lines (-C flag)
+        context: Number of context lines (-C flag); overrides context_after/context_before
         type: File type filter (e.g., "py", "js")
-        head_limit: Maximum results to return (default 250)
+        head_limit: Maximum results (files, lines, or count entries) to return (default 250)
         offset: Skip first N results (for pagination)
-        multiline: Enable multiline mode
+        multiline: Let patterns span lines, with . matching newlines
         case_insensitive: Case-insensitive search (-i flag)
         context_after: Lines of context after match (-A flag)
         context_before: Lines of context before match (-B flag)

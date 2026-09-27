@@ -404,25 +404,17 @@ def build_sandbox_unavailable_approval(
 async def run_shell(command: str, timeout: int = 120, run_in_background: bool = False) -> str:
     """Execute a shell command with security checks.
 
-    IMPORTANT - use dedicated tools instead of shell equivalents. Dedicated tools
-    are easier to review and to grant permission for:
-    - Read files: use read_file, NOT cat/head/tail
-    - Edit files: use edit_file, NOT sed/awk
-    - Create files: use write_file, NOT echo redirection or heredocs
-    - Find files by name: use glob_search, NOT find/ls
-    - Search file contents: use grep_search, NOT grep/rg
-    - Communicate with the user: output text directly in your response,
-      NEVER via echo or shell comments
+    For reading, editing, creating, or searching files, use read_file, edit_file,
+    write_file, glob_search, and grep_search instead of cat, sed, echo redirection,
+    find, or grep: they are easier for the user to review and approve. Talk to the
+    user in your response text rather than through echo.
 
-    Usage notes:
-    - Set run_in_background=true for long-running commands (dev servers, watchers,
-      long builds); monitor with shell_output and stop with shell_kill. Do not use
-      a trailing '&' instead.
-    - No interactive input is supported: avoid interactive flags (e.g. -i) and
-      commands that prompt; use non-interactive alternatives (e.g. --yes).
-    - Oversized output is truncated (~30,000 characters, head and tail kept), so
-      pipe verbose commands through filters (e.g. tail, --quiet) to keep the
-      relevant part.
+    Commands cannot read interactive input, so use non-interactive flags (e.g.
+    --yes) instead of prompts or -i. For long-running commands (dev servers,
+    watchers, long builds), set run_in_background=true rather than appending '&';
+    then monitor with shell_output and stop with shell_kill. Output over about
+    30,000 characters is truncated to its head and tail, so filter verbose
+    commands (tail, --quiet) to keep the part you need.
 
     Args:
         command: The shell command to execute
@@ -588,13 +580,11 @@ async def shell_kill(shell_id: str) -> str:
 async def git_command(command: str, timeout: int = 60) -> str:
     """Execute a git command.
 
-    Git Safety Protocol:
-    - NEVER modify git config.
-    - NEVER run destructive commands (push --force, reset --hard, clean -f,
-      checkout/restore that discards changes) unless the user explicitly requests it.
-    - NEVER use --no-verify or otherwise skip hooks.
-    - If a pre-commit hook fails, the commit did NOT happen: fix the issue and
-      create a NEW commit; do not use --amend (it would rewrite the previous commit).
+    Leave git config unchanged. Run destructive commands (push --force,
+    reset --hard, clean -f, checkout/restore that discards changes) or skip hooks
+    (--no-verify) only when the user asks for it, since these can lose work. If a
+    pre-commit hook fails, the commit did not happen: fix the issue and create a
+    new commit rather than using --amend, which would rewrite the previous commit.
 
     Args:
         command: The git command to execute (with or without leading 'git')

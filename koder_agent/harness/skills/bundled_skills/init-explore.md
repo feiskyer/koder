@@ -1,44 +1,58 @@
 ---
 name: init-explore
-description: Analyze the codebase and generate or improve an AGENTS.md project guide by exploring build files, CI, and architecture. Use when asked to initialize project docs for AI agents, create AGENTS.md from the actual codebase, or refresh a stale AGENTS.md.
+description: Create or refresh AGENTS.md from the actual codebase (build/test commands and cross-file architecture). Use when asked to initialize, generate, or update AGENTS.md for a repository.
 argument_hint: "[extra focus]"
 disable_model_invocation: true
 ---
 
-Analyze this codebase and create an AGENTS.md file, which will be given to future Koder
-instances operating in this repository. Extra focus requested by the user: $ARGUMENTS
-(if empty, ignore).
+Analyze this codebase and write an AGENTS.md that future Koder instances will read at the start
+of every session in this repository. Extra focus from the user: $ARGUMENTS (ignore if empty).
 
-What to add — exactly two kinds of content:
+Because AGENTS.md is loaded every session, every line costs context. A good one is short and
+contains only what an agent can't cheaply work out on its own.
 
-1. **Commonly used commands**: how to build, lint, and run tests — and especially how to
-   run a SINGLE test. Discover every command from real files (package.json,
-   pyproject.toml, Makefile, CI workflow configs, README); do not guess or invent
-   commands, and only ship ones you found evidence for.
-2. **Big-picture architecture**: the structure that requires reading multiple files to
-   understand — how the major pieces connect, where control flows, which modules own
-   which responsibilities. Skip anything visible from a single file.
+## What belongs in it
 
-Usage notes:
-- If AGENTS.md already exists, improve it against the actual codebase instead of
-  regenerating it: fix stale commands, prune dead sections, add what is missing.
-- If other AI-agent config files exist (.cursorrules, .cursor/rules/,
-  .github/copilot-instructions.md, CLAUDE.md), read them and keep the important
-  project facts. If there is a README.md, include the important parts.
-- Do not repeat what is obvious from the directory listing, and do not list every file
-  or component.
-- Do not include generic advice ("write tests", "handle errors gracefully", "never
-  commit secrets").
-- Do not make up sections ("Common Development Tasks", "Tips for Development") unless
-  the content comes from files you actually read.
-- Keep it short: AGENTS.md is read on every session, so every line costs context.
-- Prefix the file with:
+- **Commands**: build, lint, test, and especially how to run a single test. Take each one from
+  real files (package.json, pyproject.toml, Makefile, CI workflows, README) and ship only
+  commands you found evidence for.
+- **Big-picture architecture**: how the major pieces connect, where control flows, which modules
+  own which responsibilities; the things that take several files to understand. Skip anything
+  visible from one file or the directory listing.
+- **Contextual pointers**, not blanket rules. "Use `docs/database.md` for schema changes" helps
+  an agent when it matters; "read `docs/database.md` before every edit" costs context on every
+  unrelated task.
+- **Pre-authorized safe workflows**, where the repo supports them. If local tests run against
+  disposable fixtures, say so ("local tests use disposable fixtures; run them and fix failures
+  without asking") so the agent doesn't stop to ask permission for safe work. Only state this
+  when the evidence supports it; don't pre-authorize anything touching shared or production
+  resources.
+- **Project-specific gotchas** you found evidence for: a required env var, a generated file not
+  to edit by hand, a non-obvious setup step.
 
-  ```
-  # AGENTS.md
+## What to leave out
 
-  This file provides guidance to Koder and other AI agents when working with this repository.
-  ```
+- Generic advice ("write tests", "handle errors gracefully", "never commit secrets") and
+  reminders to run tests or verify work; a capable agent already does that, and the nagging
+  crowds out project-specific content.
+- File-by-file listings or anything obvious from the tree.
+- Invented sections ("Tips for Development", "Common Tasks") not backed by files you read.
 
-When done, show the user a brief summary of what you wrote or changed and why, naming
-the source file each command came from.
+## Existing material
+
+- If AGENTS.md exists, improve it against the current codebase rather than regenerating it: fix
+  stale commands, prune dead sections, add what's missing.
+- If other agent config files exist (.cursorrules, .cursor/rules/,
+  .github/copilot-instructions.md, CLAUDE.md), or a README, carry over the project facts that
+  matter.
+
+Start the file with:
+
+```
+# AGENTS.md
+
+This file provides guidance to Koder and other AI agents when working with this repository.
+```
+
+When done, give the user a brief summary of what you wrote or changed and why, naming the source
+file each command came from.

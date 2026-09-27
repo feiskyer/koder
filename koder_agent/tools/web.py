@@ -68,14 +68,18 @@ def web_search(query: str, max_results: int = 3) -> str:
 
 @function_tool
 def web_fetch(url: str, prompt: str) -> str:
-    """Fetch content from a URL and optionally filter/contextualize with a prompt.
+    """Fetch an http(s) URL and return its text content.
+
+    HTML is converted to plain text and output is capped at 50,000 characters.
+    The page text is returned as-is; prompt is only echoed as a label, not used
+    to filter or summarize.
 
     Args:
-        url: The URL to fetch
-        prompt: Optional context for what to extract from the page
+        url: The http or https URL to fetch
+        prompt: What you are looking for on the page (shown as context only)
 
     Returns:
-        Page content, optionally contextualized by the prompt
+        Page text, or an error message
     """
     try:
         # Validate URL

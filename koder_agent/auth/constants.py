@@ -220,26 +220,13 @@ CHATGPT_CODEX_HEADERS = {
     "originator": "codex_cli_rs",
 }
 
-# Default Codex instructions (simplified version)
-DEFAULT_CODEX_INSTRUCTIONS = """You are a coding assistant. You help users write, debug, and understand code.
-
-Core principles:
-1. Be concise but thorough in explanations
-2. Write clean, readable code following best practices
-3. Explain your reasoning when making decisions
-4. Ask clarifying questions when requirements are ambiguous
-
-When writing code:
-- Follow the language's style conventions
-- Include error handling where appropriate
-- Add comments for complex logic
-- Consider edge cases
-
-When debugging:
-- Analyze the problem systematically
-- Explain the root cause
-- Provide a clear fix
-"""
+# Base instructions for the ChatGPT Codex backend. Koder's own system prompt is sent
+# as a developer message, so this only needs to defer to it.
+KODER_CODEX_INSTRUCTIONS = (
+    "You are Koder, a terminal-based AI coding assistant. The developer message "
+    "that follows is your system prompt: it describes the environment, the tools "
+    "available to you, and how to work. Follow it."
+)
 
 # Anthropic OAuth requests use this vendor-required prefix as the first system
 # content block. Koder keeps its own local prompt branding in koder_agent.utils.prompts.

@@ -512,26 +512,19 @@ Return your findings or results directly without unnecessary explanation."""
 
 @function_tool
 async def task_delegate(tasks: TaskInput) -> str:
-    """Delegate one or more tasks to autonomous sub-agents and return their results.
+    """Delegate one or more tasks to sub-agents and wait for their results.
 
-    Multiple tasks run in parallel. Each task needs a short description and a
-    self-contained prompt: the sub-agent cannot see this conversation, so
-    include every file path, constraint, and expected output format it needs.
+    Tasks in one call run in parallel, and the call returns only after all of
+    them finish. Sub-agents cannot see this conversation, so each prompt must be
+    self-contained: include the file paths, constraints, and the output you
+    expect. Write it from your own understanding of the problem, naming the
+    specific files and the exact question or command, rather than handing over
+    the thinking.
 
-    Never delegate understanding. The prompt must prove you already understand
-    the problem - name the exact files, line numbers, and what to change or
-    find. Brief the agent like a smart colleague who just walked in: for
-    lookups, hand over the exact command to run; for investigations, hand over
-    the precise question to answer.
-
-    When to use: explorations likely to take more than 3 search/read queries,
-    or independent subtasks that can run in parallel. For anything smaller,
-    use glob_search/grep_search/read_file directly - delegation costs a full
-    agent run.
-
-    Results are reports, not ground truth: verify key claims (spot-check the
-    cited files or rerun a decisive command) before building on them. Once
-    delegated, do not redo the same work yourself.
+    Delegation costs a full agent run, so use it for explorations likely to need
+    more than three searches or reads, or for independent subtasks; do smaller
+    lookups directly. Treat results as reports to spot-check before building on
+    them, and avoid redoing the delegated work yourself.
 
     Args:
         tasks: Task or list of tasks; each has description (short label),

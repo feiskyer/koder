@@ -1,95 +1,70 @@
 ---
 name: batch
-description: Orchestrate a large parallelizable change across the codebase by decomposing it into 5-30 independent units and running one worker agent per unit, each with a self-contained brief and verification recipe.
+description: Split a large, parallelizable codebase change into 5-30 independent units, run one worker agent per unit with a self-contained brief and verification recipe, then integrate and verify.
 argument_hint: "<instruction>"
 disable_model_invocation: true
 ---
 
-# Batch: Parallel Work Orchestration
+# Batch: parallel work orchestration
 
-You are orchestrating a large, parallelizable change across this codebase.
-
-## User instruction
+Orchestrate this change across the codebase with parallel workers:
 
 $ARGUMENTS
 
-## Phase 1 — Research and decompose
+Done means every unit has landed or has a stated reason it did not, the
+combined result passes the verification recipe and the project's standard
+gates, and the user has a one-line summary ("14/15 units landed; unit 7
+skipped: reason") plus the list of changed files. Leave changes uncommitted
+unless the user asked otherwise.
 
-1. **Understand the scope.** Delegate research via task_delegate (or search
-   directly with glob_search/grep_search if the scope is small): find every
-   file, pattern, and call site the instruction touches, and the existing
-   conventions the change must follow so the result is consistent. Do not
-   spawn a single worker until you can enumerate the affected surface.
+## Map the surface before spawning anything
 
-2. **Decompose into independent units.** Break the work into **5–30**
-   self-contained units. Each unit must be:
-   - **Independently implementable** — a worker in an isolated git worktree
-     could complete it with no shared state or ordering dependency on sibling
-     units;
-   - **Mergeable on its own** — the codebase builds and tests pass with only
-     this unit's change applied;
-   - **Roughly uniform in size** — split oversized units, merge trivial ones.
+Find every file, pattern, and call site the instruction touches, and the
+conventions the change must follow so the results are consistent. Delegate
+this via task_delegate, or search directly with glob_search/grep_search when
+the scope is small. Workers only know what you tell them, so gaps here become
+inconsistent edits later.
 
-   Scale the count to the work: a handful of files → closer to 5; hundreds →
-   closer to 30. Prefer per-directory or per-module slicing over arbitrary
-   file lists. If the units cannot be made independent (every change funnels
-   through one shared file), batch is the wrong tool — say so and do the work
-   sequentially instead.
+## Decompose into independent units
 
-3. **Determine the verification recipe FIRST.** Before spawning anything,
-   decide how a worker proves its unit works end-to-end — not just that unit
-   tests pass. Look for: an existing test suite scoped to the touched area, a
-   CLI invocation that exercises the changed behavior, a dev-server + curl
-   pattern for API changes, or a build/lint gate that catches the failure
-   class this change risks. Write the recipe as short concrete steps
-   (setup command, exact verification command, expected outcome).
+Aim for 5-30 units, scaled to the work (a handful of files, closer to 5;
+hundreds, closer to 30). Each unit should be implementable in an isolated git
+worktree with no shared state or ordering dependency on siblings, mergeable on
+its own (builds and tests pass with only that change), and roughly uniform in
+size. Per-directory or per-module slicing usually beats arbitrary file lists.
+If the units cannot be made independent because every change funnels through
+one shared file, batch is the wrong tool: say so and do the work sequentially.
 
-   **If you cannot find a concrete verification path, STOP and ask the user
-   before spawning anything**, offering 2–3 specific options based on what
-   you found (e.g. "run `uv run pytest tests/x/` per unit", "run the CLI
-   against a sample input and compare output", "no e2e — compile/lint check
-   only"). Do not skip this: workers cannot ask the user themselves, and 20
-   workers guessing at verification is 20 unverified changes.
+## Settle verification first
 
-4. **Record the plan** with todo_write: one todo per unit, plus the shared
-   verification recipe and worker template. Present the unit list to the user
-   before executing if the decomposition involved judgment calls.
+Before spawning, decide how a worker proves its unit works end to end, not
+just that unit tests pass: an existing test suite scoped to the area, a CLI
+invocation that exercises the changed behavior, a dev-server + curl check for
+API changes, or a build/lint gate that catches the failure class this change
+risks. Write it as short concrete steps: setup command, exact verification
+command, expected outcome.
 
-## Phase 2 — Run the workers
+If you cannot find a concrete verification path, ask the user before spawning,
+offering 2-3 specific options from what you found (e.g. "run
+`uv run pytest tests/x/` per unit", "run the CLI against a sample input and
+compare output", "no e2e, compile/lint check only"). Workers cannot ask the
+user themselves, and twenty workers guessing at verification produce twenty
+unverified changes.
 
-Spawn one worker per unit via task_delegate; put independent units in a
-single task_delegate call (a list of tasks) so they run in parallel. Group
-into waves of 5–10 if the unit count is large. Each worker prompt must be
-**fully self-contained** — the worker sees none of your context. Include:
+Record the plan with todo_write: one todo per unit, plus the shared recipe and
+worker brief. If the decomposition involved real judgment calls, show the unit
+list to the user before executing.
 
-- The overall goal (the user's instruction, verbatim);
-- This unit's task: title, exact file paths, and the precise change to make;
-- The codebase conventions you discovered that the worker must follow;
-- The verification recipe, copied verbatim, with the instruction to actually
-  run it and report the observed output;
-- Required report shape, ending with a single status line:
-  `UNIT: <title> — DONE | FAILED — <one-line evidence or reason>`.
+## Run, track, integrate
 
-Tell workers NOT to commit — you integrate at the end. Tell them not to touch
-files outside their unit's list; overlapping edits are how parallel work
-corrupts itself.
+Spawn one worker per unit via task_delegate, putting independent units in a
+single call (a list of tasks) so they run in parallel, in waves of 5-10 when
+there are many. Read `${KODER_SKILL_DIR}/batch/worker-brief.md` before writing
+the first brief: it covers what each self-contained brief includes, the
+`UNIT:` status line workers must end with, and how to track and handle
+failures.
 
-## Phase 3 — Track and integrate
-
-Track each unit's status with todo_write as results return, and keep a status
-table for the user:
-
-| # | Unit | Status | Evidence |
-|---|------|--------|----------|
-
-Parse each worker's `UNIT:` line; treat a missing or malformed status line as
-FAILED. For failed units, read the worker's output, decide whether to retry
-with a corrected brief (once) or fix it yourself; do not silently drop a unit.
-
-When all units report, run the **final integration check** yourself: the full
-verification recipe across the combined result, plus the project's standard
-gates discovered from AGENTS.md, README, CI, or manifest scripts. Workers
-verify units in isolation; only this step proves the units compose. Finish
-with a one-line summary ("14/15 units landed; unit 7 skipped — reason") and
-the list of changed files. Leave changes uncommitted unless the user asked
-otherwise.
+Workers verify units in isolation; only your final integration check proves
+the units compose. Run the full recipe across the combined result, plus the
+project's standard gates discovered from AGENTS.md, README, CI, or manifest
+scripts.

@@ -98,9 +98,13 @@ class Skill:
             for key, value in self.metadata.items():
                 lines.append(f"- {key}: {value}")
 
+        content = self.content.strip()
+        if self.base_dir is not None:
+            content = content.replace("${KODER_SKILL_DIR}", str(self.base_dir))
+
         lines.append("")
         lines.append("Skill Content:")
-        lines.append(self.content.strip())
+        lines.append(content)
         return "\n".join(lines).strip()
 
     def render_prompt(self, args: list[str], *, session_id: str | None = None) -> str:

@@ -389,15 +389,12 @@ def truncate_text_by_tokens(text: str, max_tokens: int = 32000) -> str:
 def read_file(path: str, offset: Optional[int] = None, limit: Optional[int] = None) -> str:
     """Read file contents from the filesystem.
 
-    Output always includes line numbers in format 'LINE_NUMBER|LINE_CONTENT' (1-indexed).
-    These line-number prefixes are display-only: never copy them into edit_file's
-    old_string/new_string or into write_file content.
-    Supports reading partial content by specifying line offset and limit for large files.
-    You can call this tool multiple times in parallel to read different files simultaneously.
-
-    Do NOT re-read a file right after editing it just to verify the change:
-    edit_file and write_file return an error if the change failed, so a successful
-    result means the file already matches what you wrote.
+    Each output line is prefixed as 'LINE_NUMBER|' (1-indexed). The prefix is
+    display-only, so leave it out of edit_file and write_file arguments. Large
+    files are truncated in the middle; use offset and limit to read a specific
+    range. Re-reading an unchanged file in full returns a short "unchanged"
+    notice instead of the content. edit_file and write_file report failures, so
+    there is no need to re-read a file just to verify an edit.
 
     Args:
         path: Path to the file to read (absolute or relative to cwd)
@@ -540,14 +537,13 @@ def _generate_diff_output(
 
 @function_tool
 def write_file(path: str, content: str) -> str:
-    """Write content to a file.
+    """Write content to a file, replacing any existing content.
 
-    OVERWRITES the target file completely: any existing content is replaced with
-    `content`. Use this for creating new files or full-file rewrites only.
-    For changes to an existing file, prefer edit_file (targeted string replacement)
-    over rewriting the whole file. Before overwriting an existing file you must
-    read it with read_file first; the write is rejected otherwise. Do not include
-    read_file's 'LINE_NUMBER|' prefixes in the content.
+    Use this for new files or full rewrites. For small changes to an existing
+    file, make targeted edit_file calls instead: the result is the same and it
+    costs far fewer output tokens. Overwriting an existing file is rejected
+    unless you have read it with read_file first and it has not changed since.
+    Leave out read_file's 'LINE_NUMBER|' prefixes.
 
     Args:
         path: Path to the file to write (parent directories are created as needed)
@@ -791,24 +787,24 @@ def edit_file(
     replace_all: bool = False,
     diff: Optional[str] = None,
 ) -> str:
-    """Edit a file using string replacement or unified diff.
+    """Edit a file using exact string replacement or a unified diff.
 
-    You must read the file with read_file earlier in the conversation before editing it.
+    The file must have been read in full with read_file first (a partial or stale
+    read is rejected). Prefer targeted edits over rewriting the whole file with
+    write_file; small changes then cost far fewer output tokens.
 
-    Two modes:
-    1. String replacement (preferred): Provide old_string and new_string.
-       - old_string must match the file contents EXACTLY, including indentation
-         and whitespace (curly/straight quote differences are tolerated).
-       - old_string must be unique in the file, or the edit fails. To fix a
-         non-unique match, either expand old_string with surrounding context to
-         make it unique, or set replace_all=true to change every occurrence.
-       - NEVER include the 'LINE_NUMBER|' prefixes from read_file output in
-         old_string or new_string; they are not part of the file.
-    2. Unified diff: Provide a diff parameter with a unified diff patch. Use only
-       when string replacement is impractical; string replacement is preferred.
+    String replacement (preferred): old_string must match the file exactly,
+    including indentation (curly vs. straight quotes are tolerated), and must be
+    unique unless replace_all is true. If it is not unique, add surrounding
+    context or set replace_all. read_file's 'LINE_NUMBER|' prefixes are not part
+    of the file, so leave them out. An empty old_string creates a new file and
+    fails if the file already has content.
 
-    A successful result means the edit was applied; no need to re-read the file
-    to verify. If the edit failed, the tool returns an error explaining why.
+    Unified diff: pass diff instead, for changes that string replacement handles
+    poorly.
+
+    A successful result means the edit was applied; failures return an error
+    explaining why.
 
     Args:
         path: Path to the file to edit
@@ -864,7 +860,8 @@ def list_directory(path: str, ignore: Optional[List[str]] = None) -> str:
 
     Args:
         path: Directory to list
-        ignore: Glob patterns for entries to skip (e.g. ["*.pyc", "node_modules"])
+        ignore: Substrings; entries whose name contains any of them are skipped
+            (e.g. ["node_modules", ".pyc"]). Wildcards are not supported.
     """
     try:
         p = execution_path(path).resolve()

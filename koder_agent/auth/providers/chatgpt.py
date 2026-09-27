@@ -25,8 +25,8 @@ from koder_agent.auth.codex_prompts import CODEX_PROMPTS
 from koder_agent.auth.constants import (
     CHATGPT_CODEX_BASE,
     CHATGPT_CODEX_HEADERS,
-    DEFAULT_CODEX_INSTRUCTIONS,
     JWT_CLAIM_PATH,
+    KODER_CODEX_INSTRUCTIONS,
     OPENAI_AUTH_URL,
     OPENAI_CALLBACK_PATH,
     OPENAI_CALLBACK_PORT,
@@ -225,6 +225,8 @@ class ChatGPTOAuthLLM(CustomLLM):
         super().__init__()
         self.provider_id = "chatgpt"
         self._account_id: Optional[str] = None
+        # Model families whose backend rejected KODER_CODEX_INSTRUCTIONS.
+        self._codex_prompt_families: set[str] = set()
 
     async def _get_access_token(self) -> Optional[str]:
         """Get OAuth access token for ChatGPT."""
@@ -426,14 +428,43 @@ class ChatGPTOAuthLLM(CustomLLM):
         return "gpt-5.1"
 
     async def _get_codex_instructions(self, normalized_model: str) -> str:
-        """Load bundled Codex system instructions."""
+        """Return the base instructions for the Codex backend request."""
         model_family = self._get_model_family(normalized_model)
-        instructions = CODEX_PROMPTS.get(model_family)
-        if instructions:
-            return instructions
+        if model_family in self._codex_prompt_families:
+            return CODEX_PROMPTS[model_family]
+        return KODER_CODEX_INSTRUCTIONS
 
-        logger.error("Missing bundled instructions for %s; using default.", model_family)
-        return DEFAULT_CODEX_INSTRUCTIONS
+    async def _post_codex(
+        self,
+        session: aiohttp.ClientSession,
+        body: Dict[str, Any],
+        headers: Dict[str, str],
+    ) -> aiohttp.ClientResponse:
+        """POST to the Codex backend, falling back to the bundled Codex prompt
+        once if the backend rejects Koder's base instructions."""
+        response = await session.post(
+            f"{CHATGPT_CODEX_BASE}/codex/responses", json=body, headers=headers
+        )
+        if response.ok:
+            return response
+
+        error_text = await response.text()
+        response.release()
+        model_family = self._get_model_family(body.get("model", ""))
+        if (
+            response.status == 400
+            and "instruction" in error_text.lower()
+            and body.get("instructions") == KODER_CODEX_INSTRUCTIONS
+            and model_family in CODEX_PROMPTS
+        ):
+            logger.info(
+                "Codex backend rejected base instructions for %s; using bundled Codex prompt.",
+                model_family,
+            )
+            self._codex_prompt_families.add(model_family)
+            body["instructions"] = CODEX_PROMPTS[model_family]
+            return await self._post_codex(session, body, headers)
+        raise ValueError(f"ChatGPT OAuth API error ({response.status}): {error_text}")
 
     def _convert_content_to_input(self, content: Any, role: str = "user") -> List[Dict[str, Any]]:
         """Convert message content into Codex input content array.
@@ -593,7 +624,7 @@ class ChatGPTOAuthLLM(CustomLLM):
             "stream": True,  # Always stream for Codex API
         }
 
-        # Use Codex CLI instructions (required by ChatGPT backend)
+        # The backend requires an instructions field; see _post_codex for the fallback.
         body["instructions"] = await self._get_codex_instructions(model_name)
 
         # Add include for encrypted reasoning content (required for stateless mode)
@@ -881,15 +912,7 @@ class ChatGPTOAuthLLM(CustomLLM):
             headers["session_id"] = prompt_cache_key
 
         async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{CHATGPT_CODEX_BASE}/codex/responses",
-                json=body,
-                headers=headers,
-            ) as response:
-                if not response.ok:
-                    error_text = await response.text()
-                    raise ValueError(f"ChatGPT OAuth API error ({response.status}): {error_text}")
-
+            async with await self._post_codex(session, body, headers) as response:
                 # Collect all SSE lines
                 response_lines = []
                 async for line in self._iter_sse_lines(response.content):
@@ -946,18 +969,8 @@ class ChatGPTOAuthLLM(CustomLLM):
             headers["conversation_id"] = prompt_cache_key
             headers["session_id"] = prompt_cache_key
 
-        url = f"{CHATGPT_CODEX_BASE}/codex/responses"
-
         async with aiohttp.ClientSession() as session:
-            async with session.post(
-                url,
-                json=body,
-                headers=headers,
-            ) as response:
-                if not response.ok:
-                    error_text = await response.text()
-                    raise ValueError(f"ChatGPT OAuth API error ({response.status}): {error_text}")
-
+            async with await self._post_codex(session, body, headers) as response:
                 chunk_index = 0
                 has_tool_calls = False
                 final_response_obj: Optional[Dict[str, Any]] = None

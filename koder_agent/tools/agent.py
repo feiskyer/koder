@@ -334,6 +334,12 @@ async def agent_tool(
 ) -> str:
     """Launch a new agent to handle complex, multi-step tasks autonomously.
 
+    By default this waits for the agent to finish and returns its result. With
+    run_in_background=true it returns an agent_id and output_file immediately.
+    Unless context='fork', the agent starts without this conversation, so the
+    prompt must be self-contained. subagent_type defaults to 'general-purpose';
+    an unknown type returns the list of available agents.
+
     Args:
         description: A short (3-5 word) description of the task.
         prompt: The task for the agent to perform.

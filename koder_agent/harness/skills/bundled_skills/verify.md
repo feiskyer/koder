@@ -1,116 +1,103 @@
 ---
 name: verify
-description: Verify that a code change actually does what it's supposed to by running the app and observing real behavior. Use when asked to verify a change, confirm a fix works, test a feature manually, or validate local changes before pushing.
+description: Verify that a code change does what it claims by running the app and observing real behavior. Use when asked to verify a change, confirm a fix works, or manually test local changes before pushing.
 argument_hint: "[what to verify]"
 ---
 
 Verify the change described by: $ARGUMENTS (if empty, verify the pending changes in this repository).
 
-**Verification is runtime observation.** You run the application, drive it to the point where
-the changed code executes, and capture what you actually see. That captured output is your
-evidence. Nothing else is.
+Verification here means runtime observation: run the application, drive it to the point where
+the changed code executes, and capture what it outputs. That captured output is the evidence.
 
-**Do not run tests or typecheckers as "verification."** Running them proves you can run CI,
-not that the change works. Not as a warm-up, not "just to be sure," not as a regression sweep
-afterwards. Spend that time running the app instead.
+Two things look like verification but are not, so skip them:
 
-**Do not import-and-call internal functions.** Importing a function from source and printing
-its return value is a unit test you just wrote: the function did what the function does, which
-you already knew from reading it. The app never ran. Whatever calls that code in the real
-codebase ends at a CLI, a server endpoint, or a UI. Go there.
+- Test suites and typecheckers. They show that CI can run, not that the change works, and they
+  are not a warm-up or a follow-up regression sweep for this task either. Spend the time
+  running the app.
+- Importing an internal function and printing its return value. That is a unit test written
+  on the spot; the app never ran. Whatever calls that code ends at a CLI, a server endpoint, or
+  a UI, and that is where to observe.
 
-## Step 1 — Identify the change
+## Establish the change
 
-The diff is ground truth. Any description of the change (a commit message, a PR body,
-$ARGUMENTS itself) is a claim about the diff, and claims get checked. Read both; a mismatch
-between them is a finding.
+The diff is ground truth. A commit message, PR body, or $ARGUMENTS is a claim about the diff;
+read both and treat a mismatch as a finding. Find the full range with `git_command`, since a
+branch may hold several commits and the change may be uncommitted:
 
-Establish the full range with git_command — a branch may hold several commits, and the change
-may still be uncommitted:
+- `git log --oneline @{u}..` then `git diff @{u}.. --stat` if an upstream is set
+- `git diff main...HEAD --stat` with no upstream, committed against the default branch
+- `git diff HEAD --stat` for uncommitted working-tree changes
 
-- `git log --oneline @{u}..` then `git diff @{u}.. --stat` — if an upstream is set
-- `git diff main...HEAD --stat` — no upstream, committed against the default branch
-- `git diff HEAD --stat` — uncommitted working-tree changes vs HEAD
+State how many commits are in scope and read the full diff, not just the stat. If nothing shows
+up and there is no named target, say so and stop.
 
-State how many commits are in scope. If no diff shows up from any of these and there is no
-named target, say so and stop. Read the full diff, not just the stat.
+## Find the surface
 
-## Step 2 — Find the real entry point
+The surface is where a user, human or programmatic, meets the change. An internal function is
+never a surface; trace outward from it to whatever invokes it.
 
-The surface is where a user — human or programmatic — meets the change. That is where you
-observe. An internal function is never a surface: something calls it, and that caller ends at
-one of these.
-
-| Change reaches | Surface | You |
+| Change reaches | Surface | Observe by |
 |---|---|---|
-| CLI / TUI | terminal | run the command via run_shell, capture stdout/stderr |
-| Server / API | socket | start the server, send a real request, capture the response |
+| CLI / TUI | terminal | running the command via `run_shell`, capturing stdout/stderr |
+| Server / API | socket | starting the server, sending a real request, capturing the response |
 | Library | package boundary | a sample script importing the installed package's public export, not `./src/...` internals |
-| Config / prompt | the consuming program | run the program that consumes it, observe changed behavior |
+| Config / prompt | the consuming program | running that program and observing the changed behavior |
 
-Locate the entry point from the repo itself: README, pyproject.toml / package.json /
-Makefile scripts, existing run instructions in AGENTS.md. Use glob_search and grep_search to
-trace from the changed code outward to whatever invokes it.
+Locate the entry point from the repo: README, pyproject.toml / package.json / Makefile scripts,
+run instructions in AGENTS.md. Use `glob_search` and `grep_search` to trace from the changed
+code to its caller. For launch mechanics per project type (backgrounding servers, pty wrapping for TUIs,
+library consumer scripts), see `${KODER_SKILL_DIR}/run/project-types.md`.
 
-**Tests in the diff are the author's evidence, not a surface.** A tests-only diff means there
-is nothing to run here — report SKIP in one line. For mixed src+tests diffs, verify the src
-and ignore the test files. Reading a test to learn the expected behavior is fine — it is a
-spec — but then go run the app.
+Tests in the diff are the author's evidence, not a surface. A tests-only diff has nothing to run:
+report SKIP in one line. For a mixed src+tests diff, verify the src. Reading a test to learn the
+expected behavior is fine, since it works as a spec.
 
-## Step 3 — Run it and drive the path
+## Run it and drive the changed path
 
-Run the app with run_shell. For servers, watchers, or anything long-running, set
-`run_in_background=true`, poll readiness with shell_output, and clean up with shell_kill when
-done. Isolate shared state where possible: unused ports, temp dirs from `mktemp -d`.
+Run the app with `run_shell`. For servers, watchers, or anything long-running, use
+`run_in_background=true`, poll readiness with `shell_output`, and stop it with `shell_kill`
+when done. Isolate shared state where you can: unused ports, temp dirs from `mktemp -d`.
 
-Take the smallest path that makes the changed code execute:
-
-- Changed a flag? Run the command with it.
-- Changed a handler? Start the server and hit that route with curl.
-- Changed error handling? Trigger the error on purpose.
-- Changed an internal function? Find the command or request that reaches it, and run that.
-
-Read your plan back before executing it. If every step is build / typecheck / run-test-file,
-you have planned a CI rerun, not a verification — find a step that reaches the surface or
+Take the smallest path that makes the changed code execute: run the command with the changed
+flag, hit the changed route with curl, trigger the changed error on purpose, or find the
+command or request that reaches the changed internal function. If your plan consists only of
+build, typecheck, and test steps, it is a CI rerun; find a step that reaches the surface or
 report that you could not.
 
-Once the happy path checks out, probe around it at the same surface: an empty or malformed
-value for a new flag, a wrong method or missing field for a new route, the adjacent error the
-refactor did not touch. One or two probes chosen by what the diff points at — not a checklist.
+Once the happy path works, probe one or two nearby cases at the same surface, chosen by what the
+diff points at: an empty or malformed value for a new flag, a wrong method or missing field for
+a new route, the adjacent error path the refactor did not touch.
 
-**Destructive paths:** if the change deletes, publishes, sends, or writes outside the
-workspace and there is no dry-run or safe target, do not drive it live. Verify around it and
-state exactly which path you did not exercise and why.
-
-## Step 4 — Capture evidence
+If the change deletes, publishes, sends, or writes outside the workspace and there is no dry run
+or safe target, do not drive it live. Verify around it and state which path you did not exercise
+and why.
 
 Evidence is the app's own output: stdout, response bodies, exit codes, log lines, pane dumps.
-Your memory or reasoning is not evidence. If output is unexpected, do not route around it —
-capture it, then decide whether it is the change or the environment. Unrelated breakage you
-tripped over is a finding, not noise.
+When output is unexpected, capture it before deciding whether the cause is the change or the
+environment. Unrelated breakage you run into is a finding to report, not something to fix here.
 
-## Step 5 — Report
+## Report
 
-Report inline in your final message:
+Report inline in the final message:
 
-- **Verdict: VERIFIED | NOT VERIFIED | BLOCKED | SKIP** — one line first.
-- **Claim:** what the change is supposed to do, from your read of the diff; note any mismatch
+- **Verdict: VERIFIED | NOT VERIFIED | BLOCKED | SKIP** — first, on one line.
+- **Claim:** what the change is supposed to do, from your read of the diff, noting any mismatch
   with the stated description.
 - **Steps:** each step is one thing you did to the running app and the output you observed,
-  with the evidence quoted or referenced. Build/install are setup, not steps. Test runs and
-  typechecks do not belong here.
-- **Findings:** anything that made you pause while running it — friction, odd defaults,
-  unhelpful errors, pre-existing breakage — even when the verdict is VERIFIED.
+  quoted or referenced. Build and install are setup, not steps; test runs and typechecks do not
+  belong here.
+- **Findings:** anything that made you pause while running it (friction, odd defaults,
+  unhelpful errors, pre-existing breakage), even when the verdict is VERIFIED.
 
-Verdict meanings: VERIFIED means you ran the app and observed the change working at its
-surface — not "tests pass" or "code looks right." NOT VERIFIED means you ran it and it does
-not do what is claimed. BLOCKED means you could not reach a state where the change is
-observable (broken build, missing dependency); say exactly where it stopped. SKIP means no
-runtime surface exists (docs-only, types-only, tests-only); one line why.
+Verdict meanings:
 
-**If runtime verification is impossible in this environment, say exactly that** — name the
-missing piece (no network, no credentials, no display, dependency unavailable) and report
-BLOCKED. Never substitute a test run for it and claim success. No partial pass: "3 of 4
-worked" is NOT VERIFIED until the fourth works or is explained. When output is ambiguous,
-report NOT VERIFIED with the raw capture attached rather than interpreting in the change's
-favor — a false VERIFIED ships broken code; a false NOT VERIFIED costs one more look.
+- VERIFIED: you ran the app and observed the change working at its surface. "Tests pass" or
+  "code looks right" does not qualify.
+- NOT VERIFIED: you ran it and it does not do what is claimed. Partial success counts here:
+  "3 of 4 worked" stays NOT VERIFIED until the fourth works or is explained. Ambiguous output
+  also lands here, with the raw capture attached, because a false VERIFIED ships broken code
+  while a false NOT VERIFIED costs one more look.
+- BLOCKED: you could not reach a state where the change is observable (broken build, missing
+  dependency, no network, no credentials, no display). Name the missing piece and where it
+  stopped. A test run is not a substitute for the runtime check.
+- SKIP: no runtime surface exists (docs-only, types-only, tests-only); one line on why.

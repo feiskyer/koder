@@ -147,24 +147,21 @@ async def create_goal(objective: str, token_budget: Optional[int] = None) -> str
 
 @function_tool
 async def update_goal(status: str) -> str:
-    """Update the existing goal.
+    """Mark the existing goal complete or blocked.
 
-    Use this tool only to mark the goal achieved or genuinely blocked.
-    Set status to `complete` only when the objective has actually been achieved and no required work remains.
-    Set status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change.
-    If the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again.
-    Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`.
-    Do not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.
-    Do not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work.
-    You cannot use this tool to pause, resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system.
-    When marking a budgeted goal achieved with status `complete`, report the final token usage from the tool result to the user.
+    Use `complete` only when the objective is achieved and no required work
+    remains; a nearly exhausted budget or stopping work is not completion. Use
+    `blocked` only when the same blocking condition has repeated for at least
+    three consecutive goal turns (counting the original turn and automatic
+    continuations) and progress needs user input or an external change; hard,
+    slow, or uncertain work is not blocked. After a blocked goal is resumed, the
+    count starts over. Once the threshold is met, set `blocked` rather than
+    leaving the goal active. Pausing, resuming, and budget or usage limits are
+    controlled by the user or system. When completing a budgeted goal, report the
+    final token usage from the result to the user.
 
     Args:
-        status: Required. Set to `complete` only when the objective is achieved and
-            no required work remains. Set to `blocked` only after the same blocking
-            condition has recurred for at least three consecutive goal turns and
-            the agent is at an impasse. After a previously blocked goal is resumed,
-            the resumed run starts a fresh blocked audit.
+        status: Required. `complete` or `blocked`, under the conditions above.
     """
     from koder_agent.core.goals import GoalStatus, GoalUpdate
 

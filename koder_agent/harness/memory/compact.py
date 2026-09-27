@@ -328,33 +328,31 @@ def compact_messages(
     )
 
 
-COMPACTION_SUMMARY_PROMPT = """You are summarizing a conversation between a user and an AI coding assistant to preserve critical context while reducing token usage.
+COMPACTION_SUMMARY_PROMPT = """You are summarizing a conversation between a user and an AI coding assistant. The summary replaces the transcript, and the work will continue from it in a new context window, so include everything needed to carry on without redoing work or asking the user to repeat constraints or context.
 
-First, write an <analysis> section where you think through the conversation, identify patterns, and determine what's most important. This section will be stripped from the final output.
+First, write an <analysis> section where you work out what matters. It is stripped from the final output.
 
-Then, write a <summary> section with exactly these 9 numbered sections:
+Then write a <summary> section with these 9 numbered sections. Use the analysis and summary tags only as section delimiters; do not nest or repeat them inside a section, and escape them when quoting examples.
 
-Use the analysis and summary tags only as section delimiters. Do not nest or repeat them inside a section; escape them when quoting examples.
+1. **Primary Request and Intent**: What the user is trying to achieve, including every explicit requirement.
 
-1. **Primary Request and Intent**: What is the user's main goal or problem they're trying to solve?
+2. **Key Technical Concepts**: Frameworks, libraries, APIs, and patterns central to the work.
 
-2. **Key Technical Concepts**: What frameworks, libraries, APIs, or technical patterns are central to this conversation?
+3. **Files and Code Sections**: Files, functions, and code examined or modified, with paths and why each matters. Include short snippets where the exact code is needed to continue.
 
-3. **Files and Code Sections**: What specific files, modules, functions, or code sections were discussed or modified? Include file paths.
+4. **Errors and Fixes**: Problems that came up and how each was resolved, with exact error messages when they matter.
 
-4. **Errors and Fixes**: What errors occurred and how were they resolved? Include stack traces or error messages if critical.
+5. **Problem Solving**: Approaches raised, tried, or set aside, and why.
 
-5. **Problem Solving**: What approaches were tried? What worked and what didn't? What debugging steps were taken?
+6. **All User Messages**: Every user message, verbatim or as close to it as possible.
 
-6. **All User Messages**: List every user message verbatim or as close as possible. This ensures no user intent is lost.
+7. **Pending Tasks**: Anything still open, unresolved, or promised.
 
-7. **Pending Tasks**: What tasks or action items remain unfinished or were mentioned for later?
+8. **Current Work**: Exactly where things stand: what was just completed and what was in progress when the conversation was cut.
 
-8. **Current Work**: What is the current state? What was just completed or is in progress?
+9. **Optional Next Step**: The next action that the most recent request already calls for, if any. Do not invent new work.
 
-9. **Optional Next Step**: Based on the conversation flow, what is the likely next step or question the user might ask?
-
-Keep each section concise but complete. If a section doesn't apply, write "N/A" for that section.
+Preserve these exactly, even at the cost of length: anything the user asked for, decided, agreed, ruled out, or set as a preference, constraint, or boundary; and details that would be hard to reconstruct, such as names, numbers, paths, commands, exact wording, and links. Keep what the user said close to their own words. The assistant's own explanations and reasoning can be condensed to what they concluded or produced. Keep everything else concise. If a section doesn't apply, write "N/A".
 
 The conversation to summarize is below. Produce your <analysis> followed by <summary>."""
 
