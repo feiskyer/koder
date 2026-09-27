@@ -288,21 +288,27 @@ def test_direct_manual_skill_invocation_renders_without_model(tmp_path, monkeypa
     assert result == "Manual fixture"
 
 
-def test_direct_remember_skill_persists_project_memory(tmp_path, monkeypatch):
+def test_remember_skill_is_handled_by_the_model(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+
+    class _Scheduler:
+        session = type("Session", (), {"session_id": "remember-session"})()
+        prompts: list[str] = []
+
+        async def handle(self, prompt: str, render_output: bool = True) -> str:
+            self.prompts.append(prompt)
+            return "model handled remember"
+
+    scheduler = _Scheduler()
     handler = HarnessInteractiveCommandHandler()
 
     result = asyncio.run(
-        handler.handle_slash_input("/remember durable fixture memory", scheduler=None)
+        handler.handle_slash_input("/remember durable fixture memory", scheduler=scheduler)
     )
 
-    assert "remember: saved" in result
-    assert "type: project" in result
-    memory_files = list((tmp_path / ".koder" / "memory").glob("*.md"))
-    assert any(path.name != "MEMORY.md" for path in memory_files)
-    assert "durable fixture memory" in (tmp_path / ".koder" / "memory" / "MEMORY.md").read_text(
-        encoding="utf-8"
-    )
+    assert result == "model handled remember"
+    assert "Save the following to persistent memory: durable fixture memory" in scheduler.prompts[0]
+    assert not (tmp_path / ".koder" / "memory").exists()
 
 
 def test_memory_command_lists_shows_approves_and_rejects_candidates(tmp_path, monkeypatch):

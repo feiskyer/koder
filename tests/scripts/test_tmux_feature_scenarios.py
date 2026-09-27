@@ -886,7 +886,9 @@ def test_memory_scenario_is_acceptance_backed_by_project_user_and_remember_files
     scenario = manifest["slash_commands"]["memory"]
 
     assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {"KODER_MEMORY_MARKER": "memory-seed-ok"}
+    assert scenario["env"]["KODER_MEMORY_MARKER"] == "memory-seed-ok"
+    assert scenario["env"]["KODER_BASE_URL"] == "$FAKE_OPENAI_URL"
+    assert scenario["fake_openai"]["scenario"] == "remember_memory_tool"
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
     assert scenario["turns"][0] == {
@@ -908,8 +910,8 @@ def test_memory_scenario_is_acceptance_backed_by_project_user_and_remember_files
     assert "[user] user-note.md: user memory marker" in seeded_listing["expect_all"]
     remember_turn = scenario["turns"][3]
     assert remember_turn["send"] == "/remember remembered memory marker"
-    assert "remember: saved" in remember_turn["expect_all"]
-    assert "index: .koder/memory/MEMORY.md" in remember_turn["expect_all"]
+    assert "remember memory saved" in remember_turn["expect_all"]
+    assert "Allow this" in remember_turn["expect_not"]
     final_listing = scenario["turns"][4]
     assert final_listing["send"] == "/memory"
     assert "Found 3 memory files" in final_listing["expect_all"]
@@ -3279,7 +3281,7 @@ def test_memory_and_session_scenario_is_acceptance_backed_by_durable_state():
     assert scenario["acceptance_artifacts"]
     assert any(
         turn.get("send") == "/remember alpha-memory durable marker"
-        and "remember: saved" in turn.get("expect_all", [])
+        and "remember-session memory saved" in turn.get("expect_all", [])
         for turn in scenario["turns"]
     )
     assert any(turn.get("send") == "/clear" for turn in scenario["turns"])

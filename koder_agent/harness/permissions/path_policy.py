@@ -78,6 +78,22 @@ def _is_dangerous_path(normalized: Path, roots: list[Path]) -> bool:
     return False
 
 
+def _is_memory_file(normalized: Path, workspace_root: Path) -> bool:
+    """Markdown files directly inside the project or user memory directory.
+
+    Memory files are plain markdown that Koder writes as part of /remember and
+    its memory system; the rest of .koder/ (settings, hooks, skills) stays
+    protected because it can change what Koder executes.
+    """
+    if normalized.suffix != ".md":
+        return False
+    memory_dirs = {
+        (workspace_root / ".koder" / "memory").resolve(),
+        (Path.home() / ".koder" / "memory").resolve(),
+    }
+    return normalized.parent in memory_dirs
+
+
 @dataclass(frozen=True)
 class PathAccessDecision:
     """Decision for a single filesystem path access."""
@@ -188,6 +204,16 @@ def evaluate_path_access(
             allowed=False,
             requires_approval=True,
             reason="path escapes workspace",
+        )
+
+    if operation == "write" and _is_memory_file(normalized, root):
+        return PathAccessDecision(
+            path=path,
+            normalized_path=str(normalized),
+            operation=operation,
+            allowed=True,
+            requires_approval=False,
+            reason="memory file write allowed",
         )
 
     in_workspace = any(_path_within(normalized, allowed_root) for allowed_root in roots)

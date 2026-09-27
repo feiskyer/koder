@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -24,6 +25,7 @@ _TOOL_SCENARIOS = (
     "sandbox_shell_tool",
     "git_query_mutation",
     "sed_query_mutation",
+    "remember_memory_tool",
 )
 _RETRY_SCENARIOS = {
     "streaming_tool_retry_429": 429,
@@ -1439,6 +1441,15 @@ class _Handler(BaseHTTPRequestHandler):
             if self.scenario == "streaming_subagent_tool":
                 self._handle_subagent_tool_scenario(body)
                 return
+            if (
+                self.scenario == "remember_memory_tool"
+                and _ux_tool_rounds(body.get("messages")) == 1
+            ):
+                if body.get("stream"):
+                    self._send_tool_call_stream(body)
+                else:
+                    self._send_json(self._tool_call_completion(body))
+                return
             if self.scenario == "streaming_tool_error" and self._request_has_tool_output(body):
                 self._send_error(self.response_text)
                 return
@@ -2277,6 +2288,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _tool_call_payloads(self, body: dict[str, Any]) -> list[dict[str, Any]]:
         if self.scenario in _APPROVAL_SCENARIOS:
             return _approval_calls(self.scenario)
+        if self.scenario == "remember_memory_tool":
+            return self._remember_tool_calls(body)
         if not self._eight_subagents(body):
             return [self._tool_call_payload(body)]
         return self._eight_tool_call_payloads(self._subagent_child(body))
@@ -2311,6 +2324,39 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
             for group, children in _EIGHT_SUBAGENT_GROUPS.items()
+        ]
+
+    @classmethod
+    def _remember_tool_calls(cls, body: dict[str, Any]) -> list[dict[str, Any]]:
+        """Save the /remember argument the way the remember skill asks the model to:
+        read the index and write the memory file, then append the index entry."""
+        messages = body.get("messages")
+        text = _ux_user_text(messages)
+        match = re.search(r"Save the following to persistent memory: ([^\n]+)", text)
+        fact = match.group(1).strip() if match else "unparsed remember request"
+        slug = "-".join(re.findall(r"[a-z0-9]+", fact.lower())) or "memory"
+        memory_path = f".koder/memory/{slug}.md"
+        index_path = ".koder/memory/MEMORY.md"
+        if _ux_tool_rounds(messages) == 0:
+            return [
+                cls._function_tool_call(
+                    "call_koder_remember_read", "read_file", {"path": index_path}
+                ),
+                cls._function_tool_call(
+                    "call_koder_remember_write",
+                    "write_file",
+                    {
+                        "path": memory_path,
+                        "content": f"---\ntype: project\ndescription: {fact}\n---\n\n{fact}\n",
+                    },
+                ),
+            ]
+        return [
+            cls._function_tool_call(
+                "call_koder_remember_index",
+                "append_file",
+                {"path": index_path, "content": f"- {fact}: {memory_path}\n"},
+            )
         ]
 
     def _tool_call_payload(self, body: dict[str, Any] | None = None) -> dict[str, Any]:

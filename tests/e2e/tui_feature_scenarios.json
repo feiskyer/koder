@@ -115,7 +115,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ]
         },
         {
@@ -842,7 +842,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ]
         },
         {
@@ -1039,20 +1039,20 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_regex": [
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ]
         },
         {
           "send": "/clear",
           "capture": "visible",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ],
           "expect_regex": [
-            "(?s)Cleared · new session(?!.*(?:clear_history_seed|clear-source))"
+            "(?s)Cleared \u00b7 new session(?!.*(?:clear_history_seed|clear-source))"
           ]
         },
         {
@@ -1063,7 +1063,7 @@
             "display_name:"
           ],
           "expect_regex": [
-            "(?s)Cleared · new session(?!.*clear-source)"
+            "(?s)Cleared \u00b7 new session(?!.*clear-source)"
           ]
         },
         {
@@ -1072,10 +1072,10 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_regex": [
-            "(?s)Cleared · new session(?!.*(?:clear_history_seed|!printf))"
+            "(?s)Cleared \u00b7 new session(?!.*(?:clear_history_seed|!printf))"
           ]
         },
         {
@@ -1084,10 +1084,10 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_regex": [
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ]
         },
         {
@@ -1385,7 +1385,7 @@
         {
           "send": "/compact",
           "expect_all": [
-            "Compacting conversation…",
+            "Compacting conversation\u2026",
             "compacted, context size"
           ],
           "expect_regex": [
@@ -1473,10 +1473,10 @@
             "name: claude-sonnet-4-6",
             "provider: anthropic",
             "reasoning_effort: high",
-            " claude-sonnet-4-6 · "
+            " claude-sonnet-4-6 \u00b7 "
           ],
           "expect_tail_all": [
-            " claude-sonnet-4-6 · "
+            " claude-sonnet-4-6 \u00b7 "
           ]
         },
         {
@@ -1500,10 +1500,10 @@
             "name: gpt-4.1",
             "provider: openai",
             "reasoning_effort: medium",
-            " gpt-4.1 · "
+            " gpt-4.1 \u00b7 "
           ],
           "expect_tail_all": [
-            " gpt-4.1 · "
+            " gpt-4.1 \u00b7 "
           ]
         }
       ],
@@ -2803,12 +2803,12 @@
         {
           "send": "/help",
           "expect_all": [
-            "Koder · shortcuts and commands",
+            "Koder \u00b7 shortcuts and commands",
             "Compose",
             "Session",
             "Details",
             "Commands",
-            "Type / for all commands · /help <command> for details"
+            "Type / for all commands \u00b7 /help <command> for details"
           ],
           "expect_not": [
             "Execute /hooks",
@@ -3529,14 +3529,27 @@
       "validation_level": "acceptance",
       "purpose": "Inspect stored memories and review pending AutoDream memory and skill candidates through the real TUI.",
       "env": {
-        "KODER_MEMORY_MARKER": "memory-seed-ok"
+        "KODER_MEMORY_MARKER": "memory-seed-ok",
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "remember-memory-secret-token"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "remember memory saved",
+        "log_file": "$HOME/fake-openai-remember.log",
+        "ready_file": "$HOME/fake-openai-remember.ready",
+        "scenario": "remember_memory_tool",
+        "stream_delay": 0.01,
+        "stream_lines": 1
       },
       "acceptance_criteria": [
         "empty memory directories report the /remember guidance",
         "project and user memory markdown files can be seeded from the TUI shell",
         "/memory lists project and user memory types, filenames, and descriptions",
         "MEMORY.md index files are ignored by the listing",
-        "/remember creates a new project memory file and index entry",
+        "/remember hands the request to the model, which writes a project memory file and index entry without an approval prompt",
         "/memory candidates supports list, show, approve, and reject",
         "post assertions prove approved factual memory persists and rejected skill candidates are deleted"
       ],
@@ -3573,12 +3586,12 @@
         },
         {
           "send": "/remember remembered memory marker",
+          "wait": 3,
           "expect_all": [
-            "remember: saved",
-            "path: .koder/memory/",
-            "type: project",
-            "description: remembered memory marker",
-            "index: .koder/memory/MEMORY.md"
+            "remember memory saved"
+          ],
+          "expect_not": [
+            "Allow this"
           ]
         },
         {
@@ -3732,7 +3745,7 @@
           "send": "/status",
           "expect_regex": [
             "(?m)^Status\\s*$",
-            "(?m)^\\s*Model\\s+claude\\-sonnet\\-4\\-6 · anthropic\\s*$",
+            "(?m)^\\s*Model\\s+claude\\-sonnet\\-4\\-6 \u00b7 anthropic\\s*$",
             "(?m)^\\s*Commands\\s+\\d+\\s*$"
           ]
         },
@@ -3757,7 +3770,7 @@
           "send": "/status",
           "expect_regex": [
             "(?m)^Status\\s*$",
-            "(?m)^\\s*Model\\s+gpt\\-4\\.1 · openai\\s*$"
+            "(?m)^\\s*Model\\s+gpt\\-4\\.1 \u00b7 openai\\s*$"
           ]
         }
       ],
@@ -3906,7 +3919,7 @@
           "expect_all": [
             "Setup checklist:",
             "Configure API key: Set KODER_API_KEY",
-            "Completed: API key=✗, Model=✓, Workspace=✓"
+            "Completed: API key=\u2717, Model=\u2713, Workspace=\u2713"
           ]
         },
         {
@@ -3918,7 +3931,7 @@
         {
           "send": "/onboarding",
           "expect_all": [
-            "✓ Setup complete! All configuration is in place."
+            "\u2713 Setup complete! All configuration is in place."
           ]
         },
         {
@@ -3932,7 +3945,7 @@
           "expect_all": [
             "Setup checklist:",
             "Trust workspace: Initialize .koder/ directory in your project",
-            "Completed: API key=✓, Model=✓, Workspace=✗"
+            "Completed: API key=\u2713, Model=\u2713, Workspace=\u2717"
           ]
         },
         {
@@ -3944,7 +3957,7 @@
         {
           "send": "/onboarding",
           "expect_all": [
-            "✓ Setup complete! All configuration is in place."
+            "\u2713 Setup complete! All configuration is in place."
           ]
         },
         {
@@ -4680,8 +4693,8 @@
           "send": "/release-notes",
           "expect_all": [
             "Version 0.4.13:",
-            "· Added configurable statusline setup",
-            "· Improved release notes command"
+            "\u00b7 Added configurable statusline setup",
+            "\u00b7 Improved release notes command"
           ],
           "expect_not": [
             "Version 0.4.12:",
@@ -4796,7 +4809,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ]
         },
         {
@@ -5143,10 +5156,10 @@
             "second prompt plus"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_regex": [
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ]
         },
         {
@@ -5636,7 +5649,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ]
         },
         {
@@ -5727,7 +5740,7 @@
           "expect_regex": [
             "(?m)^Status\\s*$",
             "(?m)^\\s*Version\\s+\\S",
-            "(?m)^\\s*Model\\s+gpt\\-4\\.1 · openai\\s*$",
+            "(?m)^\\s*Model\\s+gpt\\-4\\.1 \u00b7 openai\\s*$",
             "(?m)^\\s*Session\\s+\\S",
             "(?m)^\\s*Commands\\s+\\d+\\s*$",
             "(?m)^\\s*Directory\\s+\\S"
@@ -5745,7 +5758,7 @@
           "send": "/status",
           "expect_regex": [
             "(?m)^Status\\s*$",
-            "(?m)^\\s*Model\\s+claude\\-sonnet\\-4\\-6 · anthropic\\s*$",
+            "(?m)^\\s*Model\\s+claude\\-sonnet\\-4\\-6 \u00b7 anthropic\\s*$",
             "(?m)^\\s*Directory\\s+\\S"
           ]
         },
@@ -5761,7 +5774,7 @@
           "send": "/status",
           "expect_regex": [
             "(?m)^Status\\s*$",
-            "(?m)^\\s*Model\\s+gpt\\-4\\.1 · openai\\s*$"
+            "(?m)^\\s*Model\\s+gpt\\-4\\.1 \u00b7 openai\\s*$"
           ]
         }
       ],
@@ -6514,7 +6527,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ]
         },
         {
@@ -7454,7 +7467,7 @@
         {
           "wait": 2,
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -7487,7 +7500,7 @@
         {
           "wait": 2,
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -7509,7 +7522,7 @@
         {
           "wait": 2,
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -7769,7 +7782,7 @@
             "--json-schema requires --output-format json.",
             "Initialization failed",
             "draft not sent",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "Traceback",
@@ -7785,14 +7798,14 @@
           ],
           "capture": "history",
           "expect_all": [
-            "› !printf startup-forbidden > startup-must-not-execute.txt",
+            "\u203a !printf startup-forbidden > startup-must-not-execute.txt",
             "Execution unavailable",
             "draft retained"
           ],
           "expect_occurrences": {
             "--json-schema requires --output-format json.": 1,
             "Initializing runtime": 0,
-            "Loading tools…": 0,
+            "Loading tools\u2026": 0,
             "Running command": 0,
             "[('": 0
           },
@@ -7827,10 +7840,10 @@
           "raw_hex": "21 70 77 64",
           "capture": "visible",
           "expect_all": [
-            "› !pwd"
+            "\u203a !pwd"
           ],
           "expect_not": [
-            "› pwd"
+            "\u203a pwd"
           ]
         },
         {
@@ -7860,7 +7873,7 @@
           "expect_not": [
             "[('",
             "Command Response",
-            "| ⚡ Koder |",
+            "| \u26a1 Koder |",
             "Build the project"
           ]
         },
@@ -7875,15 +7888,15 @@
           "expect_not": [
             "[('",
             "Shell Mode",
-            "| ⚡ Koder |"
+            "| \u26a1 Koder |"
           ]
         },
         {
-          "type": "中文 draft before resize",
+          "type": "\u4e2d\u6587 draft before resize",
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ]
         },
         {
@@ -7893,8 +7906,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small"
@@ -7908,8 +7921,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small"
@@ -7922,8 +7935,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small"
@@ -7937,8 +7950,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small"
@@ -7952,8 +7965,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small"
@@ -7967,8 +7980,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small"
@@ -7986,7 +7999,7 @@
           "capture": "visible",
           "expect_all": [
             "Transcript",
-            "中文 draft before resize",
+            "\u4e2d\u6587 draft before resize",
             "next-layout-ok"
           ],
           "expect_not": [
@@ -8000,11 +8013,11 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "expect_not": [
-            "Transcript ·"
+            "Transcript \u00b7"
           ]
         },
         {
@@ -8016,8 +8029,8 @@
             "next-layout-ok": 1,
             "Command Response": 0,
             "Shell Mode": 0,
-            "| ⚡ Koder |": 0,
-            "│>": 0,
+            "| \u26a1 Koder |": 0,
+            "\u2502>": 0,
             "Build the project": 0,
             "[('": 0
           },
@@ -8027,8 +8040,8 @@
             "next-layout-ok"
           ],
           "expect_all": [
-            "中文 draft before resize",
-            "›"
+            "\u4e2d\u6587 draft before resize",
+            "\u203a"
           ],
           "assert_stable_for": 1
         }
@@ -8066,7 +8079,7 @@
           "capture": "history",
           "expect_all": [
             "stdin-closed",
-            "›"
+            "\u203a"
           ],
           "expect_regex": [
             "(?m)^stdin-closed$"
@@ -8076,7 +8089,7 @@
             "Execution error": 0
           },
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "assert_stable_for": 0.5,
           "timeout": 6
@@ -8085,7 +8098,7 @@
           "type": "!printf 'stdin-followup-draft\\n' > stdin-followup.txt; cat stdin-followup.txt",
           "capture": "visible",
           "expect_all": [
-            "› !printf 'stdin-followup-draft\\n' > stdin-followup.txt; cat stdin-followup.txt"
+            "\u203a !printf 'stdin-followup-draft\\n' > stdin-followup.txt; cat stdin-followup.txt"
           ],
           "expect_not": [
             "[('",
@@ -8106,7 +8119,7 @@
             "Execution error": 0,
             "Command Response": 0,
             "Shell Mode": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "[('": 0
           },
           "expect_order": [
@@ -8114,7 +8127,7 @@
             "stdin-followup-draft"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "assert_stable_for": 0.5,
           "timeout": 6
@@ -8151,7 +8164,7 @@
           "capture": "visible",
           "expect_all": [
             "Running command",
-            "›"
+            "\u203a"
           ],
           "timeout": 8
         },
@@ -8162,7 +8175,7 @@
           "capture": "visible",
           "expect_all": [
             "Command cancelled.",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "next-raw-should-not"
@@ -8231,23 +8244,23 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture long line",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "[('",
-            "| ⚡ Koder |"
+            "| \u26a1 Koder |"
           ],
           "timeout": 12
         },
         {
-          "type": "UNSENT_DRAFT_next_host 中文",
+          "type": "UNSENT_DRAFT_next_host \u4e2d\u6587",
           "capture": "visible",
           "expect_all": [
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
-            "↳ UNSENT_DRAFT_next_host",
+            "\u21b3 UNSENT_DRAFT_next_host",
             "next-host-final"
           ]
         },
@@ -8258,8 +8271,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -8274,8 +8287,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -8290,8 +8303,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -8306,8 +8319,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -8322,8 +8335,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -8338,8 +8351,8 @@
           },
           "capture": "visible",
           "expect_all": [
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -8354,10 +8367,10 @@
           "capture": "visible",
           "expect_all": [
             "Transcript",
-            "UNSENT_DRAFT_next_host 中文"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587"
           ],
           "expect_not": [
-            "↳ UNSENT_DRAFT_next_host"
+            "\u21b3 UNSENT_DRAFT_next_host"
           ]
         },
         {
@@ -8365,7 +8378,7 @@
           "capture": "visible",
           "expect_all": [
             "Transcript",
-            "UNSENT_DRAFT_next_host 中文"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587"
           ],
           "expect_not": [
             "[('",
@@ -8379,12 +8392,12 @@
           "capture": "visible",
           "expect_all": [
             "next-host-final",
-            "UNSENT_DRAFT_next_host 中文",
-            "›"
+            "UNSENT_DRAFT_next_host \u4e2d\u6587",
+            "\u203a"
           ],
           "expect_not": [
-            "Transcript ·",
-            "↳ UNSENT_DRAFT_next_host",
+            "Transcript \u00b7",
+            "\u21b3 UNSENT_DRAFT_next_host",
             "[('"
           ],
           "assert_stable_for": 1,
@@ -8446,7 +8459,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture long line",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "[('"
@@ -8459,9 +8472,9 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "■ Interrupted · tell Koder what to do differently",
+            "\u25a0 Interrupted \u00b7 tell Koder what to do differently",
             "streaming fixture long line",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "next-cancel-must-not-complete",
@@ -8562,14 +8575,14 @@
           "expect_all": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read sample.txt",
-            "■ Request failed",
+            "\u25cf Read sample.txt",
+            "\u25a0 Request failed",
             "fixture stream failure",
             "Send again, or tell Koder what to do differently",
-            "›"
+            "\u203a"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "timeout": 15
         },
@@ -8578,12 +8591,12 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "■ Request failed",
+            "\u25a0 Request failed",
             "tui-still-usable-after-error",
-            "›"
+            "\u203a"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -8592,23 +8605,23 @@
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "■ Request failed": 1,
+            "\u25a0 Request failed": 1,
             "tui-still-usable-after-error": 1,
             "Command Response": 0,
             "Shell Mode": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "[('": 0
           },
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read sample.txt",
-            "■ Request failed",
+            "\u25cf Read sample.txt",
+            "\u25a0 Request failed",
             "Send again, or tell Koder what to do differently",
             "tui-still-usable-after-error"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "assert_stable_for": 1
         }
@@ -8681,7 +8694,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -8689,7 +8702,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "RETRY_HTTP429_FINAL"
@@ -8697,53 +8710,53 @@
           "timeout": 15
         },
         {
-          "type": "RETRY_DRAFT_完整保留_END",
+          "type": "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_tail_all": [
-            "›",
-            "RETRY_DRAFT_完整保留_END"
+            "\u203a",
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_not": [
             "RETRY_HTTP429_FINAL",
-            "■ "
+            "\u25a0 "
           ]
         },
         {
           "wait": 0,
           "capture": "history",
           "expect_all": [
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
             "RETRY_RESUMED": 1,
             "RETRY_HTTP429_FINAL": 1,
-            "● Read retry-sample.txt": 1,
+            "\u25cf Read retry-sample.txt": 1,
             "esc to interrupt": 0,
-            "■ ": 0,
+            "\u25a0 ": 0,
             "Send again": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0
+            "| \u26a1 Koder |": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RETRY_RESUMED",
             "RETRY_HTTP429_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "RETRY_DRAFT_完整保留_END"
+            "\u203a",
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 45
@@ -8775,7 +8788,7 @@
         {
           "file_not_contains": [
             "$HOME/retry-http429.jsonl",
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         },
         {
@@ -8843,7 +8856,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -8851,7 +8864,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "RETRY_HTTP503_FINAL"
@@ -8859,53 +8872,53 @@
           "timeout": 15
         },
         {
-          "type": "RETRY_DRAFT_完整保留_END",
+          "type": "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_tail_all": [
-            "›",
-            "RETRY_DRAFT_完整保留_END"
+            "\u203a",
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_not": [
             "RETRY_HTTP503_FINAL",
-            "■ "
+            "\u25a0 "
           ]
         },
         {
           "wait": 0,
           "capture": "history",
           "expect_all": [
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
             "RETRY_RESUMED": 1,
             "RETRY_HTTP503_FINAL": 1,
-            "● Read retry-sample.txt": 1,
+            "\u25cf Read retry-sample.txt": 1,
             "esc to interrupt": 0,
-            "■ ": 0,
+            "\u25a0 ": 0,
             "Send again": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0
+            "| \u26a1 Koder |": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RETRY_RESUMED",
             "RETRY_HTTP503_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "RETRY_DRAFT_完整保留_END"
+            "\u203a",
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 45
@@ -8937,7 +8950,7 @@
         {
           "file_not_contains": [
             "$HOME/retry-http503.jsonl",
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         },
         {
@@ -9007,7 +9020,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -9015,7 +9028,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "RETRY_DISCONNECT_FINAL"
@@ -9023,26 +9036,26 @@
           "timeout": 15
         },
         {
-          "type": "RETRY_DRAFT_完整保留_END",
+          "type": "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_tail_all": [
-            "›",
-            "RETRY_DRAFT_完整保留_END"
+            "\u203a",
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_not": [
             "RETRY_DISCONNECT_FINAL",
-            "■ "
+            "\u25a0 "
           ]
         },
         {
           "wait": 0,
           "capture": "history",
           "expect_all": [
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
@@ -9050,15 +9063,15 @@
             "RETRY_DISCONNECT_PARTIAL": 1,
             "RETRY_RESUMED": 0,
             "RETRY_DISCONNECT_FINAL": 0,
-            "● Read retry-sample.txt": 1,
+            "\u25cf Read retry-sample.txt": 1,
             "esc to interrupt": 0,
-            "■ ": 1,
+            "\u25a0 ": 1,
             "Command Response": 0,
-            "| ⚡ Koder |": 0
+            "| \u26a1 Koder |": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
-            "(?m)^■ [^\\n]+\\n(?:[^\\n]+\\n)?[^\\n]*[Ss]end again"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
+            "(?m)^\u25a0 [^\\n]+\\n(?:[^\\n]+\\n)?[^\\n]*[Ss]end again"
           ],
           "expect_not": [
             "Server error. Retrying..."
@@ -9066,14 +9079,14 @@
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RETRY_DISCONNECT_PARTIAL",
-            "■ "
+            "\u25a0 "
           ],
           "expect_tail_all": [
-            "›",
-            "RETRY_DRAFT_完整保留_END"
+            "\u203a",
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 15
@@ -9085,10 +9098,10 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_not": [
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         },
         {
@@ -9097,7 +9110,7 @@
           "expect_all": [
             "RETRY_RESUMED",
             "RETRY_DISCONNECT_FINAL",
-            "›"
+            "\u203a"
           ],
           "timeout": 15
         },
@@ -9107,7 +9120,7 @@
           ],
           "capture": "history",
           "expect_all": [
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
@@ -9115,15 +9128,15 @@
             "RETRY_DISCONNECT_PARTIAL": 1,
             "RETRY_RESUMED": 1,
             "RETRY_DISCONNECT_FINAL": 1,
-            "● Read retry-sample.txt": 1,
+            "\u25cf Read retry-sample.txt": 1,
             "esc to interrupt": 0,
-            "■ ": 1,
+            "\u25a0 ": 1,
             "Command Response": 0,
-            "| ⚡ Koder |": 0
+            "| \u26a1 Koder |": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
-            "(?m)^■ [^\\n]+\\n(?:[^\\n]+\\n)?[^\\n]*[Ss]end again"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
+            "(?m)^\u25a0 [^\\n]+\\n(?:[^\\n]+\\n)?[^\\n]*[Ss]end again"
           ],
           "expect_not": [
             "Server error. Retrying..."
@@ -9131,16 +9144,16 @@
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RETRY_DISCONNECT_PARTIAL",
-            "■ ",
+            "\u25a0 ",
             "RETRY_RESUMED",
             "RETRY_DISCONNECT_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "RETRY_DRAFT_完整保留_END"
+            "\u203a",
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 45
@@ -9174,7 +9187,7 @@
         {
           "file_not_contains": [
             "$HOME/retry-disconnect.jsonl",
-            "RETRY_DRAFT_完整保留_END"
+            "RETRY_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         },
         {
@@ -9242,7 +9255,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -9250,7 +9263,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "RESPONSES_HTTP429_FINAL"
@@ -9258,7 +9271,7 @@
           "timeout": 15
         },
         {
-          "type": "RESPONSES_DRAFT_完整保留_END",
+          "type": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
           "keys": [
             "Left",
             "Left",
@@ -9268,19 +9281,19 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_not": [
             "RESPONSES_HTTP429_FINAL",
-            "■ "
+            "\u25a0 "
           ]
         },
         {
@@ -9288,42 +9301,42 @@
           "capture": "history",
           "responses_checkpoint": "final",
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_all": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Read retry-sample.txt": 1,
-            "  └ ": 1,
+            "\u25cf Read retry-sample.txt": 1,
+            "  \u2514 ": 1,
             "RETRY_RESUMED": 1,
             "RESPONSES_HTTP429_FINAL": 1,
-            "■ ": 0,
+            "\u25a0 ": 0,
             "Send again": 0,
             "esc to interrupt": 0,
             "Retrying": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RETRY_RESUMED",
             "RESPONSES_HTTP429_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 45
@@ -9357,7 +9370,7 @@
         {
           "file_not_contains": [
             "$HOME/responses-http429.jsonl",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         }
       ]
@@ -9417,7 +9430,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -9425,7 +9438,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "RESPONSES_HTTP503_FINAL"
@@ -9433,7 +9446,7 @@
           "timeout": 15
         },
         {
-          "type": "RESPONSES_DRAFT_完整保留_END",
+          "type": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
           "keys": [
             "Left",
             "Left",
@@ -9443,19 +9456,19 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_not": [
             "RESPONSES_HTTP503_FINAL",
-            "■ "
+            "\u25a0 "
           ]
         },
         {
@@ -9463,42 +9476,42 @@
           "capture": "history",
           "responses_checkpoint": "final",
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_all": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Read retry-sample.txt": 1,
-            "  └ ": 1,
+            "\u25cf Read retry-sample.txt": 1,
+            "  \u2514 ": 1,
             "RETRY_RESUMED": 1,
             "RESPONSES_HTTP503_FINAL": 1,
-            "■ ": 0,
+            "\u25a0 ": 0,
             "Send again": 0,
             "esc to interrupt": 0,
             "Retrying": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RETRY_RESUMED",
             "RESPONSES_HTTP503_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 45
@@ -9532,7 +9545,7 @@
         {
           "file_not_contains": [
             "$HOME/responses-http503.jsonl",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         }
       ]
@@ -9593,7 +9606,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -9601,7 +9614,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "RESPONSES_DISCONNECT_FINAL"
@@ -9609,7 +9622,7 @@
           "timeout": 15
         },
         {
-          "type": "RESPONSES_DRAFT_完整保留_END",
+          "type": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
           "keys": [
             "Left",
             "Left",
@@ -9619,19 +9632,19 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_not": [
             "RESPONSES_DISCONNECT_FINAL",
-            "■ "
+            "\u25a0 "
           ]
         },
         {
@@ -9639,44 +9652,44 @@
           "capture": "history",
           "responses_checkpoint": "fault",
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_all": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Read retry-sample.txt": 1,
-            "  └ ": 1,
+            "\u25cf Read retry-sample.txt": 1,
+            "  \u2514 ": 1,
             "RESPONSES_DISCONNECT_PARTIAL": 1,
             "RETRY_RESUMED": 0,
             "RESPONSES_DISCONNECT_FINAL": 0,
-            "■ Could not reach the provider": 1,
+            "\u25a0 Could not reach the provider": 1,
             "Check your network and KODER_BASE_URL, then send again": 1,
             "esc to interrupt": 0,
             "Retrying": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RESPONSES_DISCONNECT_PARTIAL",
-            "■ Could not reach the provider",
+            "\u25a0 Could not reach the provider",
             "Check your network and KODER_BASE_URL, then send again"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 30
@@ -9688,10 +9701,10 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_not": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         },
         {
@@ -9700,7 +9713,7 @@
           "expect_all": [
             "RETRY_RESUMED",
             "RESPONSES_DISCONNECT_FINAL",
-            "›"
+            "\u203a"
           ],
           "timeout": 20
         },
@@ -9715,46 +9728,46 @@
           "capture": "history",
           "responses_checkpoint": "final",
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_all": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Read retry-sample.txt": 1,
-            "  └ ": 1,
+            "\u25cf Read retry-sample.txt": 1,
+            "  \u2514 ": 1,
             "RESPONSES_DISCONNECT_PARTIAL": 1,
             "RETRY_RESUMED": 1,
             "RESPONSES_DISCONNECT_FINAL": 1,
-            "■ Could not reach the provider": 1,
+            "\u25a0 Could not reach the provider": 1,
             "Check your network and KODER_BASE_URL, then send again": 1,
             "esc to interrupt": 0,
             "Retrying": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RESPONSES_DISCONNECT_PARTIAL",
-            "■ Could not reach the provider",
+            "\u25a0 Could not reach the provider",
             "Check your network and KODER_BASE_URL, then send again",
             "RETRY_RESUMED",
             "RESPONSES_DISCONNECT_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 30
@@ -9789,7 +9802,7 @@
         {
           "file_not_contains": [
             "$HOME/responses-disconnect.jsonl",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         }
       ]
@@ -9850,7 +9863,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -9858,7 +9871,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "RESPONSES_FAILED_FINAL"
@@ -9866,7 +9879,7 @@
           "timeout": 15
         },
         {
-          "type": "RESPONSES_DRAFT_完整保留_END",
+          "type": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
           "keys": [
             "Left",
             "Left",
@@ -9876,19 +9889,19 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture line 1",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_not": [
             "RESPONSES_FAILED_FINAL",
-            "■ "
+            "\u25a0 "
           ]
         },
         {
@@ -9896,11 +9909,11 @@
           "capture": "history",
           "responses_checkpoint": "fault",
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_all": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_not": [
             "Unhandled exception in event loop",
@@ -9910,40 +9923,40 @@
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Read retry-sample.txt": 1,
-            "  └ ": 1,
+            "\u25cf Read retry-sample.txt": 1,
+            "  \u2514 ": 1,
             "RESPONSES_FAILED_PARTIAL": 1,
             "J07_RESPONSES_FAILED": 1,
             "Unhandled exception in event loop": 0,
             "Press ENTER to continue...": 0,
             "RETRY_RESUMED": 0,
             "RESPONSES_FAILED_FINAL": 0,
-            "■ Request failed": 1,
+            "\u25a0 Request failed": 1,
             "Send again, or tell Koder what to do differently": 1,
             "esc to interrupt": 0,
             "Retrying": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
             "J07_RESPONSES_FAILED: controlled terminal response\\s+failure",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RESPONSES_FAILED_PARTIAL",
-            "■ Request failed",
+            "\u25a0 Request failed",
             "J07_RESPONSES_FAILED",
             "Send again, or tell Koder what to do differently"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 30
@@ -9955,10 +9968,10 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_not": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         },
         {
@@ -9967,7 +9980,7 @@
           "expect_all": [
             "RETRY_RESUMED",
             "RESPONSES_FAILED_FINAL",
-            "›"
+            "\u203a"
           ],
           "timeout": 20
         },
@@ -9982,11 +9995,11 @@
           "capture": "history",
           "responses_checkpoint": "final",
           "responses_editor": {
-            "text": "RESPONSES_DRAFT_完整保留_END",
+            "text": "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END",
             "caret": 20
           },
           "expect_all": [
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "expect_not": [
             "Unhandled exception in event loop",
@@ -9996,42 +10009,42 @@
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Read retry-sample.txt": 1,
-            "  └ ": 1,
+            "\u25cf Read retry-sample.txt": 1,
+            "  \u2514 ": 1,
             "RESPONSES_FAILED_PARTIAL": 1,
             "J07_RESPONSES_FAILED": 1,
             "Unhandled exception in event loop": 0,
             "Press ENTER to continue...": 0,
             "RETRY_RESUMED": 1,
             "RESPONSES_FAILED_FINAL": 1,
-            "■ Request failed": 1,
+            "\u25a0 Request failed": 1,
             "Send again, or tell Koder what to do differently": 1,
             "esc to interrupt": 0,
             "Retrying": 0,
             "Command Response": 0,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0
           },
           "expect_regex": [
-            "(?m)^● Read retry-sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ 1 line[ \\t]*$",
+            "(?m)^\u25cf Read retry-sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 1 line[ \\t]*$",
             "J07_RESPONSES_FAILED: controlled terminal response\\s+failure",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Read retry-sample.txt",
-            "  └ 1 line",
+            "\u25cf Read retry-sample.txt",
+            "  \u2514 1 line",
             "RESPONSES_FAILED_PARTIAL",
-            "■ Request failed",
+            "\u25a0 Request failed",
             "J07_RESPONSES_FAILED",
             "Send again, or tell Koder what to do differently",
             "RETRY_RESUMED",
             "RESPONSES_FAILED_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "RESPONSES_DRAFT_完整保留_END"
+            "\u203a",
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "assert_stable_for": 1,
           "timeout": 30
@@ -10066,7 +10079,7 @@
         {
           "file_not_contains": [
             "$HOME/responses-failed.jsonl",
-            "RESPONSES_DRAFT_完整保留_END"
+            "RESPONSES_DRAFT_\u5b8c\u6574\u4fdd\u7559_END"
           ]
         }
       ]
@@ -10111,11 +10124,11 @@
           },
           "capture": "visible",
           "expect_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10126,21 +10139,21 @@
           "send": "Delegate two inspections of sample.txt before answering.",
           "capture": "visible",
           "expect_all": [
-            "● Agent 2 tasks",
-            "›",
+            "\u25cf Agent 2 tasks",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_not": [
-            "● Agent:",
-            "● Read "
+            "\u25cf Agent:",
+            "\u25cf Read "
           ],
           "timeout": 12,
           "expect_regex": [
-            "(?m)^● Agent 2 tasks[^\\n]*\\n(?:  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*\\n){2}"
+            "(?m)^\u25cf Agent 2 tasks[^\\n]*\\n(?:  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*\\n){2}"
           ]
         },
         {
@@ -10148,21 +10161,21 @@
           "capture": "visible",
           "expect_all": [
             "parent response after delegated work",
-            "● Agent 2 tasks",
-            "›",
+            "\u25cf Agent 2 tasks",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_not": [
-            "● Agent:",
-            "● Read "
+            "\u25cf Agent:",
+            "\u25cf Read "
           ],
           "timeout": 12,
           "expect_regex": [
-            "(?m)^● Agent 2 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){2}"
+            "(?m)^\u25cf Agent 2 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){2}"
           ]
         },
         {
@@ -10170,20 +10183,20 @@
           "capture": "history",
           "expect_occurrences": {
             "parent response after delegated work": 1,
-            "● Agent 2 tasks": 1,
-            " · Done · 1 tool use": 2,
-            "● Agent:": 0,
-            "● Read ": 0,
-            "| ⚡ Koder |": 0,
+            "\u25cf Agent 2 tasks": 1,
+            " \u00b7 Done \u00b7 1 tool use": 2,
+            "\u25cf Agent:": 0,
+            "\u25cf Read ": 0,
+            "| \u26a1 Koder |": 0,
             "[('": 0
           },
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "assert_stable_for": 1,
           "expect_regex": [
-            "(?m)^● Agent 2 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){2}"
+            "(?m)^\u25cf Agent 2 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){2}"
           ]
         }
       ],
@@ -10245,7 +10258,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10256,39 +10269,39 @@
           "send": "Delegate eight fixture inspections. KODER_EIGHT_SUBAGENTS",
           "capture": "visible",
           "expect_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6",
-            "● Agent 4 tasks"
+            "\u25cf Agent 4 tasks"
           ],
           "expect_occurrences": {
-            "● Agent 4 tasks": 2
+            "\u25cf Agent 4 tasks": 2
           },
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_not": [
             "EIGHT_PARENT_SUCCESS",
-            "● Agent:",
-            "● Read ",
+            "\u25cf Agent:",
+            "\u25cf Read ",
             "Display fallback:"
           ],
           "timeout": 15,
           "expect_regex": [
-            "(?m)^● Agent 4 tasks[^\\n]*\\n(?:  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*\\n){4}[\\s\\S]*^● Agent 4 tasks[^\\n]*\\n(?:  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*\\n){4}"
+            "(?m)^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*\\n){4}[\\s\\S]*^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*\\n){4}"
           ]
         },
         {
-          "type": "EIGHT_DRAFT_完整保留_0123456789_middle_END",
+          "type": "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
           "capture": "visible",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_occurrences": {
-            "● Agent 4 tasks": 2
+            "\u25cf Agent 4 tasks": 2
           },
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10298,7 +10311,7 @@
           ],
           "assert_stable_for": 0.5,
           "expect_regex": [
-            "(?m)^  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$"
+            "(?m)^  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$"
           ]
         },
         {
@@ -10308,13 +10321,13 @@
           },
           "capture": "visible",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_occurrences": {
-            "● Agent 4 tasks": 2
+            "\u25cf Agent 4 tasks": 2
           },
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10325,7 +10338,7 @@
           ],
           "assert_stable_for": 0.5,
           "expect_regex": [
-            "(?m)^  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$"
+            "(?m)^  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$"
           ]
         },
         {
@@ -10335,13 +10348,13 @@
           },
           "capture": "visible",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_occurrences": {
-            "● Agent 4 tasks": 2
+            "\u25cf Agent 4 tasks": 2
           },
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10352,25 +10365,25 @@
           ],
           "assert_stable_for": 0.5,
           "expect_regex": [
-            "(?m)^  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
-            "(?m)^  ● [^\\n]* · Done\\b"
+            "(?m)^  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
+            "(?m)^  \u25cf [^\\n]* \u00b7 Done\\b"
           ]
         },
         {
           "wait": 0,
           "capture": "history",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Agent 4 tasks": 2,
-            " · Done · 1 tool use": 8,
+            "\u25cf Agent 4 tasks": 2,
+            " \u00b7 Done \u00b7 1 tool use": 8,
             "EIGHT_PARENT_SUCCESS": 1,
-            "● Agent:": 0,
-            "● Read ": 0,
-            "| ⚡ Koder |": 0,
+            "\u25cf Agent:": 0,
+            "\u25cf Read ": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0,
             "[('": 0,
             "Initializing runtime": 0,
@@ -10379,12 +10392,12 @@
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Agent 4 tasks",
-            "● Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
             "EIGHT_PARENT_SUCCESS"
           ],
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10395,7 +10408,7 @@
           "assert_stable_for": 1,
           "timeout": 30,
           "expect_regex": [
-            "(?m)^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}"
+            "(?m)^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}"
           ]
         },
         {
@@ -10405,17 +10418,17 @@
           },
           "capture": "history",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Agent 4 tasks": 2,
-            " · Done · 1 tool use": 8,
+            "\u25cf Agent 4 tasks": 2,
+            " \u00b7 Done \u00b7 1 tool use": 8,
             "EIGHT_PARENT_SUCCESS": 1,
-            "● Agent:": 0,
-            "● Read ": 0,
-            "| ⚡ Koder |": 0,
+            "\u25cf Agent:": 0,
+            "\u25cf Read ": 0,
+            "| \u26a1 Koder |": 0,
             "Display fallback:": 0,
             "[('": 0,
             "Initializing runtime": 0,
@@ -10424,12 +10437,12 @@
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Agent 4 tasks",
-            "● Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
             "EIGHT_PARENT_SUCCESS"
           ],
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10439,7 +10452,7 @@
           ],
           "assert_stable_for": 1,
           "expect_regex": [
-            "(?m)^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}"
+            "(?m)^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}"
           ]
         }
       ],
@@ -10554,7 +10567,7 @@
         {
           "file_not_contains": [
             "$HOME/eight-subagents.log",
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ]
         },
         {
@@ -10606,7 +10619,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10619,33 +10632,33 @@
           "send": "Delegate eight fixture inspections. KODER_EIGHT_SUBAGENTS",
           "capture": "visible",
           "expect_all": [
-            "● Agent 4 tasks"
+            "\u25cf Agent 4 tasks"
           ],
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "sonnet-4-6"
           ],
           "expect_not": [
             "EIGHT_PARENT_SUCCESS",
-            "● Agent:",
-            "● Read ",
+            "\u25cf Agent:",
+            "\u25cf Read ",
             "Display fallback:"
           ],
           "timeout": 15,
           "expect_regex": [
-            "(?m)^  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
-            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) ·[\\s\\S]*\\1 ·)",
-            "\\A(?!(?:[\\s\\S]*?● Agent 4 tasks){3})"
+            "(?m)^  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
+            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) \u00b7[\\s\\S]*\\1 \u00b7)",
+            "\\A(?!(?:[\\s\\S]*?\u25cf Agent 4 tasks){3})"
           ]
         },
         {
-          "type": "EIGHT_DRAFT_完整保留_0123456789_middle_END",
+          "type": "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
           "capture": "visible",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10656,9 +10669,9 @@
           ],
           "assert_stable_for": 0.5,
           "expect_regex": [
-            "(?m)^  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
-            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) ·[\\s\\S]*\\1 ·)",
-            "\\A(?!(?:[\\s\\S]*?● Agent 4 tasks){3})"
+            "(?m)^  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
+            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) \u00b7[\\s\\S]*\\1 \u00b7)",
+            "\\A(?!(?:[\\s\\S]*?\u25cf Agent 4 tasks){3})"
           ]
         },
         {
@@ -10669,10 +10682,10 @@
           },
           "capture": "visible",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10683,9 +10696,9 @@
           ],
           "assert_stable_for": 0.5,
           "expect_regex": [
-            "(?m)^  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
-            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) ·[\\s\\S]*\\1 ·)",
-            "\\A(?!(?:[\\s\\S]*?● Agent 4 tasks){3})"
+            "(?m)^  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
+            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) \u00b7[\\s\\S]*\\1 \u00b7)",
+            "\\A(?!(?:[\\s\\S]*?\u25cf Agent 4 tasks){3})"
           ]
         },
         {
@@ -10696,10 +10709,10 @@
           },
           "capture": "visible",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10710,48 +10723,48 @@
           ],
           "assert_stable_for": 0.5,
           "expect_regex": [
-            "(?m)^  ● (?![^\\n]*(?: · (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
-            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) ·[\\s\\S]*\\1 ·)",
-            "\\A(?!(?:[\\s\\S]*?● Agent 4 tasks){3})"
+            "(?m)^  \u25cf (?![^\\n]*(?: \u00b7 (?:Done|Failed|Cancelled|Interrupted)\\b))[^\\n]*$",
+            "\\A(?![\\s\\S]*?(Inspect sample [a-z]+) \u00b7[\\s\\S]*\\1 \u00b7)",
+            "\\A(?!(?:[\\s\\S]*?\u25cf Agent 4 tasks){3})"
           ]
         },
         {
           "wait": 0,
           "capture": "history",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Agent 4 tasks": 2,
-            " · Done · 1 tool use": 8,
-            "Inspect sample alpha ·": 1,
-            "Inspect sample beta ·": 1,
-            "Inspect sample gamma ·": 1,
-            "Inspect sample delta ·": 1,
-            "Inspect sample epsilon ·": 1,
-            "Inspect sample zeta ·": 1,
-            "Inspect sample eta ·": 1,
-            "Inspect sample theta ·": 1,
-            " · Working · ": 0,
+            "\u25cf Agent 4 tasks": 2,
+            " \u00b7 Done \u00b7 1 tool use": 8,
+            "Inspect sample alpha \u00b7": 1,
+            "Inspect sample beta \u00b7": 1,
+            "Inspect sample gamma \u00b7": 1,
+            "Inspect sample delta \u00b7": 1,
+            "Inspect sample epsilon \u00b7": 1,
+            "Inspect sample zeta \u00b7": 1,
+            "Inspect sample eta \u00b7": 1,
+            "Inspect sample theta \u00b7": 1,
+            " \u00b7 Working \u00b7 ": 0,
             "EIGHT_PARENT_SUCCESS": 1,
             "Initializing runtime": 0,
             "Loading tools": 0,
-            "● Agent:": 0,
-            "● Read ": 0,
+            "\u25cf Agent:": 0,
+            "\u25cf Read ": 0,
             "Display fallback:": 0,
             "[('": 0
           },
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Agent 4 tasks",
-            "● Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
             "EIGHT_PARENT_SUCCESS"
           ],
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10761,7 +10774,7 @@
           ],
           "assert_stable_for": 1,
           "expect_regex": [
-            "(?m)^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}"
+            "(?m)^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}"
           ],
           "timeout": 30
         },
@@ -10772,39 +10785,39 @@
           },
           "capture": "history",
           "expect_all": [
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "● Agent 4 tasks": 2,
-            " · Done · 1 tool use": 8,
-            "Inspect sample alpha ·": 1,
-            "Inspect sample beta ·": 1,
-            "Inspect sample gamma ·": 1,
-            "Inspect sample delta ·": 1,
-            "Inspect sample epsilon ·": 1,
-            "Inspect sample zeta ·": 1,
-            "Inspect sample eta ·": 1,
-            "Inspect sample theta ·": 1,
-            " · Working · ": 0,
+            "\u25cf Agent 4 tasks": 2,
+            " \u00b7 Done \u00b7 1 tool use": 8,
+            "Inspect sample alpha \u00b7": 1,
+            "Inspect sample beta \u00b7": 1,
+            "Inspect sample gamma \u00b7": 1,
+            "Inspect sample delta \u00b7": 1,
+            "Inspect sample epsilon \u00b7": 1,
+            "Inspect sample zeta \u00b7": 1,
+            "Inspect sample eta \u00b7": 1,
+            "Inspect sample theta \u00b7": 1,
+            " \u00b7 Working \u00b7 ": 0,
             "EIGHT_PARENT_SUCCESS": 1,
             "Initializing runtime": 0,
             "Loading tools": 0,
-            "● Agent:": 0,
-            "● Read ": 0,
+            "\u25cf Agent:": 0,
+            "\u25cf Read ": 0,
             "Display fallback:": 0,
             "[('": 0
           },
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "● Agent 4 tasks",
-            "● Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
+            "\u25cf Agent 4 tasks",
             "EIGHT_PARENT_SUCCESS"
           ],
           "expect_tail_all": [
-            "› EIGHT_DRAFT_完整保留_0123456789_middle_END",
+            "\u203a EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END",
             "sonnet-4-6"
           ],
           "expect_not": [
@@ -10814,7 +10827,7 @@
           ],
           "assert_stable_for": 1,
           "expect_regex": [
-            "(?m)^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^● Agent 4 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){4}"
+            "(?m)^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}[\\s\\S]*^\u25cf Agent 4 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){4}"
           ]
         }
       ],
@@ -10929,7 +10942,7 @@
         {
           "file_not_contains": [
             "$HOME/eight-subagents.log",
-            "EIGHT_DRAFT_完整保留_0123456789_middle_END"
+            "EIGHT_DRAFT_\u5b8c\u6574\u4fdd\u7559_0123456789_middle_END"
           ]
         },
         {
@@ -10982,7 +10995,7 @@
           },
           "capture": "visible",
           "expect_all": [
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -11006,7 +11019,7 @@
           "expect_all": [
             "idle-wrap-alpha",
             "idle-wrap-omega",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "streaming fixture long line 001",
@@ -11021,7 +11034,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture long line 050",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -11036,7 +11049,7 @@
             "queued-wrap-alpha[^\\n]*\\n[^\\n]*queued-wrap-omega"
           ],
           "expect_not": [
-            "↳ queued-wrap-alpha",
+            "\u21b3 queued-wrap-alpha",
             "Window too small"
           ],
           "timeout": 4
@@ -11047,10 +11060,10 @@
           "expect_all": [
             "queued-wrap-alpha",
             "queued-wrap-omega",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
-            "↳ queued-wrap-alpha",
+            "\u21b3 queued-wrap-alpha",
             "Window too small"
           ]
         },
@@ -11061,9 +11074,9 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "↳ queued-wrap-alpha",
+            "\u21b3 queued-wrap-alpha",
             "Steer (1)",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -11076,10 +11089,10 @@
           "capture": "visible",
           "expect_all": [
             "multiline final response",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
-            "↳ queued-wrap-alpha",
+            "\u21b3 queued-wrap-alpha",
             "Window too small"
           ],
           "timeout": 16
@@ -11090,7 +11103,7 @@
           "expect_all": [
             "/status",
             "/statusline",
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "Window too small",
@@ -11102,7 +11115,7 @@
           "capture": "history",
           "expect_occurrences": {
             "multiline final response": 1,
-            "| ⚡ Koder |": 0,
+            "| \u26a1 Koder |": 0,
             "Command Response": 0,
             "Shell Mode": 0,
             "[('": 0
@@ -11323,7 +11336,7 @@
           ],
           "timeout": 3,
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -11343,7 +11356,7 @@
           "expect_all": [
             "Setup checklist:",
             "Configure API key: Set KODER_API_KEY",
-            "Completed: API key=✗, Model=✓, Workspace=✓"
+            "Completed: API key=\u2717, Model=\u2713, Workspace=\u2713"
           ],
           "expect_not": [
             "synthetic-session-openrouter-key"
@@ -11405,13 +11418,13 @@
           "capture": "visible",
           "timeout": 15,
           "expect_all": [
-            "⚠ 1 startup issue · /onboarding"
+            "\u26a0 1 startup issue \u00b7 /onboarding"
           ],
           "expect_not": [
             "Setup Recommended"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_tail_window": 2
         },
@@ -11420,7 +11433,7 @@
           "expect_all": [
             "Setup checklist:",
             "Configure API key: Set KODER_API_KEY",
-            "Completed: API key=✗, Model=✓, Workspace=✓"
+            "Completed: API key=\u2717, Model=\u2713, Workspace=\u2713"
           ]
         }
       ],
@@ -11711,7 +11724,7 @@
             "Window too small"
           ],
           "expect_tail_all": [
-            "› /sta"
+            "\u203a /sta"
           ],
           "expect_tail_window": 4
         },
@@ -11734,9 +11747,24 @@
     "memory-and-session": {
       "validation_level": "acceptance",
       "purpose": "Save project memory, verify memory listing, rename the active session, switch away, resume by title, and confirm durable session metadata.",
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "remember-session-secret-token"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "remember-session memory saved",
+        "log_file": "$HOME/fake-openai-remember-session.log",
+        "ready_file": "$HOME/fake-openai-remember-session.ready",
+        "scenario": "remember_memory_tool",
+        "stream_delay": 0.01,
+        "stream_lines": 1
+      },
       "acceptance_criteria": [
         "initial memory output explains the empty state",
-        "remember saves a project memory file and updates the memory index without model access",
+        "remember hands the request to the model, which saves a project memory file and updates the memory index without an approval prompt",
         "memory listing shows the saved project memory",
         "session rename updates visible title and display name",
         "clear creates a new session and resume by title returns to the renamed session",
@@ -11758,12 +11786,12 @@
         },
         {
           "send": "/remember alpha-memory durable marker",
+          "wait": 3,
           "expect_all": [
-            "remember: saved",
-            "path: .koder/memory/",
-            "type: project",
-            "description: alpha-memory durable marker",
-            "index: .koder/memory/MEMORY.md"
+            "remember-session memory saved"
+          ],
+          "expect_not": [
+            "Allow this"
           ]
         },
         {
@@ -11791,7 +11819,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ]
         },
         {
@@ -11895,7 +11923,7 @@
           "wait": 1,
           "capture": "visible",
           "expect_regex": [
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ],
           "expect_not": [
             "Run the tests",
@@ -11908,7 +11936,7 @@
           "capture": "visible",
           "expect_regex": [
             "(?m)^test_count=0$",
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ],
           "expect_not": [
             "Run the tests",
@@ -11921,7 +11949,7 @@
           "capture": "visible",
           "expect_regex": [
             "(?m)^build succeeded$",
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ],
           "expect_not": [
             "Run the tests",
@@ -11941,14 +11969,14 @@
           "wait": 1,
           "capture": "visible",
           "expect_regex": [
-            "(?m)^› Run the tests$"
+            "(?m)^\u203a Run the tests$"
           ]
         },
         {
           "raw_hex": "01 1b 5b 33 7e",
           "capture": "visible",
           "expect_regex": [
-            "(?m)^› Run the tests$"
+            "(?m)^\u203a Run the tests$"
           ],
           "assert_stable_for": 0.5
         },
@@ -11958,14 +11986,14 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "(?m)^› Run the tests$"
+            "(?m)^\u203a Run the tests$"
           ]
         },
         {
           "type": " now",
           "capture": "visible",
           "expect_regex": [
-            "(?m)^› Run the tests now$"
+            "(?m)^\u203a Run the tests now$"
           ]
         },
         {
@@ -11974,7 +12002,7 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "(?m)^›(?: Run the tests)?\\s*$"
+            "(?m)^\u203a(?: Run the tests)?\\s*$"
           ],
           "expect_not": [
             "Run the tests now"
@@ -11984,7 +12012,7 @@
           "send": "/clear",
           "capture": "visible",
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ],
           "expect_not": [
             "Run the tests"
@@ -11994,7 +12022,7 @@
           "type": "unrelated",
           "capture": "visible",
           "expect_regex": [
-            "(?m)^› unrelated$"
+            "(?m)^\u203a unrelated$"
           ],
           "expect_not": [
             "Run the tests"
@@ -12237,7 +12265,7 @@
           "send": "/sandbox status",
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         }
       ]
@@ -12546,7 +12574,7 @@
             "scenario-secret-worker-key"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         }
       ]
@@ -12779,11 +12807,11 @@
             "Window too small"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_tail_window": 2,
           "expect_regex": [
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ]
         },
         {
@@ -12799,11 +12827,11 @@
             "Window too small"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_tail_window": 2,
           "expect_regex": [
-            "(?m)^›\\s*$"
+            "(?m)^\u203a\\s*$"
           ]
         },
         {
@@ -12816,11 +12844,11 @@
             "Window too small"
           ],
           "expect_tail_all": [
-            "› resize-survives"
+            "\u203a resize-survives"
           ],
           "expect_tail_window": 2,
           "expect_regex": [
-            "(?m)^› resize-survives\\s*$"
+            "(?m)^\u203a resize-survives\\s*$"
           ]
         },
         {
@@ -12836,11 +12864,11 @@
             "Window too small"
           ],
           "expect_tail_all": [
-            "› resize-survives"
+            "\u203a resize-survives"
           ],
           "expect_tail_window": 2,
           "expect_regex": [
-            "(?m)^› resize-survives\\s*$"
+            "(?m)^\u203a resize-survives\\s*$"
           ]
         }
       ]
@@ -12899,17 +12927,17 @@
           "timeout": 20
         },
         {
-          "type": "APPROVAL_DRAFT_审批草稿完整保留_END",
+          "type": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           },
           "expect_not": [
             "Run shell command",
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "APPROVAL_ALLOW_ONCE_FINAL"
           ]
         },
@@ -12919,9 +12947,9 @@
           "expect_all": [
             "Run shell command",
             "$ printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "No, and tell Koder what to do instead (n / esc)",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "approval_fields": {
             "selected": "1",
@@ -12936,7 +12964,7 @@
           "capture": "visible",
           "expect_all": [
             "Run shell command",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -12956,14 +12984,14 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Request details · Esc/Ctrl+O to return (Enter does not approve)",
+            "Request details \u00b7 Esc/Ctrl+O to return (Enter does not approve)",
             "Permission required: run_shell",
             "Working directory: $REPO",
             "Requester session: next-approval-allow-once",
             "Allow once: this call only.",
             "Deny / Esc / EOF: do not authorize this call.",
             "approval-allow.txt",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_checkpoint": "pending",
           "expect_regex": [
@@ -12978,7 +13006,7 @@
           "expect_all": [
             "Run shell command",
             "approval-allow.txt",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -12996,34 +13024,34 @@
         {
           "capture": "history",
           "expect_regex": [
-            "(?m)^● Ran [^\\n]*approval-allow\\.txt[^\\n]*\\n  └ ALLOW_OK[ \\t]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Ran [^\\n]*approval-allow\\.txt[^\\n]*\\n  \u2514 ALLOW_OK[ \\t]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "  └ ALLOW_OK": 1,
+            "  \u2514 ALLOW_OK": 1,
             "APPROVAL_ALLOW_ONCE_FINAL": 1,
             "Permission required:": 0,
             "Permission denied for run_shell": 0,
-            "■ ": 0,
+            "\u25a0 ": 0,
             "Display fallback:": 0,
-            "● Ran ": 1,
-            "● Ran printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
-            "✔ Allowed once: run_shell printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
+            "\u25cf Ran ": 1,
+            "\u25cf Ran printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
+            "\u2714 Allowed once: run_shell printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
             "Denied:": 0,
             "Run shell command": 0,
-            "enter confirm · ctrl+o full details": 0
+            "enter confirm \u00b7 ctrl+o full details": 0
           },
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "  └ ALLOW_OK",
+            "  \u2514 ALLOW_OK",
             "APPROVAL_ALLOW_ONCE_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "\u203a",
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_checkpoint": "settled",
           "assert_stable_for": 0.5,
@@ -13034,14 +13062,14 @@
           "type": "_EDIT",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           },
           "expect_not": [
             "Run shell command",
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "queued:"
           ],
           "assert_stable_for": 0.5
@@ -13103,17 +13131,17 @@
           "timeout": 20
         },
         {
-          "type": "APPROVAL_DRAFT_审批草稿完整保留_END",
+          "type": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           },
           "expect_not": [
             "Run shell command",
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "APPROVAL_CONCURRENT_FINAL"
           ]
         },
@@ -13123,9 +13151,9 @@
           "expect_all": [
             "Run shell command",
             "$APPROVAL_TARGET",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "No, and tell Koder what to do instead (n / esc)",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13142,14 +13170,14 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Request details · Esc/Ctrl+O to return (Enter does not approve)",
+            "Request details \u00b7 Esc/Ctrl+O to return (Enter does not approve)",
             "Permission required: run_shell",
             "Working directory: $REPO",
             "Requester session: next-approval-concurrent",
             "Allow once: this call only.",
             "Deny / Esc / EOF: do not authorize this call.",
             "$APPROVAL_TARGET",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_checkpoint": "pending",
           "expect_regex": [
@@ -13165,7 +13193,7 @@
           "expect_all": [
             "Run shell command",
             "$APPROVAL_TARGET",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13185,7 +13213,7 @@
           "type": "$APPROVAL_ANSWER",
           "capture": "visible",
           "expect_regex": [
-            "(?m)^(?:✔ Allowed once|✗ Denied): run_shell [^\\n]*$APPROVAL_TARGET"
+            "(?m)^(?:\u2714 Allowed once|\u2717 Denied): run_shell [^\\n]*$APPROVAL_TARGET"
           ],
           "expect_not": [
             "APPROVAL_CONCURRENT_FINAL"
@@ -13198,7 +13226,7 @@
           "expect_all": [
             "Run shell command",
             "$APPROVAL_TARGET",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13218,13 +13246,13 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Request details · Esc/Ctrl+O to return (Enter does not approve)",
+            "Request details \u00b7 Esc/Ctrl+O to return (Enter does not approve)",
             "Permission required: run_shell",
             "Working directory: $REPO",
             "Allow once: this call only.",
             "Deny / Esc / EOF: do not authorize this call.",
             "$APPROVAL_TARGET",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_checkpoint": "first-decided",
           "expect_regex": [
@@ -13243,7 +13271,7 @@
           "expect_all": [
             "Run shell command",
             "$APPROVAL_TARGET",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13260,37 +13288,37 @@
         {
           "capture": "history",
           "expect_regex": [
-            "(?m)^● Ran [^\\n]*approval-deny\\.txt[^\\n]*\\n  └ Permission denied for run_shell[^\\n]*$",
-            "(?m)^● Ran [^\\n]*approval-allow\\.txt[^\\n]*\\n  └ ALLOW_OK[ \\t]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Ran [^\\n]*approval-deny\\.txt[^\\n]*\\n  \u2514 Permission denied for run_shell[^\\n]*$",
+            "(?m)^\u25cf Ran [^\\n]*approval-allow\\.txt[^\\n]*\\n  \u2514 ALLOW_OK[ \\t]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_occurrences": {
             "streaming fixture line 1": 1,
             "streaming fixture line 2": 1,
-            "  └ Permission denied for run_shell": 1,
-            "  └ ALLOW_OK": 1,
+            "  \u2514 Permission denied for run_shell": 1,
+            "  \u2514 ALLOW_OK": 1,
             "APPROVAL_CONCURRENT_FINAL": 1,
             "Permission required:": 0,
-            "■ ": 0,
+            "\u25a0 ": 0,
             "Display fallback:": 0,
-            "● Ran ": 2,
-            "● Ran printf 'APPROVAL_DENY\\n' >> approval-deny.txt": 1,
-            "● Ran printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
-            "✗ Denied: run_shell printf 'APPROVAL_DENY\\n' >> approval-deny.txt": 1,
-            "✔ Allowed once: run_shell printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
+            "\u25cf Ran ": 2,
+            "\u25cf Ran printf 'APPROVAL_DENY\\n' >> approval-deny.txt": 1,
+            "\u25cf Ran printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
+            "\u2717 Denied: run_shell printf 'APPROVAL_DENY\\n' >> approval-deny.txt": 1,
+            "\u2714 Allowed once: run_shell printf 'APPROVAL_ALLOW\\n' >> approval-allow.txt": 1,
             "Run shell command": 0,
-            "enter confirm · ctrl+o full details": 0
+            "enter confirm \u00b7 ctrl+o full details": 0
           },
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "  └ Permission denied for run_shell",
-            "  └ ALLOW_OK",
+            "  \u2514 Permission denied for run_shell",
+            "  \u2514 ALLOW_OK",
             "APPROVAL_CONCURRENT_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "\u203a",
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_checkpoint": "settled",
           "assert_stable_for": 1,
@@ -13302,13 +13330,13 @@
           "type": "_EDIT",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           },
           "expect_not": [
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "Run shell command",
             "queued:"
           ],
@@ -13367,17 +13395,17 @@
           "timeout": 20
         },
         {
-          "type": "APPROVAL_DRAFT_审批草稿完整保留_END",
+          "type": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           },
           "expect_not": [
             "Run shell command",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ]
         },
         {
@@ -13386,9 +13414,9 @@
           "expect_all": [
             "Run shell command",
             "$ printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "No, and tell Koder what to do instead (n / esc)",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13404,10 +13432,10 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "Allowed once:",
             "Denied:",
             "APPROVAL_CANCEL_DENIED_FINAL"
@@ -13421,7 +13449,7 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13438,35 +13466,35 @@
         {
           "capture": "history",
           "expect_regex": [
-            "(?m)^● Ran [^\\n]*approval-interrupt\\.txt[^\\n]*\\n  └ Permission denied for run_shell[^\\n]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Ran [^\\n]*approval-interrupt\\.txt[^\\n]*\\n  \u2514 Permission denied for run_shell[^\\n]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_all": [
             "Permission denied for run_shell"
           ],
           "expect_occurrences": {
-            "  └ Permission denied for run_shell": 1,
-            "└ INTERRUPT_OK": 0,
+            "  \u2514 Permission denied for run_shell": 1,
+            "\u2514 INTERRUPT_OK": 0,
             "APPROVAL_CANCEL_DENIED_FINAL": 1,
-            "✗ Denied: run_shell printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1,
+            "\u2717 Denied: run_shell printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1,
             "Allowed once:": 0,
             "Permission required:": 0,
             "Run shell command": 0,
-            "enter confirm · ctrl+o full details": 0,
-            "■ ": 0,
+            "enter confirm \u00b7 ctrl+o full details": 0,
+            "\u25a0 ": 0,
             "Display fallback:": 0,
-            "● Ran ": 1,
-            "● Ran printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1
+            "\u25cf Ran ": 1,
+            "\u25cf Ran printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1
           },
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "  └ Permission denied for run_shell",
+            "  \u2514 Permission denied for run_shell",
             "APPROVAL_CANCEL_DENIED_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "\u203a",
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_checkpoint": "settled",
           "assert_stable_for": 1,
@@ -13479,13 +13507,13 @@
           "type": "_EDIT",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           },
           "expect_not": [
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "queued:"
           ],
           "assert_stable_for": 0.5
@@ -13497,7 +13525,7 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "›"
+            "\u203a"
           ],
           "approval_fields": {
             "draft": ""
@@ -13510,7 +13538,7 @@
             "(?m)^  Session {2,}next-approval-cancel[ \\t]*$"
           ],
           "expect_not": [
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "Run shell command"
           ]
         },
@@ -13520,13 +13548,13 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           },
           "expect_not": [
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "queued:"
           ],
           "assert_stable_for": 0.5
@@ -13583,17 +13611,17 @@
           "timeout": 20
         },
         {
-          "type": "APPROVAL_DRAFT_审批草稿完整保留_END",
+          "type": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           },
           "expect_not": [
             "Run shell command",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ]
         },
         {
@@ -13602,9 +13630,9 @@
           "expect_all": [
             "Run shell command",
             "$ printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "No, and tell Koder what to do instead (n / esc)",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13619,7 +13647,7 @@
           "capture": "visible",
           "expect_all": [
             "Run shell command",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13636,35 +13664,35 @@
         {
           "capture": "history",
           "expect_regex": [
-            "(?m)^● Ran [^\\n]*approval-interrupt\\.txt[^\\n]*\\n  └ Permission denied for run_shell[^\\n]*$",
-            "(?m)\\A(?![\\s\\S]*^● [^\\n]*\\n(?!  └ ))"
+            "(?m)^\u25cf Ran [^\\n]*approval-interrupt\\.txt[^\\n]*\\n  \u2514 Permission denied for run_shell[^\\n]*$",
+            "(?m)\\A(?![\\s\\S]*^\u25cf [^\\n]*\\n(?!  \u2514 ))"
           ],
           "expect_all": [
             "Permission denied for run_shell"
           ],
           "expect_occurrences": {
-            "  └ Permission denied for run_shell": 1,
-            "└ INTERRUPT_OK": 0,
+            "  \u2514 Permission denied for run_shell": 1,
+            "\u2514 INTERRUPT_OK": 0,
             "APPROVAL_CTRL_D_DENIED_FINAL": 1,
-            "✗ Denied: run_shell printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1,
+            "\u2717 Denied: run_shell printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1,
             "Allowed once:": 0,
             "Permission required:": 0,
             "Run shell command": 0,
-            "enter confirm · ctrl+o full details": 0,
-            "■ ": 0,
+            "enter confirm \u00b7 ctrl+o full details": 0,
+            "\u25a0 ": 0,
             "Display fallback:": 0,
-            "● Ran ": 1,
-            "● Ran printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1
+            "\u25cf Ran ": 1,
+            "\u25cf Ran printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt": 1
           },
           "expect_order": [
             "streaming fixture line 1",
             "streaming fixture line 2",
-            "  └ Permission denied for run_shell",
+            "  \u2514 Permission denied for run_shell",
             "APPROVAL_CTRL_D_DENIED_FINAL"
           ],
           "expect_tail_all": [
-            "›",
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "\u203a",
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_checkpoint": "settled",
           "assert_stable_for": 1,
@@ -13675,13 +13703,13 @@
           "type": "_EDIT",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           },
           "expect_not": [
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "queued:"
           ],
           "assert_stable_for": 0.5
@@ -13693,7 +13721,7 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "›"
+            "\u203a"
           ],
           "approval_fields": {
             "draft": ""
@@ -13706,7 +13734,7 @@
             "(?m)^  Session {2,}next-approval-ctrl-d[ \\t]*$"
           ],
           "expect_not": [
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "Run shell command"
           ]
         },
@@ -13716,13 +13744,13 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END_EDIT"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END_EDIT"
           },
           "expect_not": [
-            "enter confirm · ctrl+o full details",
+            "enter confirm \u00b7 ctrl+o full details",
             "queued:"
           ],
           "assert_stable_for": 0.5
@@ -13780,17 +13808,17 @@
           "timeout": 20
         },
         {
-          "type": "APPROVAL_DRAFT_审批草稿完整保留_END",
+          "type": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END",
           "capture": "visible",
           "expect_all": [
-            "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           ],
           "approval_fields": {
-            "draft": "APPROVAL_DRAFT_审批草稿完整保留_END"
+            "draft": "APPROVAL_DRAFT_\u5ba1\u6279\u8349\u7a3f\u5b8c\u6574\u4fdd\u7559_END"
           },
           "expect_not": [
             "Run shell command",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ]
         },
         {
@@ -13799,9 +13827,9 @@
           "expect_all": [
             "Run shell command",
             "$ printf 'APPROVAL_INTERRUPT\\n' >> approval-interrupt.txt",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "No, and tell Koder what to do instead (n / esc)",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13816,7 +13844,7 @@
           "capture": "visible",
           "expect_all": [
             "Run shell command",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ],
           "approval_fields": {
             "selected": "1",
@@ -13884,7 +13912,7 @@
             "touch model-tool-created.txt",
             "Yes, always for `run_shell(touch model-tool-created.txt)` (a)",
             "No, and tell Koder what to do instead (n / esc)",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_not": [
             "Display fallback:"
@@ -13900,10 +13928,10 @@
             "Run shell command"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "sandbox function tool result received",
             "Permission denied for run_shell",
             "Denied:"
@@ -13918,10 +13946,10 @@
           "expect_all": [
             "Run shell command",
             "touch model-tool-created.txt",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Window too small",
@@ -13939,10 +13967,10 @@
           "expect_all": [
             "Run shell command",
             "touch model-tool-created.txt",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Window too small",
@@ -13960,10 +13988,10 @@
           "expect_all": [
             "Run shell command",
             "touch model-tool-created.txt",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Window too small",
@@ -13981,7 +14009,7 @@
             "Request details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Window too small",
@@ -13996,10 +14024,10 @@
           "capture": "visible",
           "expect_all": [
             "Run shell command",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Request details",
@@ -14017,10 +14045,10 @@
           "expect_all": [
             "Run shell command",
             "touch model-tool-created.txt",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Window too small",
@@ -14038,10 +14066,10 @@
           "expect_all": [
             "Run shell command",
             "touch model-tool-created.txt",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Window too small",
@@ -14059,10 +14087,10 @@
           "expect_all": [
             "Run shell command",
             "touch model-tool-created.txt",
-            "enter confirm · ctrl+o full details"
+            "enter confirm \u00b7 ctrl+o full details"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Window too small",
@@ -14095,7 +14123,7 @@
             "Run shell command"
           ],
           "expect_regex": [
-            "(?m)^ › [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
+            "(?m)^ \u203a [0-9]\\. No, and tell Koder what to do instead [(]n / esc[)][ \\t]*$"
           ],
           "expect_not": [
             "Request details",
@@ -14110,7 +14138,7 @@
           "capture": "history",
           "expect_all": [
             "Permission denied for run_shell",
-            "✗ Denied: run_shell",
+            "\u2717 Denied: run_shell",
             "sandbox function tool result received"
           ],
           "expect_occurrences": {
@@ -14149,7 +14177,7 @@
       },
       "fake_openai": {
         "port": 0,
-        "response": "# Copyable code\n\n```python\ndef answer():\n    return \"中文\"\n\nprint(answer())\n```\n\ncode-copy-complete",
+        "response": "# Copyable code\n\n```python\ndef answer():\n    return \"\u4e2d\u6587\"\n\nprint(answer())\n```\n\ncode-copy-complete",
         "log_file": "$HOME/code-indentation-provider.log",
         "ready_file": "$HOME/code-indentation-provider.ready",
         "scenario": "single",
@@ -14178,7 +14206,7 @@
           ],
           "expect_regex": [
             "(?m)^def answer\\(\\):[ \\t]*$",
-            "(?m)^    return \"中文\"[ \\t]*$",
+            "(?m)^    return \"\u4e2d\u6587\"[ \\t]*$",
             "(?m)^print\\(answer\\(\\)\\)[ \\t]*$"
           ],
           "expect_not": [
@@ -14189,17 +14217,17 @@
           "assert_stable_for": 0.5
         },
         {
-          "type": "COPY_DRAFT_中文",
+          "type": "COPY_DRAFT_\u4e2d\u6587",
           "keys": [
             "C-o"
           ],
           "capture": "visible",
           "expect_all": [
             "Transcript",
-            "COPY_DRAFT_中文"
+            "COPY_DRAFT_\u4e2d\u6587"
           ],
           "expect_regex": [
-            "(?m)^Transcript[^\\n]*\\n(?:.*\\n)*?def answer\\(\\):[ \\t]*\\n    return \"中文\"[ \\t]*\\n[ \\t]*\\nprint\\(answer\\(\\)\\)[ \\t]*$"
+            "(?m)^Transcript[^\\n]*\\n(?:.*\\n)*?def answer\\(\\):[ \\t]*\\n    return \"\u4e2d\u6587\"[ \\t]*\\n[ \\t]*\\nprint\\(answer\\(\\)\\)[ \\t]*$"
           ]
         },
         {
@@ -14208,14 +14236,14 @@
           ],
           "capture": "history",
           "expect_all": [
-            "COPY_DRAFT_中文"
+            "COPY_DRAFT_\u4e2d\u6587"
           ],
           "expect_occurrences": {
             "code-copy-complete": 1
           },
           "expect_not": [
-            "Transcript ·",
-            "↳ COPY_DRAFT_中文",
+            "Transcript \u00b7",
+            "\u21b3 COPY_DRAFT_\u4e2d\u6587",
             "Execution error"
           ],
           "assert_stable_for": 0.5
@@ -14225,14 +14253,14 @@
         {
           "sqlite_contains": [
             "$HOME/.koder/koder.db",
-            "select case when count(*) = 1 and min(json_array_length(message_data, '$.content')) = 1 and min(json_extract(message_data, '$.content[0].text')) = '# Copyable code\n\n```python\ndef answer():\n    return \"中文\"\n\nprint(answer())\n```\n\ncode-copy-complete' then 'one-exact-fenced-code-result' else 'wrong-code-source' end from agent_messages where json_extract(message_data, '$.role') = 'assistant'",
+            "select case when count(*) = 1 and min(json_array_length(message_data, '$.content')) = 1 and min(json_extract(message_data, '$.content[0].text')) = '# Copyable code\n\n```python\ndef answer():\n    return \"\u4e2d\u6587\"\n\nprint(answer())\n```\n\ncode-copy-complete' then 'one-exact-fenced-code-result' else 'wrong-code-source' end from agent_messages where json_extract(message_data, '$.role') = 'assistant'",
             "one-exact-fenced-code-result"
           ]
         },
         {
           "file_not_contains": [
             "$HOME/code-indentation-provider.log",
-            "COPY_DRAFT_中文"
+            "COPY_DRAFT_\u4e2d\u6587"
           ]
         }
       ]
@@ -14275,7 +14303,7 @@
           "capture": "visible",
           "expect_all": [
             "streaming fixture long line 010",
-            "›"
+            "\u203a"
           ],
           "timeout": 12
         },
@@ -14286,8 +14314,8 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ QUEUED_EDIT_ORIGINAL_P3"
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 QUEUED_EDIT_ORIGINAL_P3"
           ]
         },
         {
@@ -14295,7 +14323,7 @@
           "capture": "visible",
           "expect_all": [
             "KEEP_UNSENT_DRAFT_P3",
-            "↳ QUEUED_EDIT_ORIGINAL_P3"
+            "\u21b3 QUEUED_EDIT_ORIGINAL_P3"
           ]
         },
         {
@@ -14304,14 +14332,14 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "■ Interrupted · tell Koder what to do differently",
+            "\u25a0 Interrupted \u00b7 tell Koder what to do differently",
             "KEEP_UNSENT_DRAFT_P3",
-            "Queued (1) · alt+↑ edit queued",
-            "↳ QUEUED_EDIT_ORIGINAL_P3"
+            "Queued (1) \u00b7 alt+\u2191 edit queued",
+            "\u21b3 QUEUED_EDIT_ORIGINAL_P3"
           ],
           "expect_not": [
             "QUEUE_CANCEL_MUST_NOT_FINISH",
-            "enter send · alt+↑ edit"
+            "enter send \u00b7 alt+\u2191 edit"
           ],
           "assert_stable_for": 0.5
         },
@@ -14321,11 +14349,11 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Editing queued message · enter send · esc cancel",
-            "› QUEUED_EDIT_ORIGINAL_P3"
+            "Editing queued message \u00b7 enter send \u00b7 esc cancel",
+            "\u203a QUEUED_EDIT_ORIGINAL_P3"
           ],
           "expect_not": [
-            "↳ QUEUED_EDIT_ORIGINAL_P3"
+            "\u21b3 QUEUED_EDIT_ORIGINAL_P3"
           ]
         },
         {
@@ -14335,14 +14363,14 @@
           "type": "",
           "capture": "visible",
           "expect_all": [
-            "Editing queued message · enter send · esc cancel"
+            "Editing queued message \u00b7 enter send \u00b7 esc cancel"
           ]
         },
         {
           "type": "QUEUED_EDITED_P3",
           "capture": "visible",
           "expect_all": [
-            "› QUEUED_EDITED_P3"
+            "\u203a QUEUED_EDITED_P3"
           ]
         },
         {
@@ -14352,13 +14380,13 @@
           "capture": "visible",
           "expect_all": [
             "KEEP_UNSENT_DRAFT_P3",
-            "Queued (1) · alt+↑ edit queued",
-            "↳ QUEUED_EDIT_ORIGINAL_P3"
+            "Queued (1) \u00b7 alt+\u2191 edit queued",
+            "\u21b3 QUEUED_EDIT_ORIGINAL_P3"
           ],
           "expect_not": [
             "QUEUED_EDITED_P3",
             "QUEUE_CANCEL_MUST_NOT_FINISH",
-            "enter send · alt+↑ edit"
+            "enter send \u00b7 alt+\u2191 edit"
           ],
           "assert_stable_for": 1
         }
@@ -14446,10 +14474,10 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "› RESUME_DRAFT_P3"
+            "\u203a RESUME_DRAFT_P3"
           ],
           "expect_not": [
-            "Transcript ·"
+            "Transcript \u00b7"
           ],
           "assert_stable_for": 0.5
         }
@@ -14515,7 +14543,7 @@
           },
           "capture": "visible",
           "expect_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -14585,8 +14613,8 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ PARENT_ONLY_QUEUE_OWNER_P3"
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 PARENT_ONLY_QUEUE_OWNER_P3"
           ],
           "timeout": 10
         },
@@ -14597,13 +14625,13 @@
             "parent response after delegated work"
           ],
           "expect_not": [
-            "↳ PARENT_ONLY_QUEUE_OWNER_P3",
+            "\u21b3 PARENT_ONLY_QUEUE_OWNER_P3",
             "Display fallback:"
           ],
           "assert_stable_for": 0.5,
           "timeout": 15,
           "expect_regex": [
-            "(?m)^● Agent 2 tasks[^\\n]*\\n(?:  ● [^\\n]* · Done · 1 tool use\\b[^\\n]*\\n){2}"
+            "(?m)^\u25cf Agent 2 tasks[^\\n]*\\n(?:  \u25cf [^\\n]* \u00b7 Done \u00b7 1 tool use\\b[^\\n]*\\n){2}"
           ]
         }
       ],
@@ -14637,7 +14665,7 @@
     "next-ux-queue-autosend": {
       "remain_on_exit": true,
       "validation_level": "acceptance",
-      "purpose": "P6 D1: input queued during a plain streaming turn is sent exactly once when the turn ends; after Ctrl+C it stays queued (Esc would interrupt and send, §13.1 D1).",
+      "purpose": "P6 D1: input queued during a plain streaming turn is sent exactly once when the turn ends; after Ctrl+C it stays queued (Esc would interrupt and send, \u00a713.1 D1).",
       "cli_args": [
         "--session",
         "p6-ux-queue-autosend"
@@ -14692,8 +14720,8 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ QUEUED_AUTOSEND_P6"
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 QUEUED_AUTOSEND_P6"
           ],
           "expect_not": [
             "UX_SLOW_END"
@@ -14705,16 +14733,16 @@
           "timeout": 45,
           "expect_all": [
             "UX_SLOW_END",
-            "› QUEUED_AUTOSEND_P6",
+            "\u203a QUEUED_AUTOSEND_P6",
             "UX_DEFAULT_REPLY"
           ],
           "expect_regex": [
-            "(?m)^UX_SLOW_END[ \\t]*\\n(?:.*\\n)*?› QUEUED_AUTOSEND_P6[ \\t]*\\n(?:.*\\n)*?UX_DEFAULT_REPLY"
+            "(?m)^UX_SLOW_END[ \\t]*\\n(?:.*\\n)*?\u203a QUEUED_AUTOSEND_P6[ \\t]*\\n(?:.*\\n)*?UX_DEFAULT_REPLY"
           ],
           "expect_not": [
             "Queued (",
             "Steer (",
-            "↳ QUEUED_AUTOSEND_P6"
+            "\u21b3 QUEUED_AUTOSEND_P6"
           ],
           "assert_stable_for": 1.5
         },
@@ -14722,7 +14750,7 @@
           "wait": 0,
           "capture": "history",
           "expect_regex": [
-            "(?m)^› QUEUED_AUTOSEND_P6[ \\t]*$"
+            "(?m)^\u203a QUEUED_AUTOSEND_P6[ \\t]*$"
           ],
           "expect_occurrences": {
             "UX_DEFAULT_REPLY": 1,
@@ -14744,8 +14772,8 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ QUEUED_HELD_P6"
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 QUEUED_HELD_P6"
           ]
         },
         {
@@ -14754,12 +14782,12 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "■ Interrupted · tell Koder what to do differently",
-            "Queued (1) · enter send · alt+↑ edit",
-            "↳ QUEUED_HELD_P6"
+            "\u25a0 Interrupted \u00b7 tell Koder what to do differently",
+            "Queued (1) \u00b7 enter send \u00b7 alt+\u2191 edit",
+            "\u21b3 QUEUED_HELD_P6"
           ],
           "expect_not": [
-            "› QUEUED_HELD_P6",
+            "\u203a QUEUED_HELD_P6",
             "Operation cancelled by user"
           ],
           "assert_stable_for": 2
@@ -14776,7 +14804,7 @@
             "Pane is dead (status 0"
           ],
           "expect_order": [
-            "■ Interrupted · tell Koder what to do differently",
+            "\u25a0 Interrupted \u00b7 tell Koder what to do differently",
             "1 queued message not sent",
             "Resume: koder --resume "
           ],
@@ -14860,7 +14888,7 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "› HISTORY_SECOND_P6"
+            "\u203a HISTORY_SECOND_P6"
           ]
         },
         {
@@ -14869,7 +14897,7 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "› HISTORY_FIRST_P6"
+            "\u203a HISTORY_FIRST_P6"
           ]
         },
         {
@@ -14886,7 +14914,7 @@
           "type": "SECOND",
           "capture": "visible",
           "expect_tail_all": [
-            "› HISTORY_SECOND_P6",
+            "\u203a HISTORY_SECOND_P6",
             "I-search backward: SECOND"
           ]
         },
@@ -14896,7 +14924,7 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "› HISTORY_SECOND_P6"
+            "\u203a HISTORY_SECOND_P6"
           ],
           "expect_not": [
             "I-search backward"
@@ -14968,16 +14996,16 @@
             "UX_MD_END": 1
           },
           "expect_regex": [
-            "(?m)^重构计划概览[ \\t]*\\n[ \\t]*\\n下面是对 session_flow\\.py 的分析结果",
-            "(?m)^逐行输出第一行 UX_SOFT_LINE_ONE[ \\t]*\\n逐行输出第二行 UX_SOFT_LINE_TWO[ \\t]*\\n[ \\t]*\\n关键发现[ \\t]*$",
-            "(?m)^示例代码[ \\t]*\\n[ \\t]*\\nasync def run_turn\\(self, prompt: str\\) -> TurnResult:[ \\t]*$",
+            "(?m)^\u91cd\u6784\u8ba1\u5212\u6982\u89c8[ \\t]*\\n[ \\t]*\\n\u4e0b\u9762\u662f\u5bf9 session_flow\\.py \u7684\u5206\u6790\u7ed3\u679c",
+            "(?m)^\u9010\u884c\u8f93\u51fa\u7b2c\u4e00\u884c UX_SOFT_LINE_ONE[ \\t]*\\n\u9010\u884c\u8f93\u51fa\u7b2c\u4e8c\u884c UX_SOFT_LINE_TWO[ \\t]*\\n[ \\t]*\\n\u5173\u952e\u53d1\u73b0[ \\t]*$",
+            "(?m)^\u793a\u4f8b\u4ee3\u7801[ \\t]*\\n[ \\t]*\\nasync def run_turn\\(self, prompt: str\\) -> TurnResult:[ \\t]*$",
             "(?m)^    for attempt in range\\(3\\):[ \\t]*$",
-            "(?m)^session_flow\\.py +1840 +62% +高[ \\t]*$"
+            "(?m)^session_flow\\.py +1840 +62% +\u9ad8[ \\t]*$"
           ],
           "expect_not": [
-            "**分析**",
+            "**\u5206\u6790**",
             "`session_flow.py`",
-            "### 示例代码",
+            "### \u793a\u4f8b\u4ee3\u7801",
             "```"
           ],
           "assert_stable_for": 0.5
@@ -15049,7 +15077,7 @@
             "UX_MD_END"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_tail_window": 2
         },
@@ -15060,7 +15088,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_tail_window": 2,
           "expect_not": [
@@ -15075,7 +15103,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_tail_window": 2,
           "expect_not": [
@@ -15090,7 +15118,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_tail_window": 2,
           "expect_not": [
@@ -15156,7 +15184,7 @@
         }
       ],
       "acceptance_criteria": [
-        "read/grep/glob in a row render as one ● Explored group with └ child rows",
+        "read/grep/glob in a row render as one \u25cf Explored group with \u2514 child rows",
         "Read reports a line count, searches report file counts, the shell row uses Ran",
         "Long shell output is folded with a ctrl+o hint",
         "No raw tool ids, literal \\n, or four-decimal durations appear"
@@ -15170,26 +15198,26 @@
           "capture": "history",
           "timeout": 30,
           "expect_occurrences": {
-            "● Explored": 1,
+            "\u25cf Explored": 1,
             "UX_READ_FINAL": 1,
-            "● Ran ls && wc -l sample.txt": 1
+            "\u25cf Ran ls && wc -l sample.txt": 1
           },
           "expect_regex": [
-            "(?m)^● Explored[ \\t]*\\n  └ Read sample\\.txt \\(12 lines\\)[ \\t]*$",
+            "(?m)^\u25cf Explored[ \\t]*\\n  \u2514 Read sample\\.txt \\(12 lines\\)[ \\t]*$",
             "(?m)^    Searched \"def \" \\(\\d+ files?\\)[ \\t]*$",
             "(?m)^    Searched \\*\\*/\\*\\.py \\(2 files\\)[ \\t]*$",
-            "(?m)^● Ran ls && wc -l sample\\.txt(?: · [^\\n]+)?[ \\t]*\\n  └ ",
-            "(?m)^    … \\+\\d+ lines? \\(ctrl\\+o\\)[ \\t]*$"
+            "(?m)^\u25cf Ran ls && wc -l sample\\.txt(?: \u00b7 [^\\n]+)?[ \\t]*\\n  \u2514 ",
+            "(?m)^    \u2026 \\+\\d+ lines? \\(ctrl\\+o\\)[ \\t]*$"
           ],
           "expect_order": [
-            "● Explored",
-            "● Ran ls && wc -l sample.txt",
+            "\u25cf Explored",
+            "\u25cf Ran ls && wc -l sample.txt",
             "UX_READ_FINAL"
           ],
           "expect_not": [
             "\\n",
-            "completed · 0.0",
-            "✓ completed",
+            "completed \u00b7 0.0",
+            "\u2713 completed",
             "read_file sample.txt",
             "grep_search",
             "glob_search",
@@ -15202,10 +15230,10 @@
           "capture": "history",
           "capture_ansi": true,
           "expect_regex": [
-            "\\x1b\\[(?:[0-9;]*;)?32m●(?:\\x1b\\[[0-9;]*m| )*Ran"
+            "\\x1b\\[(?:[0-9;]*;)?32m\u25cf(?:\\x1b\\[[0-9;]*m| )*Ran"
           ],
           "expect_not": [
-            "\u001b[31m●"
+            "\u001b[31m\u25cf"
           ]
         }
       ],
@@ -15254,7 +15282,7 @@
       ],
       "acceptance_criteria": [
         "Approving an edit of an unread file shows the tool's refusal reason under the row",
-        "The row's ● uses the error token, not the success token",
+        "The row's \u25cf uses the error token, not the success token",
         "The file on disk is unchanged"
       ],
       "acceptance_artifacts": [
@@ -15272,7 +15300,7 @@
           "expect_all": [
             "Edit file",
             "Allow this edit?",
-            "› 1. Yes, once (y)"
+            "\u203a 1. Yes, once (y)"
           ]
         },
         {
@@ -15282,14 +15310,14 @@
           "capture": "visible",
           "timeout": 20,
           "expect_regex": [
-            "(?m)^● Edited sample\\.txt[ \\t]*\\n  └ File has not been read yet"
+            "(?m)^\u25cf Edited sample\\.txt[ \\t]*\\n  \u2514 File has not been read yet"
           ],
           "expect_all": [
             "UX_EDIT_FINAL",
-            "✔ Allowed once: edit_file sample.txt"
+            "\u2714 Allowed once: edit_file sample.txt"
           ],
           "expect_not": [
-            "● Edited sample.txt (+1 -1)"
+            "\u25cf Edited sample.txt (+1 -1)"
           ],
           "assert_stable_for": 0.5
         },
@@ -15298,10 +15326,10 @@
           "capture": "visible",
           "capture_ansi": true,
           "expect_regex": [
-            "\\x1b\\[(?:[0-9;]*;)?31m●(?:\\x1b\\[[0-9;]*m| )*Edited"
+            "\\x1b\\[(?:[0-9;]*;)?31m\u25cf(?:\\x1b\\[[0-9;]*m| )*Edited"
           ],
           "expect_not": [
-            "\u001b[32m●"
+            "\u001b[32m\u25cf"
           ]
         }
       ],
@@ -15354,8 +15382,8 @@
       ],
       "acceptance_criteria": [
         "The approval block names the action, shows the command and numbered options",
-        "A single y keypress allows once and writes ✔ Allowed once to history",
-        "A single n keypress denies, writes ✗ Denied and restores the unsent draft",
+        "A single y keypress allows once and writes \u2714 Allowed once to history",
+        "A single n keypress denies, writes \u2717 Denied and restores the unsent draft",
         "The draft is never sent to the provider"
       ],
       "acceptance_artifacts": [
@@ -15374,7 +15402,7 @@
             "Run shell command",
             "$ echo hello > approved.txt && rm -rf ./tmp-scratch",
             "Allow this command?",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "4. No, and tell Koder what to do instead (n / esc)"
           ]
         },
@@ -15385,7 +15413,7 @@
           "capture": "visible",
           "timeout": 20,
           "expect_all": [
-            "✔ Allowed once: run_shell echo hello > approved.txt",
+            "\u2714 Allowed once: run_shell echo hello > approved.txt",
             "UX_SHELL_FINAL"
           ],
           "expect_not": [
@@ -15410,10 +15438,10 @@
           "capture": "visible",
           "timeout": 20,
           "expect_all": [
-            "✗ Denied: run_shell echo hello > approved.txt"
+            "\u2717 Denied: run_shell echo hello > approved.txt"
           ],
           "expect_tail_all": [
-            "› KEEP_DRAFT_P6"
+            "\u203a KEEP_DRAFT_P6"
           ],
           "expect_not": [
             "Allow this command?"
@@ -15425,8 +15453,8 @@
           "capture": "history",
           "expect_occurrences": {
             "UX_SHELL_FINAL": 2,
-            "✔ Allowed once: run_shell": 1,
-            "✗ Denied: run_shell": 1
+            "\u2714 Allowed once: run_shell": 1,
+            "\u2717 Denied: run_shell": 1
           }
         }
       ],
@@ -15487,7 +15515,7 @@
       ],
       "acceptance_criteria": [
         "The approval block offers Yes, for this session with the exact run_shell(make:*) scope between once and always",
-        "A single s keypress allows the call and records ✔ Allowed for this session: run_shell(make:*)",
+        "A single s keypress allows the call and records \u2714 Allowed for this session: run_shell(make:*)",
         "The same scope later in the session runs without an approval block",
         "/permissions session lists the rule; after /clear the same call asks again",
         "/resume back to the original session applies the rule again",
@@ -15508,7 +15536,7 @@
           "expect_all": [
             "Run shell command",
             "$ make -s -f session.mk",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "2. Yes, for this session: `run_shell(make:*)` (s)",
             "3. Yes, always for `run_shell(make:*)` (a)",
             "4. No, and tell Koder what to do instead (n / esc)"
@@ -15521,7 +15549,7 @@
           "capture": "visible",
           "timeout": 20,
           "expect_all": [
-            "✔ Allowed for this session: run_shell(make:*)",
+            "\u2714 Allowed for this session: run_shell(make:*)",
             "UX_SESSION_FINAL"
           ],
           "expect_not": [
@@ -15534,8 +15562,8 @@
           "capture": "visible",
           "timeout": 20,
           "expect_occurrences": {
-            "● Ran make -s -f session.mk": 2,
-            "✔ Allowed for this session: run_shell(make:*)": 1,
+            "\u25cf Ran make -s -f session.mk": 2,
+            "\u2714 Allowed for this session: run_shell(make:*)": 1,
             "UX_SESSION_FINAL": 2
           },
           "expect_not": [
@@ -15557,7 +15585,7 @@
           "capture": "visible",
           "timeout": 15,
           "expect_all": [
-            "Cleared · new session"
+            "Cleared \u00b7 new session"
           ]
         },
         {
@@ -15581,7 +15609,7 @@
           "capture": "visible",
           "timeout": 20,
           "expect_all": [
-            "✗ Denied: run_shell make -s -f session.mk"
+            "\u2717 Denied: run_shell make -s -f session.mk"
           ],
           "expect_not": [
             "Allow this command?"
@@ -15604,7 +15632,7 @@
           "capture": "visible",
           "timeout": 20,
           "expect_regex": [
-            "RESUMED_RUN_P7[\\s\\S]*● Ran make -s -f session\\.mk[\\s\\S]*UX_SESSION_FINAL"
+            "RESUMED_RUN_P7[\\s\\S]*\u25cf Ran make -s -f session\\.mk[\\s\\S]*UX_SESSION_FINAL"
           ],
           "expect_not": [
             "Allow this command?"
@@ -15665,7 +15693,7 @@
       },
       "acceptance_criteria": [
         "A child agent's approval-gated shell call opens the main session's approval block with 'Requested by agent: <label>' under the title",
-        "y allows the child's call once and records ✔ Allowed once for agent <label>",
+        "y allows the child's call once and records \u2714 Allowed once for agent <label>",
         "The child's second request is shown next, n denies it and the child sees the denial",
         "Ctrl+C on a pending foreground child request denies it, interrupts the parent turn and leaves no approval block",
         "Neither the denied call nor the cancelled call has any side effect"
@@ -15686,7 +15714,7 @@
             "Run shell command",
             "Requested by agent: Write the child file",
             "CHILD_RUN_ONE",
-            "› 1. Yes, once (y)",
+            "\u203a 1. Yes, once (y)",
             "ctrl+c interrupt"
           ]
         },
@@ -15697,7 +15725,7 @@
           "capture": "visible",
           "timeout": 30,
           "expect_all": [
-            "✔ Allowed once for agent Write the child file: run_shell printf 'CHILD_RUN_ONE",
+            "\u2714 Allowed once for agent Write the child file: run_shell printf 'CHILD_RUN_ONE",
             "Requested by agent: Write the child file",
             "CHILD_RUN_TWO"
           ]
@@ -15709,7 +15737,7 @@
           "capture": "visible",
           "timeout": 30,
           "expect_all": [
-            "✗ Denied for agent Write the child file: run_shell printf 'CHILD_RUN_TWO",
+            "\u2717 Denied for agent Write the child file: run_shell printf 'CHILD_RUN_TWO",
             "UX_SUBAPPROVE_FINAL"
           ],
           "expect_not": [
@@ -15738,8 +15766,8 @@
           "capture": "visible",
           "timeout": 30,
           "expect_all": [
-            "✗ Denied for agent Cancel-test child: run_shell printf 'CANCEL_RUN",
-            "■ Interrupted · tell Koder what to do differently"
+            "\u2717 Denied for agent Cancel-test child: run_shell printf 'CANCEL_RUN",
+            "\u25a0 Interrupted \u00b7 tell Koder what to do differently"
           ],
           "expect_not": [
             "Allow this command?",
@@ -15840,7 +15868,7 @@
           "type": "LADDER_DRAFT_P6",
           "capture": "visible",
           "expect_tail_all": [
-            "› LADDER_DRAFT_P6"
+            "\u203a LADDER_DRAFT_P6"
           ]
         },
         {
@@ -15849,7 +15877,7 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "default mode"
           ],
           "expect_not": [
@@ -15884,7 +15912,7 @@
             "Pane is dead (status 0"
           ],
           "expect_regex": [
-            "(?m)^Tokens: [0-9.]+k? in · [0-9.]+k? out"
+            "(?m)^Tokens: [0-9.]+k? in \u00b7 [0-9.]+k? out"
           ],
           "expect_order": [
             "UX_DEFAULT_REPLY",
@@ -15952,7 +15980,7 @@
           "capture": "visible",
           "timeout": 12,
           "expect_regex": [
-            "retrying \\d+/\\d+ in \\d+s · (?:rate limited|server error|provider unavailable|[a-z ]+)"
+            "retrying \\d+/\\d+ in \\d+s \u00b7 (?:rate limited|server error|provider unavailable|[a-z ]+)"
           ],
           "expect_not": [
             "UX_RETRY_FINAL"
@@ -15967,7 +15995,7 @@
           ],
           "expect_not": [
             "retrying",
-            "■ ",
+            "\u25a0 ",
             "Rate limit reached",
             "litellm.",
             "OpenAIException"
@@ -16032,11 +16060,11 @@
           "send": "/help",
           "capture": "visible",
           "expect_all": [
-            "Koder · shortcuts and commands",
+            "Koder \u00b7 shortcuts and commands",
             "Compose",
             "Session",
             "Details",
-            "ctrl+c   interrupt · clear draft · twice to exit",
+            "ctrl+c   interrupt \u00b7 clear draft \u00b7 twice to exit",
             "/clear"
           ],
           "expect_not": [
@@ -16059,10 +16087,10 @@
           "send": "/clear",
           "capture": "visible",
           "expect_regex": [
-            "(?m)^Cleared · new session ─{5,}"
+            "(?m)^Cleared \u00b7 new session \u2500{5,}"
           ],
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_not": [
             "[bold",
@@ -16134,7 +16162,7 @@
           "wait": 7,
           "capture": "visible",
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "default mode"
           ],
           "expect_not": [
@@ -16151,7 +16179,7 @@
             "UX_DEFAULT_REPLY"
           ],
           "expect_tail_all": [
-            "›",
+            "\u203a",
             "default mode"
           ],
           "expect_not": [
@@ -16189,7 +16217,7 @@
     },
     "next-ux-todo": {
       "validation_level": "acceptance",
-      "purpose": "P6 plan block: two todo_write updates in one turn render one ● Updated plan block (latest state kept, §11.2) with ☐/◐/☑ rows, not raw tool JSON.",
+      "purpose": "P6 plan block: two todo_write updates in one turn render one \u25cf Updated plan block (latest state kept, \u00a711.2) with \u2610/\u25d0/\u2611 rows, not raw tool JSON.",
       "cli_args": [
         "--session",
         "p6-ux-todo"
@@ -16214,7 +16242,7 @@
         "scenario": "ux_script"
       },
       "acceptance_criteria": [
-        "each todo_write renders one ● Updated plan block with human status glyphs",
+        "each todo_write renders one \u25cf Updated plan block with human status glyphs",
         "the second update shows the first step done and the second in progress",
         "no raw todo_write name, JSON keys or tool ids appear"
       ],
@@ -16228,14 +16256,14 @@
           "timeout": 30,
           "expect_occurrences": {
             "UX_TODO_FINAL": 1,
-            "● Updated plan": 1
+            "\u25cf Updated plan": 1
           },
           "expect_regex": [
-            "(?m)^● Updated plan[ \\t]*\\n  └ ☑ Read sample\\.txt[ \\t]*\\n    ◐ Write the summary[ \\t]*\\n    ☐ Ship the change[ \\t]*$"
+            "(?m)^\u25cf Updated plan[ \\t]*\\n  \u2514 \u2611 Read sample\\.txt[ \\t]*\\n    \u25d0 Write the summary[ \\t]*\\n    \u2610 Ship the change[ \\t]*$"
           ],
           "expect_order": [
             "Planning the work first.",
-            "● Updated plan",
+            "\u25cf Updated plan",
             "UX_TODO_FINAL"
           ],
           "expect_not": [
@@ -16252,7 +16280,7 @@
           "capture": "history",
           "capture_ansi": true,
           "expect_regex": [
-            "\\x1b\\[(?:[0-9;]*;)?32m●(?:\\x1b\\[[0-9;]*m| )*Updated plan"
+            "\\x1b\\[(?:[0-9;]*;)?32m\u25cf(?:\\x1b\\[[0-9;]*m| )*Updated plan"
           ]
         }
       ],
@@ -16332,7 +16360,7 @@
           },
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ]
         },
         {
@@ -16341,11 +16369,11 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "(?m)^Transcript · 100%"
+            "(?m)^Transcript \u00b7 100%"
           ],
           "expect_all": [
             "UX_READ_FINAL",
-            "↑↓ scroll · g/G top/bottom · / search · {/} prev/next prompt · q close"
+            "\u2191\u2193 scroll \u00b7 g/G top/bottom \u00b7 / search \u00b7 {/} prev/next prompt \u00b7 q close"
           ],
           "expect_not": [
             "retention",
@@ -16361,10 +16389,10 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "(?m)^Transcript · \\d{1,2}%"
+            "(?m)^Transcript \u00b7 \\d{1,2}%"
           ],
           "expect_all": [
-            "› Explore for the pager UX_READ"
+            "\u203a Explore for the pager UX_READ"
           ],
           "expect_not": [
             "retention",
@@ -16387,7 +16415,7 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "/sample · 1/\\d+ · n/N next/prev · esc clear"
+            "/sample \u00b7 1/\\d+ \u00b7 n/N next/prev \u00b7 esc clear"
           ]
         },
         {
@@ -16396,7 +16424,7 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "/sample · 2/\\d+ · n/N next/prev"
+            "/sample \u00b7 2/\\d+ \u00b7 n/N next/prev"
           ]
         },
         {
@@ -16405,7 +16433,7 @@
           ],
           "capture": "visible",
           "expect_regex": [
-            "(?m)^Transcript · 100%"
+            "(?m)^Transcript \u00b7 100%"
           ],
           "expect_not": [
             "retention",
@@ -16422,10 +16450,10 @@
           ],
           "capture": "visible",
           "expect_tail_all": [
-            "›"
+            "\u203a"
           ],
           "expect_not": [
-            "Transcript ·",
+            "Transcript \u00b7",
             "q close"
           ],
           "assert_stable_for": 0.5
@@ -16434,7 +16462,7 @@
     },
     "next-p7-steer-tool-boundary": {
       "validation_level": "acceptance",
-      "purpose": "P7 §13.1 steer: Enter while a built-in tool and then an MCP tool run queues a steer message that rides on that tool's result exactly once and never becomes a separate turn.",
+      "purpose": "P7 \u00a713.1 steer: Enter while a built-in tool and then an MCP tool run queues a steer message that rides on that tool's result exactly once and never becomes a separate turn.",
       "cli_args": [
         "--session",
         "p7-steer-tool-boundary"
@@ -16499,9 +16527,9 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ STEER_P7_TOOL",
-            "esc interrupt and send · alt+↑ edit",
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 STEER_P7_TOOL",
+            "esc interrupt and send \u00b7 alt+\u2191 edit",
             "esc to interrupt and send"
           ],
           "expect_not": [
@@ -16515,13 +16543,13 @@
           "capture": "visible",
           "timeout": 40,
           "expect_all": [
-            "› [tool-result input] STEER_P7_TOOL",
+            "\u203a [tool-result input] STEER_P7_TOOL",
             "UX_STEER_FINAL tool finished. steer seen"
           ],
           "expect_not": [
             "Steer (",
-            "↳ STEER_P7_TOOL",
-            "› STEER_P7_TOOL",
+            "\u21b3 STEER_P7_TOOL",
+            "\u203a STEER_P7_TOOL",
             "UX_DEFAULT_REPLY",
             "no steer"
           ],
@@ -16545,9 +16573,9 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ STEER_P7_MCP",
-            "esc interrupt and send · alt+↑ edit",
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 STEER_P7_MCP",
+            "esc interrupt and send \u00b7 alt+\u2191 edit",
             "esc to interrupt and send"
           ],
           "expect_not": [
@@ -16561,13 +16589,13 @@
           "capture": "visible",
           "timeout": 40,
           "expect_all": [
-            "› [tool-result input] STEER_P7_MCP",
+            "\u203a [tool-result input] STEER_P7_MCP",
             "UX_STEERMCP_FINAL MCP tool finished. steer seen"
           ],
           "expect_not": [
             "Steer (",
-            "↳ STEER_P7_MCP",
-            "› STEER_P7_MCP",
+            "\u21b3 STEER_P7_MCP",
+            "\u203a STEER_P7_MCP",
             "UX_DEFAULT_REPLY",
             "no steer"
           ],
@@ -16577,8 +16605,8 @@
           "wait": 0,
           "capture": "history",
           "expect_regex": [
-            "(?m)^› \\[tool-result input\\] STEER_P7_TOOL[ \\t]*$",
-            "(?m)^› \\[tool-result input\\] STEER_P7_MCP[ \\t]*$",
+            "(?m)^\u203a \\[tool-result input\\] STEER_P7_TOOL[ \\t]*$",
+            "(?m)^\u203a \\[tool-result input\\] STEER_P7_MCP[ \\t]*$",
             "\\A(?![\\s\\S]*STEER_P7_TOOL[\\s\\S]*STEER_P7_TOOL)",
             "\\A(?![\\s\\S]*STEER_P7_MCP[\\s\\S]*STEER_P7_MCP)"
           ],
@@ -16587,8 +16615,8 @@
             "steer seen": 2
           },
           "expect_not": [
-            "› STEER_P7_TOOL",
-            "› STEER_P7_MCP",
+            "\u203a STEER_P7_TOOL",
+            "\u203a STEER_P7_MCP",
             "Traceback"
           ]
         },
@@ -16628,7 +16656,7 @@
     },
     "next-p7-esc-interrupt-send": {
       "validation_level": "acceptance",
-      "purpose": "P7 §13.1 D1: with a steer message pending, Esc interrupts the turn and sends the steer as the next turn, exactly once, after the interrupt settled.",
+      "purpose": "P7 \u00a713.1 D1: with a steer message pending, Esc interrupts the turn and sends the steer as the next turn, exactly once, after the interrupt settled.",
       "cli_args": [
         "--session",
         "p7-esc-interrupt-send"
@@ -16678,9 +16706,9 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ ESC_SEND_P7",
-            "esc interrupt and send · alt+↑ edit",
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 ESC_SEND_P7",
+            "esc interrupt and send \u00b7 alt+\u2191 edit",
             "esc to interrupt and send"
           ],
           "expect_not": [
@@ -16694,18 +16722,18 @@
           "capture": "visible",
           "timeout": 30,
           "expect_all": [
-            "■ Interrupted · tell Koder what to do differently",
-            "› ESC_SEND_P7",
+            "\u25a0 Interrupted \u00b7 tell Koder what to do differently",
+            "\u203a ESC_SEND_P7",
             "UX_DEFAULT_REPLY"
           ],
           "expect_regex": [
-            "(?m)^■ Interrupted · tell Koder what to do differently[ \\t]*\\n(?:.*\\n)*?› ESC_SEND_P7[ \\t]*\\n(?:.*\\n)*?UX_DEFAULT_REPLY"
+            "(?m)^\u25a0 Interrupted \u00b7 tell Koder what to do differently[ \\t]*\\n(?:.*\\n)*?\u203a ESC_SEND_P7[ \\t]*\\n(?:.*\\n)*?UX_DEFAULT_REPLY"
           ],
           "expect_not": [
             "UX_SLOW_END",
             "Steer (",
             "Queued (",
-            "↳ ESC_SEND_P7"
+            "\u21b3 ESC_SEND_P7"
           ],
           "assert_stable_for": 2
         },
@@ -16713,12 +16741,12 @@
           "wait": 0,
           "capture": "history",
           "expect_regex": [
-            "(?m)^› ESC_SEND_P7[ \\t]*$",
+            "(?m)^\u203a ESC_SEND_P7[ \\t]*$",
             "\\A(?![\\s\\S]*ESC_SEND_P7[\\s\\S]*ESC_SEND_P7)"
           ],
           "expect_occurrences": {
             "UX_DEFAULT_REPLY": 1,
-            "■ Interrupted": 1,
+            "\u25a0 Interrupted": 1,
             "UX_SLOW_END": 0
           },
           "expect_not": [
@@ -16742,7 +16770,7 @@
     },
     "next-p7-ctrl-c-keeps-held": {
       "validation_level": "acceptance",
-      "purpose": "P7 §13.1 D1: Ctrl+C interrupts and keeps a pending steer message held; it is sent only by an explicit Enter, exactly once.",
+      "purpose": "P7 \u00a713.1 D1: Ctrl+C interrupts and keeps a pending steer message held; it is sent only by an explicit Enter, exactly once.",
       "cli_args": [
         "--session",
         "p7-ctrl-c-keeps-held"
@@ -16791,9 +16819,9 @@
           ],
           "capture": "visible",
           "expect_all": [
-            "Steer (1) · delivered after the next tool call, or sent when this turn ends",
-            "↳ CTRL_C_HELD_P7",
-            "esc interrupt and send · alt+↑ edit",
+            "Steer (1) \u00b7 delivered after the next tool call, or sent when this turn ends",
+            "\u21b3 CTRL_C_HELD_P7",
+            "esc interrupt and send \u00b7 alt+\u2191 edit",
             "esc to interrupt and send"
           ],
           "expect_not": [
@@ -16807,12 +16835,12 @@
           "capture": "visible",
           "timeout": 15,
           "expect_all": [
-            "■ Interrupted · tell Koder what to do differently",
-            "Queued (1) · enter send · alt+↑ edit",
-            "↳ CTRL_C_HELD_P7"
+            "\u25a0 Interrupted \u00b7 tell Koder what to do differently",
+            "Queued (1) \u00b7 enter send \u00b7 alt+\u2191 edit",
+            "\u21b3 CTRL_C_HELD_P7"
           ],
           "expect_not": [
-            "› CTRL_C_HELD_P7",
+            "\u203a CTRL_C_HELD_P7",
             "Steer (",
             "esc to interrupt and send",
             "UX_DEFAULT_REPLY"
@@ -16826,12 +16854,12 @@
           "capture": "visible",
           "timeout": 30,
           "expect_all": [
-            "› CTRL_C_HELD_P7",
+            "\u203a CTRL_C_HELD_P7",
             "UX_DEFAULT_REPLY"
           ],
           "expect_not": [
             "Queued (",
-            "↳ CTRL_C_HELD_P7"
+            "\u21b3 CTRL_C_HELD_P7"
           ],
           "assert_stable_for": 1.5
         },
@@ -16839,12 +16867,12 @@
           "wait": 0,
           "capture": "history",
           "expect_regex": [
-            "(?m)^› CTRL_C_HELD_P7[ \\t]*$",
+            "(?m)^\u203a CTRL_C_HELD_P7[ \\t]*$",
             "\\A(?![\\s\\S]*CTRL_C_HELD_P7[\\s\\S]*CTRL_C_HELD_P7)"
           ],
           "expect_occurrences": {
             "UX_DEFAULT_REPLY": 1,
-            "■ Interrupted": 1
+            "\u25a0 Interrupted": 1
           },
           "expect_not": [
             "Traceback"

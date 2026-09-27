@@ -119,7 +119,6 @@ from koder_agent.harness.session_env import (
     load_session_env,
     set_session_env_var,
 )
-from koder_agent.harness.skills.bundled import is_trusted_bundled_skill
 from koder_agent.harness.statusline_settings import (
     resolve_statusline_config,
     update_user_statusline_config,
@@ -2100,49 +2099,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
         for f in files_found:
             lines.append(f"  [{f['type']}] {f['file']}: {f['description']}")
         return "\n".join(lines)
-
-    @staticmethod
-    def _slugify_memory_name(text: str) -> str:
-        words = re.findall(r"[a-z0-9]+", text.lower())
-        slug = "-".join(words[:8]).strip("-")
-        return slug[:80] or "memory"
-
-    async def _execute_remember_skill(self, arguments_text: str) -> str:
-        from koder_agent.harness.memory.memory_files import save_memory_file
-
-        normalized = " ".join(arguments_text.split())
-        if not normalized:
-            return "Usage: /remember <what to remember>"
-
-        description = normalized[:120]
-        memory_dir = Path.cwd() / ".koder" / "memory"
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-        memory_path = memory_dir / f"{timestamp}-{self._slugify_memory_name(normalized)}.md"
-        save_memory_file(
-            memory_path,
-            memory_type="project",
-            description=description,
-            body=normalized,
-        )
-
-        index_path = memory_dir / "MEMORY.md"
-        index_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            relative_memory_path = memory_path.relative_to(Path.cwd())
-            relative_index_path = index_path.relative_to(Path.cwd())
-        except ValueError:
-            relative_memory_path = memory_path
-            relative_index_path = index_path
-        with index_path.open("a", encoding="utf-8") as index_file:
-            index_file.write(f"- {description}: {relative_memory_path}\n")
-
-        return (
-            "remember: saved\n"
-            f"path: {relative_memory_path}\n"
-            "type: project\n"
-            f"description: {description}\n"
-            f"index: {relative_index_path}"
-        )
 
     async def _get_session_items(self, scheduler) -> list[dict]:
         if scheduler is None or not hasattr(scheduler, "session"):
@@ -5625,8 +5581,6 @@ If verification fails because this skill's instructions are stale, ask before ed
         prompt = skill.render_prompt(args, session_id=session_id)
 
         with skill_invocation_scope(skill):
-            if is_trusted_bundled_skill(skill, "remember"):
-                return await self._execute_remember_skill(arguments_text)
             if skill.execution_context == "fork":
                 definitions = get_agent_definitions(
                     cwd=Path.cwd(),
