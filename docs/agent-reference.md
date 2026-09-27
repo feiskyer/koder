@@ -177,7 +177,7 @@ initialize the SDK and publish the vendored map before model/pricing use.
 - **OAuth Providers**: `auth/providers/` implements OAuth for Google, Claude, ChatGPT, and Antigravity. GitHub Copilot subscription access uses device login in `auth/github_copilot.py`, built on the installed LiteLLM SDK's Copilot endpoints and cache contract rather than an `auth/providers/` class. Tokens stored under `~/.koder/tokens/`.
 - **RetryingLitellmModel**: `agentic/agent.py` wraps LiteLLM with exponential backoff retry (3-5 attempts) for rate limits and transient errors.
 - **Progressive Disclosure Skills**: `tools/skill.py` loads skill metadata at startup (Level 1) and full content on demand (Level 2), saving 90%+ tokens.
-- **Bundled Skills**: `harness/skills/bundled_skills/` ships 14 built-in skills: `batch`, `code-review`, `debug`, `fewer-permission-prompts`, `init-explore`, `loop`, `remember`, `review-spec`, `run`, `security-review`, `simplify`, `stuck`, `update-config`, `verify`.
+- **Bundled Skills**: `harness/skills/bundled_skills/` ships 13 built-in skills: `batch`, `code-review`, `debug`, `fewer-permission-prompts`, `init`, `remember`, `review-spec`, `run`, `security-review`, `simplify`, `stuck`, `update-config`, `verify`. `/loop` is a runtime command, not a skill. Legacy `.koder/commands/*.md` files use the skill loader and policy as explicit-only skills.
 - **Skill Restrictions**: `tools/skill_context.py` and `agentic/skill_guardrail.py` limit tool access when restricted skills are active.
 - **Goals System**: `core/goals.py` provides persistent session objectives with optional token budgets. Tools (`tools/goal.py`) create/update/query goals; `core/goal_runtime.py` manages lifecycle.
 - **Hooks System**: `harness/hooks/runtime.py` dispatches command hooks for the 27 events in `HOOK_EVENTS`: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `UserPromptSubmit`, `SessionStart`, `SessionEnd`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `PermissionRequest`, `PermissionDenied`, `Setup`, `ConfigChange`, `TaskCreated`, `TaskCompleted`, `TeammateIdle`, `WorktreeCreate`, `WorktreeRemove`, `CwdChanged`, `InstructionsLoaded`, `FileChanged`, `Elicitation`, `ElicitationResult`. Hooks are configured in `.koder/settings.json`.
@@ -307,7 +307,7 @@ The CLI loads `AGENTS.md` from the working directory as project-specific context
 
 Skills are loaded from three sources:
 
-1. **Bundled** — `koder_agent/harness/skills/bundled_skills/` (14 built-in skills)
+1. **Bundled** — `koder_agent/harness/skills/bundled_skills/` (13 built-in skills)
 2. **Project** — `.koder/skills/` (project-specific skills)
 3. **User** — `~/.koder/skills/` (user-level skills)
 

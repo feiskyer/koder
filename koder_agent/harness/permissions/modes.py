@@ -27,6 +27,9 @@ READ_ONLY_TOOLS = frozenset(
         "web_search",
         "web_fetch",
         "get_skill",
+        # Explicit slash-skill expansion, equivalent to loading instructions.
+        # The resulting agent's tools remain subject to plan-mode enforcement.
+        "Skill",
     }
 )
 

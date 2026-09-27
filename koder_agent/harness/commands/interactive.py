@@ -53,13 +53,10 @@ from koder_agent.harness.commands.next_view import render_help, render_status_ca
 from koder_agent.harness.commands.pr_comments import run_pr_comments
 from koder_agent.harness.commands.registry import CommandRegistry
 from koder_agent.harness.commands.review_context import session_transcript_from_items
-from koder_agent.harness.commands.security_review import run_security_review
 from koder_agent.harness.commands.workflow_helpers import (
     current_branch,
-    diff_stat,
     recent_commits,
     remote_url,
-    staged_diff_stat,
     status_short,
 )
 from koder_agent.harness.config.service import RuntimeConfigService
@@ -318,18 +315,6 @@ class HarnessInteractiveCommandHandler:
         self._pre_plan_permission_mode = self.permission_service.mode
         self.teammate_mode_override = teammate_mode
         self.additional_skill_dirs: list[Path] = []
-        self.command_aliases: dict[str, str] = {
-            "reset": "clear",
-            "new": "clear",
-            "settings": "config",
-            "quit": "exit",
-            "bug": "feedback",
-            "allowed-tools": "permissions",
-            "continue": "resume",
-            "checkpoint": "rewind",
-            "pr_comments": "pr-comments",
-            "magic_docs": "magic-docs",
-        }
         self.current_color = "default"
         self.current_theme = _load_output_theme()
         self.vim_enabled = _load_vim_enabled()
@@ -360,13 +345,8 @@ class HarnessInteractiveCommandHandler:
             "magic-docs": self._execute_magic_docs,
             "diff": self._execute_diff,
             "context": self._execute_context,
-            "cost": self._execute_cost,
             "doctor": self._execute_doctor,
             "memory": self._execute_memory,
-            "assistant": self._execute_assistant,
-            "init-verifiers": self._execute_init_verifiers,
-            "thinkback": self._execute_thinkback,
-            "thinkback-play": self._execute_thinkback_play,
             "tasks": self._execute_tasks,
             "permissions": self._execute_permissions,
             "theme": self._execute_theme,
@@ -376,8 +356,6 @@ class HarnessInteractiveCommandHandler:
             "effort": self._execute_effort,
             "reasoning": self._execute_reasoning,
             "export": self._execute_export,
-            "commit": self._execute_commit,
-            "commit-push-pr": self._execute_commit_push_pr,
             "review": self._execute_review,
             "advisor": self._execute_advisor,
             "brief": self._execute_brief,
@@ -399,38 +377,18 @@ class HarnessInteractiveCommandHandler:
             "statusline": self._execute_statusline,
             "color": self._execute_color,
             "btw": self._execute_btw,
-            "insights": self._execute_insights,
             "sandbox": self._execute_sandbox,
             "loop": self._execute_loop,
-            "schedule": self._execute_schedule,
-            "torch": self._execute_torch,
-            "ultraplan": self._execute_ultraplan,
             "fork": self._execute_fork,
-            "issue": self._execute_issue,
-            "pr_comments": self._execute_pr_comments,
             "pr-comments": self._execute_pr_comments,
             "voice": self._execute_voice,
-            "ctx_viz": self._execute_ctx_viz,
-            "security-review": self._execute_security_review,
-            "summary": self._execute_summary,
             "onboarding": self._execute_onboarding,
-            "autofix-pr": self._execute_autofix_pr,
-            "subscribe-pr": self._execute_subscribe_pr,
-            "oauth-refresh": self._execute_oauth_refresh,
             "backfill-sessions": self._execute_backfill_sessions,
-            "bughunter": self._execute_bughunter,
             "debug-tool-call": self._execute_debug_tool_call,
         }
-        self._register_static_command_messages(
-            {
-                "btw": "btw: btw workflow is registered in the harness runtime.",
-                "commit": "commit: use /commit for commit readiness and git status details.",
-                "commit-push-pr": "commit-push-pr: use /commit-push-pr for branch and diff readiness details.",
-                "release-notes": "release-notes: use /release-notes to inspect recent commits in this workspace.",
-            }
-        )
-        for name in self.registry.list_names():
-            self.commands.setdefault(name, self._make_fallback_handler(name))
+        missing = set(self.registry.list_names()) - self.commands.keys()
+        if missing:
+            raise ValueError(f"Commands have no implementation: {', '.join(sorted(missing))}")
 
     def consume_pending_input_text(self) -> str | None:
         """Return and clear any input text restored by a slash command."""
@@ -474,20 +432,12 @@ class HarnessInteractiveCommandHandler:
             description = spec.help_text if spec else f"Execute /{name}"
             command_list.append((name, description))
         for skill in self._user_visible_skills().values():
-            if skill.name in self.commands:
+            if self.registry.get(skill.name) is not None:
                 continue
             description = skill.description or "Execute skill"
             if skill.argument_hint:
                 description = f"{description} {skill.argument_hint}"
             command_list.append((skill.name, description))
-        # Add standalone .koder/commands prompt commands
-        for prompt_command in self._prompt_commands().values():
-            if prompt_command.name in self.commands:
-                continue
-            description = prompt_command.description or "Prompt command"
-            if prompt_command.argument_hint:
-                description = f"{description} {prompt_command.argument_hint}"
-            command_list.append((prompt_command.name, description))
         # Add MCP prompt commands
         from koder_agent.mcp.prompts import get_prompt_registry
 
@@ -554,9 +504,9 @@ class HarnessInteractiveCommandHandler:
             if raw_command_name in self.commands or exact_mcp_prompt is not None
             else raw_command_name.lower()
         )
-        if command_name not in self.commands and exact_mcp_prompt is None:
-            command_name = self.command_aliases.get(command_name, command_name)
         args = parts[1:]
+        if command_name not in self.commands and exact_mcp_prompt is None:
+            command_name, args = self.registry.resolve(command_name, args)
 
         if command_name not in self.commands:
             if exact_mcp_prompt is not None:
@@ -564,12 +514,6 @@ class HarnessInteractiveCommandHandler:
             skills = self._user_visible_skills()
             if command_name in skills:
                 return await self._execute_dynamic_skill(skills[command_name], scheduler, args)
-            # Check standalone .koder/commands prompt commands
-            prompt_commands = self._prompt_commands()
-            if command_name in prompt_commands:
-                return await self._execute_prompt_command(
-                    prompt_commands[command_name], scheduler, args
-                )
             # Check MCP prompt commands
             if command_name.startswith("mcp__"):
                 from koder_agent.mcp.prompts import get_prompt_registry
@@ -686,114 +630,13 @@ Koder understands your codebase, edits files with your permission, and runs loca
         print_reflowable(console, Panel(plain_help_text, title="📖 Help", border_style="cyan"))
         return ""
 
-    def _detect_init_commands(self, cwd: Path) -> list[str]:
-        commands: list[str] = []
-        if (cwd / "pyproject.toml").exists() or (cwd / "uv.lock").exists():
-            commands.extend(
-                [
-                    "uv sync",
-                    "uv run pytest",
-                    "uv run ruff check",
-                    "uv run black .",
-                ]
-            )
-
-        package_json = cwd / "package.json"
-        if package_json.exists():
-            commands.append("npm install")
-            try:
-                package_data = json.loads(package_json.read_text(encoding="utf-8"))
-            except Exception:
-                package_data = {}
-            scripts = package_data.get("scripts", {}) if isinstance(package_data, dict) else {}
-            if isinstance(scripts, dict):
-                for script_name in ("test", "lint", "typecheck", "build", "dev"):
-                    if script_name in scripts:
-                        commands.append(f"npm run {script_name}")
-
-        makefile = cwd / "Makefile"
-        if makefile.exists():
-            try:
-                makefile_text = makefile.read_text(encoding="utf-8")
-            except Exception:
-                makefile_text = ""
-            for target in ("test", "lint", "format", "build"):
-                if re.search(rf"^{re.escape(target)}\s*:", makefile_text, re.MULTILINE):
-                    commands.append(f"make {target}")
-
-        deduped: list[str] = []
-        for command in commands:
-            if command not in deduped:
-                deduped.append(command)
-        return deduped
-
-    def _render_default_agents_md(self, cwd: Path) -> tuple[str, int]:
-        commands = self._detect_init_commands(cwd)
-        command_lines = [f"- `{command}`" for command in commands]
-        if not command_lines:
-            command_lines = [
-                "- Inspect project manifests such as `pyproject.toml`, `package.json`, and `Makefile` before running build or test commands.",
-                "- Run the narrowest relevant test first, then broader checks when the change touches shared behavior.",
-            ]
-
-        content = [
-            "# AGENTS.md",
-            "",
-            "This file provides guidance to Koder and other AI agents when working with this repository.",
-            "",
-            "## Project Context",
-            "",
-            f"- Repository root: `{cwd.name}`",
-            "- Read nearby code and existing documentation before changing behavior.",
-            "- Keep edits scoped to the requested task and avoid unrelated refactors.",
-            "",
-            "## Commands",
-            "",
-            *command_lines,
-            "",
-            "## Working Guidelines",
-            "",
-            "- Prefer established project patterns over new abstractions.",
-            "- Use structured parsers or project helpers when they are available.",
-            "- Add or update focused tests for behavior changes.",
-            "- Do not overwrite user changes or generated state that is unrelated to the task.",
-            "",
-        ]
-        return "\n".join(content), len(commands)
-
     async def _execute_init(self, scheduler, _args: list[str]) -> str:
-        if _args:
-            return "Usage: /init"
-
-        koder_md_path = Path(os.getcwd()) / "AGENTS.md"
-        if koder_md_path.exists():
-            return "AGENTS.md already exists. Run /init-explore to improve it from the codebase."
-
-        content, command_count = self._render_default_agents_md(Path.cwd())
-        koder_md_path.write_text(content, encoding="utf-8")
-
-        # After generating AGENTS.md, scan for and report any existing magic docs
-        from koder_agent.harness.magic_docs import find_magic_docs
-
-        lines = [
-            "AGENTS.md generated.",
-            f"path: {koder_md_path}",
-            f"commands_detected: {command_count}",
-        ]
-        try:
-            magic_docs = find_magic_docs(Path.cwd())
-            if magic_docs:
-                lines.append(f"Found {len(magic_docs)} magic doc(s):")
-                lines.extend(
-                    f"  - {doc.path.relative_to(Path.cwd())}: {doc.title}" for doc in magic_docs
-                )
-        except Exception:
-            pass  # Don't fail init if magic doc scanning fails
-
-        lines.append(
-            "tip: run /init-explore to have Koder explore the codebase and enrich AGENTS.md."
-        )
-        return "\n".join(lines)
+        if _args and _args[0] in {"help", "-h", "--help"}:
+            return "Usage: /init [focus]\nCreate or update AGENTS.md from repository evidence."
+        skill = self._user_visible_skills().get("init")
+        if skill is None:
+            return "init: the init skill is unavailable. Check whether skills are enabled."
+        return await self._execute_dynamic_skill(skill, scheduler, _args)
 
     async def _execute_magic_docs(self, _scheduler, args: list[str]) -> str:
         from koder_agent.harness.magic_docs import (
@@ -837,6 +680,10 @@ Koder understands your codebase, edits files with your permission, and runs loca
     async def _execute_status(self, scheduler, _args: list[str]) -> str:
         model = get_model_name()
         session_id = scheduler.session.session_id if scheduler is not None else "unknown"
+        active_profile = (
+            getattr(getattr(scheduler, "agent_definition", None), "agent_type", None)
+            or "general-purpose"
+        )
         command_count = len(self.get_command_list())
         resolved = resolve_runtime_version()
         if self.emit_console and next_output_active():
@@ -855,6 +702,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                         ("Version", resolved),
                         ("Model", f"{display_model} · {provider}" if provider else display_model),
                         ("Session", session_id),
+                        ("Agent", active_profile),
                         ("Directory", cwd),
                         ("Permission", self.permission_service.mode.value),
                         ("Commands", str(command_count)),
@@ -867,6 +715,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
             f"Model: {model}\n"
             f"Session: {session_id}\n"
             f"provider: {self.current_model_provider}\n"
+            f"active_profile: {active_profile}\n"
             "account: local-runtime\n"
             "connectivity: local\n"
             f"Runtime slash commands: {command_count}\n"
@@ -986,6 +835,15 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return None
 
     async def _execute_session(self, scheduler, _args: list[str]) -> str:
+        if _args:
+            action, *view_args = _args
+            if action == "summary" and not view_args:
+                return await self._session_summary(scheduler)
+            if action == "history":
+                return await self._session_history(scheduler, view_args)
+            if action == "transcript":
+                return await self._session_transcript(scheduler, view_args)
+            return "Usage: /session [summary|history [count]|transcript [count]]"
         if scheduler is None:
             return "No active session."
         session = scheduler.session
@@ -1861,18 +1719,13 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return "\n".join(lines)
 
     async def _execute_context(self, _scheduler, _args: list[str]) -> str:
-        if (
-            _scheduler is not None
-            and hasattr(_scheduler, "usage_tracker")
-            and hasattr(_scheduler, "session")
-        ):
-            usage = getattr(_scheduler.usage_tracker, "session_usage", None)
-            model = getattr(_scheduler.usage_tracker, "model", "unknown")
-            items = (
-                await _scheduler.session.get_items()
-                if hasattr(_scheduler.session, "get_items")
-                else []
-            )
+        if _args not in ([], ["details"]):
+            return "Usage: /context [details]"
+        if _scheduler is not None and hasattr(_scheduler, "session"):
+            tracker = getattr(_scheduler, "usage_tracker", None)
+            usage = getattr(tracker, "session_usage", None)
+            model = getattr(tracker, "model", None) or get_model_name()
+            items = await self._get_session_items(_scheduler)
             conversation_items = [
                 item
                 for item in items
@@ -1932,52 +1785,34 @@ Koder understands your codebase, edits files with your permission, and runs loca
                         *[f"- {path}" for path in instruction_files],
                     ]
                 )
+            if _args:
+                from koder_agent.harness.session_flow import load_context
+
+                transcript, message_count = session_transcript_from_items(items)
+                lines.extend(["", await load_context(), f"Session messages: {message_count}"])
+                lines.append("Context usage (estimated):")
+                lines.append(
+                    f"total: {total_tokens:,} / {max_context:,} tokens ({percentage:.1f}%)"
+                )
+                for role, label in (
+                    ("user", "user messages"),
+                    ("assistant", "assistant messages"),
+                    ("tool", "tool results"),
+                ):
+                    tokens = estimate_messages_tokens(
+                        [item for item in conversation_items if item.get("role") == role]
+                    )
+                    pct = tokens / max_context * 100 if max_context else 0.0
+                    lines.append(f"{label}: {tokens:,} ({pct:.1f}%) {self._context_usage_bar(pct)}")
+                if percentage >= 80:
+                    lines.append("warning: context is over 80% full; consider /compact")
+                if transcript:
+                    lines.extend(["Recent transcript:", *transcript.splitlines()[-4:]])
             return "\n".join(lines)
 
         from koder_agent.harness.session_flow import load_context
 
         return await load_context()
-
-    async def _execute_cost(self, scheduler, _args: list[str]) -> str:
-        tracker = getattr(scheduler, "usage_tracker", None) if scheduler else None
-        if tracker is None:
-            return (
-                "requests: 0\ninput_tokens: 0\noutput_tokens: 0\n"
-                "cache_read_tokens: 0\ncache_write_tokens: 0\ncontext_tokens: 0\ncost: 0.0000"
-            )
-        # Prefer the summary() API which splits cache-read tokens and flags cost
-        # as unavailable (subscription/OAuth) instead of printing a misleading $0.
-        summary = tracker.summary() if hasattr(tracker, "summary") else None
-        if summary is not None:
-            cost_line = (
-                "cost: unavailable (pricing unknown for this model)"
-                if getattr(summary, "cost_unavailable", False)
-                else f"cost: {summary.total_cost:.4f}"
-            )
-            return (
-                f"requests: {summary.request_count}\n"
-                f"input_tokens: {summary.input_tokens}\n"
-                f"output_tokens: {summary.output_tokens}\n"
-                f"cache_read_tokens: {summary.cache_read_tokens}\n"
-                f"cache_write_tokens: {summary.cache_write_tokens}\n"
-                f"context_tokens: {summary.context_tokens}\n"
-                f"{cost_line}"
-            )
-        usage = tracker.session_usage
-        if usage is None:
-            return (
-                "requests: 0\ninput_tokens: 0\noutput_tokens: 0\n"
-                "cache_read_tokens: 0\ncache_write_tokens: 0\ncontext_tokens: 0\ncost: 0.0000"
-            )
-        return (
-            f"requests: {getattr(usage, 'request_count', 0)}\n"
-            f"input_tokens: {getattr(usage, 'input_tokens', 0)}\n"
-            f"output_tokens: {getattr(usage, 'output_tokens', 0)}\n"
-            f"cache_read_tokens: {getattr(usage, 'cache_read_tokens', 0)}\n"
-            f"cache_write_tokens: {getattr(usage, 'cache_write_tokens', 0)}\n"
-            f"context_tokens: {getattr(usage, 'current_context_tokens', 0)}\n"
-            f"cost: {getattr(usage, 'total_cost', 0.0):.4f}"
-        )
 
     async def _execute_doctor(self, _scheduler, _args: list[str]) -> str:
         from koder_agent.harness.diagnostics import collect_doctor_report, render_doctor_text
@@ -2135,240 +1970,10 @@ Koder understands your codebase, edits files with your permission, and runs loca
             return None
         return min(value, maximum)
 
-    async def _execute_assistant(self, scheduler, args: list[str]) -> str:
-        definitions = get_agent_definitions(
-            cwd=Path.cwd(),
-            plugin_root=self.plugin_root,
-            cli_agents_json=self.cli_agents_json,
-        )
-        if args and args[0] in {"help", "-h", "--help"}:
-            return "Usage: /assistant [list|show <agent-name>]"
-        if args and args[0] in {"list", "profiles"}:
-            lines = [f"assistant_profiles: {len(definitions.all_agents)}"]
-            for agent in sorted(definitions.all_agents, key=lambda item: item.agent_type.lower()):
-                model = f" model={agent.model}" if agent.model else ""
-                lines.append(f"- {agent.agent_type} [{agent.source}]{model}")
-            return "\n".join(lines)
-        if args and args[0] == "show":
-            if len(args) != 2:
-                return "Usage: /assistant show <agent-name>"
-            requested = args[1]
-            matches = [agent for agent in definitions.all_agents if agent.agent_type == requested]
-            if not matches:
-                return f"assistant: profile not found {requested}"
-            return render_agent_details(matches, requested_name=requested)
-        if args:
-            return "Usage: /assistant [list|show <agent-name>]"
-
-        current_agent = getattr(scheduler, "agent_definition", None) if scheduler else None
-        current_agent_name = getattr(current_agent, "agent_type", None) or "general-purpose"
-        session_id = getattr(getattr(scheduler, "session", None), "session_id", None) or "none"
-        active_count = len(definitions.active_agents)
-        return (
-            "assistant:\n"
-            f"active_profile: {current_agent_name}\n"
-            f"model: {self.current_model}\n"
-            f"provider: {self.current_model_provider}\n"
-            f"session_id: {session_id}\n"
-            f"active_profiles: {active_count}\n"
-            f"all_profiles: {len(definitions.all_agents)}\n"
-            f"project_agents_dir: {project_agents_dir(Path.cwd())}\n"
-            f"user_agents_dir: {user_agents_dir()}\n"
-            "related_commands: /agents, /model, /session, /skills"
-        )
-
-    @staticmethod
-    def _slugify_verifier_name(raw_name: str) -> str:
-        slug = re.sub(r"[^a-z0-9-]+", "-", raw_name.lower()).strip("-")
-        slug = re.sub(r"-+", "-", slug)
-        if not slug:
-            slug = "verifier-cli"
-        if "verifier" not in slug:
-            slug = f"verifier-{slug}"
-        return slug
-
-    @staticmethod
-    def _infer_verifier_kind_from_project(cwd: Path) -> str:
-        package_json = cwd / "package.json"
-        if package_json.exists():
-            try:
-                package = json.loads(package_json.read_text(encoding="utf-8"))
-                text = json.dumps(package).lower()
-                if any(marker in text for marker in ("next", "vite", "react", "vue", "svelte")):
-                    return "playwright"
-            except Exception:
-                return "playwright"
-        api_markers = ("fastapi", "flask", "express", "django")
-        for candidate in (cwd / "pyproject.toml", cwd / "requirements.txt", cwd / "package.json"):
-            if candidate.exists():
-                try:
-                    if any(
-                        marker in candidate.read_text(encoding="utf-8").lower()
-                        for marker in api_markers
-                    ):
-                        return "api"
-                except Exception:
-                    continue
-        return "cli"
-
-    @staticmethod
-    def _infer_verifier_kind_from_name(name: str, fallback: str) -> str:
-        lowered = name.lower()
-        if any(marker in lowered for marker in ("web", "ui", "playwright", "browser")):
-            return "playwright"
-        if any(marker in lowered for marker in ("api", "http", "server")):
-            return "api"
-        if any(marker in lowered for marker in ("cli", "tmux", "terminal", "tui")):
-            return "cli"
-        return fallback
-
-    @staticmethod
-    def _render_verifier_skill(skill_name: str, kind: str, cwd: Path) -> str:
-        title = skill_name.replace("-", " ").title()
-        if kind == "playwright":
-            description = "Verify web UI behavior with browser automation and functional assertions"
-            allowed_tools = [
-                "run_shell:npm *",
-                "run_shell:yarn *",
-                "run_shell:pnpm *",
-                "run_shell:bun *",
-                "mcp__playwright__*",
-                "read_file",
-                "glob_search",
-                "grep_search",
-            ]
-            setup = [
-                "1. Start the app with the project dev-server command.",
-                "2. Wait for the configured local URL to respond.",
-                "3. Use browser automation to execute the verification plan.",
-            ]
-        elif kind == "api":
-            description = "Verify API behavior with local server startup and HTTP assertions"
-            allowed_tools = [
-                "run_shell:curl *",
-                "run_shell:http *",
-                "run_shell:uv *",
-                "run_shell:npm *",
-                "read_file",
-                "glob_search",
-                "grep_search",
-            ]
-            setup = [
-                "1. Start the API server command for this project.",
-                "2. Wait for the health endpoint or base URL to respond.",
-                "3. Execute the requested HTTP assertions with explicit status/body checks.",
-            ]
-        else:
-            description = "Verify CLI and TUI behavior with tmux and multi-turn assertions"
-            allowed_tools = [
-                "run_shell:tmux *",
-                "run_shell:uv *",
-                "run_shell:asciinema *",
-                "read_file",
-                "glob_search",
-                "grep_search",
-            ]
-            setup = [
-                "1. Start the CLI or TUI in a fresh tmux session from the project root.",
-                "2. Send each verification input as a separate interactive turn.",
-                "3. Capture the pane after each turn and assert on stable output text.",
-            ]
-        allowed_yaml = "\n".join(f"  - {tool}" for tool in allowed_tools)
-        setup_text = "\n".join(setup)
-        return f"""---
-name: {skill_name}
-description: {description}
-allowed-tools:
-{allowed_yaml}
----
-
-# {title}
-
-You are a Koder verification executor. Execute the provided verification plan exactly as written.
-
-## Project Context
-
-- Project root: {cwd}
-- Verification type: {kind}
-- Prefer functional proof over superficial smoke checks.
-
-## Setup Instructions
-
-{setup_text}
-
-## Reporting
-
-Report PASS or FAIL for each verification step, include the command or tmux turn that produced the evidence, and include the exact output marker that supports the result.
-
-## Cleanup
-
-Stop services and tmux sessions started during verification, then report a concise final summary.
-
-## Self-Update
-
-If verification fails because this skill's instructions are stale, ask before editing this file and then make the smallest targeted correction.
-"""
-
-    async def _execute_init_verifiers(self, _scheduler, args: list[str]) -> str:
-        if args and args[0] in {"help", "-h", "--help"}:
-            return "Usage: /init-verifiers [cli|tmux|playwright|web|api|verifier-name]"
-
-        kind_aliases = {
-            "api": "api",
-            "http": "api",
-            "cli": "cli",
-            "terminal": "cli",
-            "tmux": "cli",
-            "tui": "cli",
-            "playwright": "playwright",
-            "web": "playwright",
-            "ui": "playwright",
-            "browser": "playwright",
-        }
-        cwd = Path.cwd()
-        inferred_kind = self._infer_verifier_kind_from_project(cwd)
-        if args:
-            first = args[0].strip()
-            kind = kind_aliases.get(first.lower())
-            if kind:
-                raw_name = args[1] if len(args) > 1 else f"verifier-{kind}"
-            else:
-                raw_name = first
-                kind = self._infer_verifier_kind_from_name(raw_name, inferred_kind)
-        else:
-            kind = inferred_kind
-            raw_name = f"verifier-{kind}"
-
-        skill_name = self._slugify_verifier_name(raw_name)
-        skill_dir = cwd / ".koder" / "skills" / skill_name
-        skill_file = skill_dir / "SKILL.md"
-        if skill_file.exists():
-            return (
-                "init-verifiers: exists\n"
-                f"name: {skill_name}\n"
-                f"type: {kind}\n"
-                f"path: {skill_file}\n"
-                "discovery: skill folders containing verifier are visible to Koder"
-            )
-
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        skill_file.write_text(
-            self._render_verifier_skill(skill_name=skill_name, kind=kind, cwd=cwd),
-            encoding="utf-8",
-        )
-        return (
-            "init-verifiers: created\n"
-            f"name: {skill_name}\n"
-            f"type: {kind}\n"
-            f"path: {skill_file}\n"
-            "discovery: skill folders containing verifier are visible to Koder\n"
-            "next: run /skills to confirm it is loaded"
-        )
-
-    async def _execute_thinkback(self, scheduler, args: list[str]) -> str:
+    async def _session_history(self, scheduler, args: list[str]) -> str:
         limit = self._parse_positive_limit(args, default=5, maximum=20)
-        if limit is None:
-            return "Usage: /thinkback [recent-turn-count]"
+        if limit is None or len(args) > 1:
+            return "Usage: /session history [recent-turn-count]"
 
         items = await self._get_session_items(scheduler)
         turns = self._session_text_turns(items)
@@ -2382,7 +1987,7 @@ If verification fails because this skill's instructions are stale, ask before ed
             except Exception:
                 title = None
 
-        lines = ["thinkback: session review"]
+        lines = ["session: recent prompts"]
         if title:
             lines.append(f"title: {title}")
         lines.extend(
@@ -2401,17 +2006,17 @@ If verification fails because this skill's instructions are stale, ask before ed
             lines.append("recent_prompts: none")
         return "\n".join(lines)
 
-    async def _execute_thinkback_play(self, scheduler, args: list[str]) -> str:
+    async def _session_transcript(self, scheduler, args: list[str]) -> str:
         limit = self._parse_positive_limit(args, default=8, maximum=40)
-        if limit is None:
-            return "Usage: /thinkback-play [recent-turn-count]"
+        if limit is None or len(args) > 1:
+            return "Usage: /session transcript [recent-turn-count]"
 
         turns = self._session_text_turns(await self._get_session_items(scheduler))
         if not turns:
-            return "thinkback-play: no session turns available"
+            return "session: no transcript available"
 
         selected = turns[-limit:]
-        lines = [f"thinkback-play: replaying {len(selected)} turn(s)"]
+        lines = [f"session: replaying {len(selected)} turn(s)"]
         for role, text in selected:
             lines.append(f"{role}: {self._truncate_prompt_preview(text, limit=180)}")
         return "\n".join(lines)
@@ -2735,25 +2340,38 @@ If verification fails because this skill's instructions are stale, ask before ed
         )
 
     async def _execute_usage(self, scheduler, _args: list[str]) -> str:
-        usage = scheduler.usage_tracker.session_usage if scheduler else None
-        if usage is None:
-            return (
-                "requests: 0\ninput_tokens: 0\noutput_tokens: 0\n"
-                "last_input_tokens: 0\nlast_output_tokens: 0\ncontext_tokens: 0\n"
-                "cost: 0.0000\n"
-                "plan_usage: unavailable\nrate_limit_status: unknown"
-            )
-        return (
-            f"requests: {getattr(usage, 'request_count', 0)}\n"
-            f"input_tokens: {getattr(usage, 'input_tokens', 0)}\n"
-            f"output_tokens: {getattr(usage, 'output_tokens', 0)}\n"
-            f"last_input_tokens: {getattr(usage, 'last_input_tokens', 0)}\n"
-            f"last_output_tokens: {getattr(usage, 'last_output_tokens', 0)}\n"
-            f"context_tokens: {getattr(usage, 'current_context_tokens', 0)}\n"
-            f"cost: {getattr(usage, 'total_cost', 0.0):.4f}\n"
-            "plan_usage: unavailable\n"
-            "rate_limit_status: unknown"
+        if _args not in ([], ["details"]):
+            return "Usage: /usage [details]"
+        tracker = getattr(scheduler, "usage_tracker", None)
+        usage = getattr(tracker, "session_usage", None)
+        summary = tracker.summary() if tracker is not None and hasattr(tracker, "summary") else None
+        totals = summary if summary is not None else usage
+        context_tokens = (
+            getattr(summary, "context_tokens", 0)
+            if summary is not None
+            else getattr(usage, "current_context_tokens", 0)
         )
+        cost = (
+            "unavailable (pricing unknown for this model)"
+            if getattr(totals, "cost_unavailable", False)
+            else f"{getattr(totals, 'total_cost', 0.0):.4f}"
+        )
+        lines = [
+            f"requests: {getattr(totals, 'request_count', 0)}",
+            f"input_tokens: {getattr(totals, 'input_tokens', 0)}",
+            f"output_tokens: {getattr(totals, 'output_tokens', 0)}",
+            f"cache_read_tokens: {getattr(totals, 'cache_read_tokens', 0)}",
+            f"cache_write_tokens: {getattr(totals, 'cache_write_tokens', 0)}",
+            f"last_input_tokens: {getattr(usage, 'last_input_tokens', 0)}",
+            f"last_output_tokens: {getattr(usage, 'last_output_tokens', 0)}",
+            f"context_tokens: {context_tokens}",
+            f"cost: {cost}",
+            "plan_usage: unavailable",
+            "rate_limit_status: unknown",
+        ]
+        if _args:
+            lines.extend(["", await self._usage_details(scheduler)])
+        return "\n".join(lines)
 
     async def _execute_effort(self, _scheduler, _args: list[str]) -> str:
         manager = get_config_manager()
@@ -2926,12 +2544,30 @@ If verification fails because this skill's instructions are stale, ask before ed
         return "\n".join(lines)
 
     async def _execute_review(self, _scheduler, _args: list[str]) -> str:
-        """Review uncommitted code changes for quality, bugs, and security."""
-        from koder_agent.harness.review_flow import run_review
+        from koder_agent.harness.review_flow import (
+            REVIEW_SKILLS,
+            REVIEW_USAGE,
+            ReviewArgumentError,
+            parse_review_arguments,
+            run_review,
+        )
 
-        pr = _args[0] if _args and _args[0].startswith("#") else None
-        text, _has_findings = await run_review(pr=pr)
-        return text
+        if any(arg in {"-h", "--help"} for arg in _args):
+            return REVIEW_USAGE
+        try:
+            options = parse_review_arguments(_args)
+        except ReviewArgumentError as exc:
+            return f"{REVIEW_USAGE}\n{exc}"
+        transcript, _ = session_transcript_from_items(await self._get_session_items(_scheduler))
+        result = await run_review(
+            **options,
+            cwd=Path.cwd(),
+            skill=self._available_skills().get(REVIEW_SKILLS[options["mode"]]),
+            agent_service=self.agent_service,
+            permission_service=self.permission_service,
+            session_transcript=transcript or None,
+        )
+        return result.text
 
     async def _execute_advisor(self, _scheduler, _args: list[str]) -> str:
         focus = " ".join(_args).strip() or None
@@ -3453,82 +3089,6 @@ If verification fails because this skill's instructions are stale, ask before ed
                 self.vim_enabled = vim_manager.enabled
         return f"vim: {'enabled' if self.vim_enabled else 'disabled'}\nsettings_path: {state_path}"
 
-    async def _execute_commit(self, _scheduler, _args: list[str]) -> str:
-        cwd = os.getcwd()
-        lines = []
-
-        # Branch
-        branch = current_branch(cwd=cwd)
-        lines.append(f"Branch: {branch}")
-
-        # Staged changes
-        try:
-            staged = subprocess.run(
-                ["git", "diff", "--cached", "--stat"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                cwd=cwd,
-            ).stdout.strip()
-            if staged:
-                lines.append(f"\nStaged changes:\n{staged}")
-            else:
-                lines.append("\nNo staged changes.")
-        except Exception:
-            lines.append("\nNo staged changes.")
-
-        # Unstaged changes
-        try:
-            unstaged = subprocess.run(
-                ["git", "diff", "--stat"], capture_output=True, text=True, timeout=5, cwd=cwd
-            ).stdout.strip()
-            if unstaged:
-                lines.append(f"\nUnstaged changes:\n{unstaged}")
-        except Exception:
-            pass
-
-        # Untracked files
-        try:
-            untracked = subprocess.run(
-                ["git", "ls-files", "--others", "--exclude-standard"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                cwd=cwd,
-            ).stdout.strip()
-            if untracked:
-                paths = untracked.splitlines()
-                lines.append(f"\n{len(paths)} untracked file(s):")
-                lines.extend(f"- {path}" for path in paths[:10])
-                if len(paths) > 10:
-                    lines.append(f"- ... {len(paths) - 10} more")
-        except Exception:
-            pass
-
-        # Guidance
-        has_staged = "Staged changes:" in "\n".join(lines)
-        has_unstaged = "Unstaged changes:" in "\n".join(lines)
-        has_untracked = "untracked file(s)" in "\n".join(lines)
-
-        if has_staged:
-            lines.append("\nReady to commit. Ask me to 'commit these changes' with a message.")
-        elif has_unstaged or has_untracked:
-            lines.append("\nNo staged changes. Ask me to 'stage and commit' the changes.")
-        else:
-            lines.append("\nNothing to commit, working tree clean.")
-
-        return "\n".join(lines)
-
-    async def _execute_commit_push_pr(self, _scheduler, _args: list[str]) -> str:
-        cwd = os.getcwd()
-        return (
-            f"branch: {current_branch(cwd=cwd)}\n"
-            f"remote: {remote_url(cwd=cwd)}\n"
-            f"status:\n{status_short(cwd=cwd)}\n"
-            f"staged_diff:\n{staged_diff_stat(cwd=cwd)}\n"
-            f"unstaged_diff:\n{diff_stat(cwd=cwd)}"
-        )
-
     async def _execute_release_notes(self, _scheduler, _args: list[str]) -> str:
         config = self.config_service.load()
         current_version = resolve_runtime_version()
@@ -3637,6 +3197,10 @@ If verification fails because this skill's instructions are stale, ask before ed
         return f"active_project_dir: {os.getcwd()}"
 
     async def _execute_agents(self, _scheduler, _args: list[str]) -> str:
+        if _args and _args[0] in {"list", "profiles"}:
+            if len(_args) != 1:
+                return "Usage: /agents [list|show <name>|status [id]|create|delete]"
+            _args = []
         definitions = get_agent_definitions(
             cwd=Path.cwd(),
             plugin_root=self.plugin_root,
@@ -3706,6 +3270,7 @@ If verification fails because this skill's instructions are stale, ask before ed
                     return f"agents: runtime agent not found {requested}"
                 record = self.agent_service.refresh_summary(agent_id)
                 return render_agent_runtime_summary(record)
+            return "Usage: /agents [list|show <name>|status [id]|create|delete]"
         return render_agents_overview(
             definitions,
             cwd=Path.cwd(),
@@ -4421,13 +3986,13 @@ If verification fails because this skill's instructions are stale, ask before ed
 
         return "btw unavailable: no response"
 
-    async def _execute_insights(self, scheduler, _args: list[str]) -> str:
+    async def _usage_details(self, scheduler) -> str:
         """Show session analytics."""
         items = await self._get_session_items(scheduler)
         role_counts = Counter(
             str(item.get("role", "")).strip().lower()
             for item in items
-            if str(item.get("role", "")).strip()
+            if isinstance(item, dict) and str(item.get("role", "")).strip()
         )
         tool_records = self._collect_tool_call_records(items)
         tool_call_count = sum(1 for record in tool_records if record["kind"] == "call")
@@ -4438,7 +4003,7 @@ If verification fails because this skill's instructions are stale, ask before ed
         context_files = self._collect_context_file_paths(items)
 
         lines = [
-            "Session Insights:",
+            "Session activity:",
             f"  Transcript items: {len(items)}",
             f"  Messages: {sum(role_counts.values())}",
             f"  User messages: {role_counts.get('user', 0)}",
@@ -4459,16 +4024,6 @@ If verification fails because this skill's instructions are stale, ask before ed
         request_count = getattr(usage, "request_count", 0) if usage is not None else 0
         input_tokens = getattr(usage, "input_tokens", 0) if usage is not None else 0
         output_tokens = getattr(usage, "output_tokens", 0) if usage is not None else 0
-        total_cost = getattr(usage, "total_cost", 0.0) if usage is not None else 0.0
-
-        lines.extend(
-            [
-                f"  Requests: {request_count}",
-                f"  Input tokens: {input_tokens:,}",
-                f"  Output tokens: {output_tokens:,}",
-                f"  Total cost: ${total_cost:.4f}",
-            ]
-        )
         if request_count > 0:
             avg_in = input_tokens // request_count
             avg_out = output_tokens // request_count
@@ -4694,102 +4249,6 @@ If verification fails because this skill's instructions are stale, ask before ed
             ]
         )
 
-    async def _execute_schedule(self, _scheduler, _args: list[str]) -> str:
-        """Show/manage cron tasks."""
-        if _args:
-            return "Usage: /schedule"
-
-        storage_path = Path.home() / ".koder" / "scheduled_tasks.json"
-        try:
-            from koder_agent.tools.cron import _get_cron_storage, _human_schedule
-
-            storage = _get_cron_storage()
-            storage_path = getattr(storage, "_path", storage_path)
-            jobs = storage.list_all()
-        except Exception as exc:
-            return (
-                "schedule: failed to read scheduled task registry\n"
-                f"path: {storage_path}\n"
-                f"error: {exc}"
-            )
-
-        if not jobs:
-            return "No scheduled tasks. Use cron_create or /loop to create recurring tasks."
-
-        lines = [f"Scheduled tasks ({len(jobs)}):"]
-        for index, job in enumerate(jobs, start=1):
-            if not isinstance(job, dict):
-                lines.extend(
-                    [
-                        f"  - index: {index}",
-                        "    malformed: expected object",
-                    ]
-                )
-                continue
-
-            cron_expr = str(job.get("cron") or job.get("expression") or "?")
-            prompt = str(job.get("prompt") or "")[:80]
-            recurring = bool(job.get("recurring", True))
-            lines.extend(
-                [
-                    f"  - id: {job.get('id', '?')}",
-                    f"    cron: {cron_expr}",
-                    f"    human_schedule: {_human_schedule(cron_expr)}",
-                    f"    recurring: {str(recurring).lower()}",
-                    f"    prompt: {prompt}",
-                ]
-            )
-        return "\n".join(lines)
-
-    async def _execute_torch(self, _scheduler, args: list[str]) -> str:
-        """Deep code exploration — illuminate a topic."""
-        topic = " ".join(args) if args else None
-        if not topic:
-            return "Usage: /torch <topic>\nDeeply explores a codebase topic using search, reading, and analysis."
-        try:
-            context_prompt = (
-                f"The user wants to deeply explore: {topic}\n\n"
-                "Provide a structured exploration plan:\n"
-                "1. What files/modules to examine\n"
-                "2. Key questions to answer\n"
-                "3. What patterns to look for\n"
-                "4. Suggested search queries"
-            )
-            result = await llm_completion(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are a code exploration assistant. Help the user explore a topic in their codebase.",
-                    },
-                    {"role": "user", "content": context_prompt},
-                ]
-            )
-            return f"Torch: Exploring '{topic}'\n\n{result}"
-        except Exception as e:
-            return f"Exploration failed: {e}"
-
-    async def _execute_ultraplan(self, _scheduler, args: list[str]) -> str:
-        """Create a comprehensive implementation plan."""
-        topic = " ".join(args) if args else None
-        if not topic:
-            return "Usage: /ultraplan <feature/task>\nCreates a detailed, comprehensive implementation plan."
-        try:
-            result = await llm_completion(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are a senior architect. Create detailed implementation plans with file paths, code snippets, test strategies, and rollout steps.",
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Create a comprehensive implementation plan for: {topic}",
-                    },
-                ]
-            )
-            return f"Ultra Plan: {topic}\n\n{result}"
-        except Exception as e:
-            return f"Planning failed: {e}"
-
     async def _execute_fork(self, _scheduler, _args: list[str]) -> str:
         args = list(_args)
 
@@ -4961,96 +4420,8 @@ If verification fails because this skill's instructions are stale, ask before ed
             context_mode=context_mode,
         )
 
-    async def _execute_issue(self, _scheduler, _args: list[str]) -> str:
-        import subprocess
-
-        if not _args:
-            # List recent issues
-            try:
-                result = subprocess.run(
-                    ["gh", "issue", "list", "--limit", "10"],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return f"Recent issues:\n{result.stdout.strip()}"
-                if result.returncode != 0:
-                    detail = (
-                        result.stderr.strip()
-                        or result.stdout.strip()
-                        or f"exit code {result.returncode}"
-                    )
-                    return f"Failed to fetch issues: {detail}"
-                return "No open issues found. Create one with: /issue <title>"
-            except FileNotFoundError:
-                return "gh CLI not found. Install: https://cli.github.com"
-            except subprocess.TimeoutExpired:
-                return "Timeout while fetching issues. Try again."
-            except Exception as e:
-                return f"Error fetching issues: {e}"
-        # Create issue with title
-        title = " ".join(_args)
-        return f"To create an issue, ask me: 'Create a GitHub issue titled \"{title}\"' and I'll use the gh CLI."
-
     async def _execute_pr_comments(self, _scheduler, _args: list[str]) -> str:
         return await run_pr_comments(cwd=Path.cwd())
-
-    async def _execute_autofix_pr(self, _scheduler, _args: list[str]) -> str:
-        import subprocess
-
-        if not _args:
-            return (
-                "Usage: /autofix-pr #<PR-number>\n"
-                "Inspects the PR diff size and tells you how to request an automated fix."
-            )
-        pr_num = _args[0].lstrip("#")
-        try:
-            diff = subprocess.run(
-                ["gh", "pr", "diff", pr_num], capture_output=True, text=True, timeout=30
-            )
-            if diff.returncode != 0:
-                return f"Failed to fetch PR #{pr_num}: {diff.stderr.strip()}"
-            if not diff.stdout.strip():
-                return f"PR #{pr_num} has no changes."
-            lines = diff.stdout.strip().split("\n")
-            return f"PR #{pr_num}: {len(lines)} diff lines. Ask me to 'review and fix PR #{pr_num}' for automated analysis."
-        except FileNotFoundError:
-            return "gh CLI not found. Install: https://cli.github.com"
-        except subprocess.TimeoutExpired:
-            return f"Timeout while fetching PR #{pr_num}."
-        except Exception as e:
-            return f"Error fetching PR: {e}"
-
-    async def _execute_subscribe_pr(self, _scheduler, _args: list[str]) -> str:
-        import subprocess
-
-        try:
-            result = subprocess.run(
-                ["gh", "pr", "list", "--state", "open", "--limit", "5"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return (
-                    f"Open PRs (subscribe via GitHub notifications):\n{result.stdout.strip()}\n\n"
-                    "Use 'gh pr view <number>' for details."
-                )
-            if result.returncode != 0:
-                detail = (
-                    result.stderr.strip()
-                    or result.stdout.strip()
-                    or f"exit code {result.returncode}"
-                )
-                return f"Failed to fetch PRs: {detail}"
-            return "No open PRs. PR subscription is managed via GitHub notifications."
-        except FileNotFoundError:
-            return "gh CLI not found. Install: https://cli.github.com"
-        except subprocess.TimeoutExpired:
-            return "Timeout while fetching PRs."
-        except Exception as e:
-            return f"Error: {e}"
 
     async def _execute_onboarding(self, _scheduler, _args: list[str]) -> str:
         from koder_agent.harness.onboarding import check_onboarding_state, get_onboarding_steps
@@ -5072,92 +4443,6 @@ If verification fails because this skill's instructions are stale, ask before ed
             f"Workspace={'✓' if state.workspace_trusted else '✗'}"
         )
         return "\n".join(lines)
-
-    async def _execute_oauth_refresh(self, _scheduler, _args: list[str]) -> str:
-        from koder_agent.auth.token_storage import TokenStorage
-
-        if _args:
-            return "Usage: /oauth-refresh"
-
-        try:
-            storage = TokenStorage()
-            tokens = storage.get_all_tokens()
-            if tokens:
-                lines = ["oauth_refresh:", "providers:"]
-                for provider in sorted(tokens):
-                    token = tokens[provider]
-                    state = "expired" if token.is_expired(buffer_ms=0) else "valid"
-                    lines.append(f"- {provider}: {state}")
-                    lines.append(f"  email: {token.email or 'unknown'}")
-                    lines.append(f"  expires_at: {token.expires_at}")
-                lines.append("refresh_command: koder auth login <provider>")
-                return "\n".join(lines)
-            return "oauth_refresh:\nproviders: none\nlogin_command: koder auth login <provider>"
-        except Exception as e:
-            return f"Token check failed: {e}"
-
-    async def _execute_bughunter(self, _scheduler, args: list[str]) -> str:
-        focus = " ".join(args).strip() or "workspace"
-        cwd = os.getcwd()
-
-        def run_git(git_args: list[str]) -> str:
-            try:
-                result = subprocess.run(
-                    ["git", *git_args],
-                    capture_output=True,
-                    text=True,
-                    cwd=cwd,
-                    timeout=10,
-                )
-            except Exception as exc:
-                return f"unavailable: {exc}"
-            return result.stdout.strip() or result.stderr.strip() or "none"
-
-        status = run_git(["status", "--short"])
-        diff_stat = run_git(["diff", "--stat"])
-        staged_stat = run_git(["diff", "--cached", "--stat"])
-        diff_evidence = self._format_bughunter_diff_evidence(
-            run_git(["diff", "--unified=0", "--no-ext-diff"]),
-            run_git(["diff", "--cached", "--unified=0", "--no-ext-diff"]),
-        )
-        working_tree_state = "clean" if status == "none" and diff_stat == "none" else "dirty"
-        lines = [
-            "bughunter: local triage",
-            f"focus: {focus}",
-            f"cwd: {cwd}",
-            f"working_tree: {working_tree_state}",
-            "git_status:",
-            status,
-            "diff_stat:",
-            diff_stat,
-            "staged_diff_stat:",
-            staged_stat,
-            "diff_evidence:",
-            diff_evidence,
-            "recommended_checks:",
-            "- /doctor for runtime health",
-            "- /diff for exact pending changes",
-            "- /security-review for security-focused review",
-            "- uv run pytest -k <focused-test> for a targeted repro",
-        ]
-        return "\n".join(lines)
-
-    def _format_bughunter_diff_evidence(self, unstaged: str, staged: str) -> str:
-        parts = []
-        if unstaged != "none":
-            parts.append("unstaged:\n" + unstaged)
-        if staged != "none":
-            parts.append("staged:\n" + staged)
-        if not parts:
-            return "none"
-        redacted = _redact_sensitive_debug_text("\n".join(parts))
-        lines = redacted.splitlines()
-        preview = "\n".join(lines[:80])
-        if len(lines) > 80:
-            preview += f"\n... truncated {len(lines) - 80} line(s)"
-        if len(preview) > 6000:
-            preview = preview[:6000].rstrip() + "\n... truncated"
-        return preview
 
     def _collect_tool_call_records(self, items: list[dict]) -> list[dict[str, str]]:
         records: list[dict[str, str]] = []
@@ -5327,92 +4612,11 @@ If verification fails because this skill's instructions are stale, ask before ed
         )
 
     @staticmethod
-    def _ctx_viz_bar(percentage: float, width: int = 20) -> str:
+    def _context_usage_bar(percentage: float, width: int = 20) -> str:
         filled = max(0, min(width, round(width * percentage / 100)))
         return "[" + "#" * filled + "." * (width - filled) + "]"
 
-    async def _execute_ctx_viz(self, _scheduler, _args: list[str]) -> str:
-        from koder_agent.harness.session_flow import load_context
-
-        base = await load_context()
-        sections = [base]
-
-        if (
-            _scheduler is not None
-            and hasattr(_scheduler, "session")
-            and hasattr(_scheduler.session, "get_items")
-        ):
-            try:
-                items = await _scheduler.session.get_items()
-            except Exception:
-                items = []
-            transcript, message_count = session_transcript_from_items(items)
-            sections.append(f"Session messages: {message_count}")
-
-            # Token usage breakdown by category, mirroring the injected
-            # context (project context + transcript roles + free space).
-            window_size = get_context_window_size(get_model_name())
-            base_tokens = estimate_text_tokens(base)
-            dict_items = [item for item in items if isinstance(item, dict)]
-            user_tokens = estimate_messages_tokens(
-                [item for item in dict_items if item.get("role") == "user"]
-            )
-            assistant_tokens = estimate_messages_tokens(
-                [item for item in dict_items if item.get("role") == "assistant"]
-            )
-            tool_tokens = estimate_messages_tokens(
-                [item for item in dict_items if item.get("role") == "tool"]
-            )
-            other_tokens = estimate_messages_tokens(
-                [
-                    item
-                    for item in dict_items
-                    if item.get("role") not in {"user", "assistant", "tool"}
-                ]
-            )
-            total_tokens = base_tokens + user_tokens + assistant_tokens + tool_tokens + other_tokens
-            free_tokens = max(0, window_size - total_tokens)
-            used_percentage = (total_tokens / window_size * 100) if window_size else 0.0
-
-            breakdown = [
-                ("project context", base_tokens),
-                ("user messages", user_tokens),
-                ("assistant messages", assistant_tokens),
-                ("tool results", tool_tokens),
-            ]
-            if other_tokens:
-                breakdown.append(("other items", other_tokens))
-            breakdown.append(("free space", free_tokens))
-
-            usage_lines = [
-                "Context usage (estimated):",
-                f"total: {total_tokens:,} / {window_size:,} tokens ({used_percentage:.1f}%)",
-            ]
-            for label, tokens in breakdown:
-                pct = (tokens / window_size * 100) if window_size else 0.0
-                usage_lines.append(f"{label}: {tokens:,} ({pct:.1f}%) {self._ctx_viz_bar(pct)}")
-            if used_percentage >= 80:
-                usage_lines.append(
-                    "warning: context is over 80% full; consider /compact to free space"
-                )
-            sections.append("\n".join(usage_lines))
-
-            context_files = self._collect_context_file_paths(items)
-            if context_files:
-                sections.append(
-                    "Files in session context:\n" + "\n".join(f"- {p}" for p in context_files)
-                )
-
-            if transcript:
-                recent_lines = transcript.splitlines()[-4:]
-                sections.append("Recent transcript:\n" + "\n".join(recent_lines))
-
-        return "\n\n".join(section for section in sections if section).strip()
-
-    async def _execute_security_review(self, _scheduler, _args: list[str]) -> str:
-        return await run_security_review(cwd=Path.cwd())
-
-    async def _execute_summary(self, scheduler, _args: list[str]) -> str:
+    async def _session_summary(self, scheduler) -> str:
         lines = ["Session Summary:"]
 
         # Session info
@@ -5426,13 +4630,7 @@ If verification fails because this skill's instructions are stale, ask before ed
                 except Exception:
                     pass
 
-            # Usage stats
-            if hasattr(scheduler, "usage_tracker"):
-                usage = scheduler.usage_tracker.session_usage
-                lines.append(f"  Requests: {usage.request_count}")
-                lines.append(f"  Tokens: {usage.input_tokens:,} in / {usage.output_tokens:,} out")
-                if hasattr(usage, "total_cost") and usage.total_cost > 0:
-                    lines.append(f"  Cost: ${usage.total_cost:.4f}")
+            lines.append(await self._execute_usage(scheduler, []))
 
         # Git changes in this session
         cwd = os.getcwd()
@@ -5503,25 +4701,6 @@ If verification fails because this skill's instructions are stale, ask before ed
 
         return rendered
 
-    def _make_fallback_handler(self, name: str) -> InteractiveCommand:
-        async def _handler(_scheduler, _args: list[str]) -> str:
-            spec = self.registry.get(name)
-            help_text = spec.help_text if spec else f"/{name}"
-            return f"{name}: {help_text}\nStatus: registered in harness runtime."
-
-        return _handler
-
-    def _register_static_command_messages(self, mapping: dict[str, str]) -> None:
-        for name, message in mapping.items():
-            if name in self.commands:
-                continue
-
-            async def _handler(_scheduler, _args: list[str], *, _message=message) -> str:
-                return _message
-
-            _handler.__name__ = f"_execute_{name.replace('-', '_')}"
-            self.commands[name] = _handler
-
     def _available_skills(self) -> dict[str, Skill]:
         config = get_config()
         if not config.skills.enabled:
@@ -5538,21 +4717,6 @@ If verification fails because this skill's instructions are stale, ask before ed
         return {
             name: skill for name, skill in self._available_skills().items() if skill.user_invocable
         }
-
-    def _prompt_commands(self):
-        """Discover standalone ``.koder/commands/*.md`` prompt commands."""
-        from koder_agent.harness.commands.prompt_commands import discover_prompt_commands
-
-        return discover_prompt_commands(cwd=Path.cwd())
-
-    async def _execute_prompt_command(self, prompt_command, scheduler, args: list[str]) -> str:
-        """Render a prompt command body as a prompt and dispatch it."""
-        prompt = prompt_command.render_prompt(args)
-        if not prompt:
-            return f"prompt command '{prompt_command.name}' has an empty body"
-        if scheduler is not None:
-            return await scheduler.handle(prompt, render_output=self.emit_console)
-        return prompt
 
     async def _execute_dynamic_skill(
         self,
@@ -5617,9 +4781,6 @@ If verification fails because this skill's instructions are stale, ask before ed
                     seed_items=seed_items,
                     cwd=Path.cwd(),
                 )
-
-            if skill.disable_model_invocation:
-                return prompt
 
             if scheduler is not None:
                 return await scheduler.handle(prompt, render_output=self.emit_console)

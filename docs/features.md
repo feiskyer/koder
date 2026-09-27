@@ -9,7 +9,7 @@ This guide is the topic map for the `koder` CLI. Start here when you want to kno
 | First run | [Getting Started](getting-started.md) | Install Koder, configure a model, start a session, and run a safe first task. |
 | Terminal usage | [Interactive TUI](interactive-tui.md) | Prompt controls, slash commands, mentions, shell mode, history, status output, and voice input. |
 | Models and config | [Configuration Guide](configuration.md) | API keys, OAuth providers, base URLs, reasoning effort, settings bundles, MCP config, and provider examples. |
-| Sessions and memory | [Sessions and Memory](sessions-and-memory.md) | Named sessions, goals, scheduled loops, resume, clear, compact, rewind, memory files, thinkback, and AutoDream. |
+| Sessions and memory | [Sessions and Memory](sessions-and-memory.md) | Named sessions, goals, scheduled loops, resume, clear, compact, rewind, memory files, history, and AutoDream. |
 | Agents and teams | [Agents and Teams](agents-and-teams.md) | Project agents, background subagents, `task_delegate`, `/fork`, `/peers`, teammate modes, and shared team memory. |
 | Engineering workflows | [Workflows](workflows.md) | Reviews, security review, planning, Git readiness, PR comments, GitHub Actions setup, and release notes. |
 | Extension system | [Skills, Plugins, and MCP](extensions.md) | Skills, verifier skills, plugins, MCP servers, channels, and Magic Docs. |
@@ -36,8 +36,8 @@ Koder is organized around a few everyday jobs:
 
 - Talk to models from OpenAI, Anthropic, Google, GitHub Copilot, OAuth-backed subscriptions, Azure, OpenRouter, and other LiteLLM providers.
 - Work in a terminal TUI with streaming output, command completion, shell mode, reverse search, file mentions, status output, usage tracking, and optional voice dictation.
-- Keep durable local context through SQLite-backed sessions, named sessions, session goals, exports, summaries, memory files, compaction, rewind, and thinkback.
-- Track long-running work with `/goal` and run recurring local prompts with `/loop` and `/schedule`.
+- Keep durable local context through SQLite-backed sessions, named sessions, session goals, exports, summaries, memory files, compaction, rewind, and session history.
+- Track long-running work with `/goal` and run recurring local prompts with `/loop`.
 - Edit and inspect repositories with file tools, search tools, shell tools, Git helpers, review commands, and project instructions from `AGENTS.md`.
 - Delegate work to local background agents and teams while keeping teammate state, task records, and memory under Koder-owned local paths.
 - Extend the runtime with project skills, user skills, plugins, MCP servers, session channels, and Magic Docs.
@@ -50,10 +50,10 @@ Koder is organized around a few everyday jobs:
 | Try Koder safely in a new repository | [Getting Started](getting-started.md), then `/onboarding`, `/status`, `/permissions`, and a read-only prompt. |
 | Understand the terminal UI | [Interactive TUI](interactive-tui.md), then `/help`, `/keybindings`, `/theme`, `/voice status`, and shell mode. |
 | Configure a model or endpoint | [Configuration Guide](configuration.md), then `/model`, `/effort`, `/reasoning`, and `koder config show`. |
-| Keep project context across sessions | [Sessions and Memory](sessions-and-memory.md), then `/session`, `/goal`, `/resume`, `/compact`, `/memory`, and `/thinkback`. |
-| Review or prepare a branch | [Workflows](workflows.md), then `/diff`, `/review`, `/security-review`, and `/commit`. |
-| Run recurring checks | [Sessions and Memory](sessions-and-memory.md), then `/loop`, `/schedule`, and `/tasks`. |
-| Add local domain knowledge | [Skills, Plugins, and MCP](extensions.md), then `/skills`, `/init-verifiers`, `/plugin`, and `/mcp`. |
+| Keep project context across sessions | [Sessions and Memory](sessions-and-memory.md), then `/session`, `/goal`, `/resume`, `/compact`, `/memory`, and `/session history`. |
+| Review or prepare a branch | [Workflows](workflows.md), then `/diff`, `/review`, and `/review --mode security`. Ask Koder to commit when ready. |
+| Run recurring checks | [Sessions and Memory](sessions-and-memory.md), then `/loop`, `/loop list`, and `/tasks`. |
+| Add local domain knowledge | [Skills, Plugins, and MCP](extensions.md), then `/init`, `/skills`, `/plugin`, and `/mcp`. |
 | Run parallel investigations | [Agents and Teams](agents-and-teams.md), then `/fork`, `/agents`, `/peers`, and `/tasks`. |
 | Audit data access and command risk | [Permissions and Privacy](permissions-and-privacy.md) and [Sandbox Guide](sandbox.md). |
 | Automate actions on session or tool events | [Hooks](hooks.md), then `/hooks` to inspect the loaded configuration. |
@@ -79,7 +79,7 @@ Use these commands when you are already in a coding flow:
 koder /diff
 koder /review
 koder /security-review
-koder /commit
+koder "Inspect the changes and prepare a commit message."
 koder /usage
 koder /memory
 koder /peers

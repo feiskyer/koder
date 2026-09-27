@@ -414,9 +414,10 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     home_settings.parent.mkdir(parents=True, exist_ok=True)
     home_settings.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(
-        "koder_agent.harness.commands.security_review.llm_completion",
-        lambda messages, model=None, **kwargs: asyncio.sleep(
-            0, result="# Security Review\n\nNo high-confidence security findings."
+        "koder_agent.harness.agents.service.AgentService.run_sync",
+        lambda *args, **kwargs: asyncio.sleep(
+            0,
+            result="# Security Review\n\nNo high-confidence security findings.\nKODER_REVIEW_RESULT: clean",
         ),
     )
     monkeypatch.setattr(
@@ -459,8 +460,6 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     vim_output = _run("/vim", handler=handler)
     login_output = _run("/login", handler=handler)
     logout_output = _run("/logout", handler=handler)
-    commit_output = _run("/commit", handler=handler)
-    commit_push_pr_output = _run("/commit-push-pr", handler=handler)
     review_output = _run("/review", handler=handler)
     release_notes_output = _run("/release-notes", handler=handler)
     doctor_output = _run("/doctor", handler=handler)
@@ -471,7 +470,6 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     add_dir_output = _run("/add-dir", handler=handler)
     agents_output = _run("/agents", handler=handler)
     fork_output = _run("/fork", handler=handler)
-    issue_output = _run("/issue", handler=handler)
     pr_comments_output = _run("/pr_comments", handler=handler)
     peers_output = _run("/peers", handler=handler)
     feedback_output = _run("/feedback", handler=handler)
@@ -528,9 +526,6 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     assert "vim:" in vim_output
     assert login_output  # /login was removed; returns unknown-command message
     assert logout_output  # /logout was removed; returns unknown-command message
-    assert "Branch:" in commit_output or "branch:" in commit_output
-    assert "staged_diff:" in commit_push_pr_output
-    assert "unstaged_diff:" in commit_push_pr_output
     assert "review" in review_output.lower() or "No changes" in review_output
     assert release_notes_output
     assert "python:" in doctor_output
@@ -549,7 +544,6 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     assert "active_project_dir:" in add_dir_output
     assert "agents:" in agents_output
     assert "fork:" in fork_output
-    assert "issue" in issue_output.lower()
     assert "## Comments" in pr_comments_output
     assert "peers:" in peers_output
     assert "feedback:" in feedback_output
@@ -725,7 +719,6 @@ def test_local_semantic_gap_commands_are_runtime_backed(tmp_path, monkeypatch, s
     tool_detail_output = _run_with_scheduler(
         "/debug-tool-call show 1", handler=handler, scheduler=scheduler
     )
-    bughunter_output = _run("/bughunter sample", handler=handler)
 
     assert "keybindings:" in keybindings_output
     assert "- submit:" in keybindings_output
@@ -733,18 +726,14 @@ def test_local_semantic_gap_commands_are_runtime_backed(tmp_path, monkeypatch, s
     assert "action: submit" in keybinding_set_output
     assert "output-style:" in output_style_output
     assert "controls: /theme, /color, /statusline, /vim" in output_style_output
-    assert "thinkback: session review" in thinkback_output
+    assert "session: recent prompts" in thinkback_output
     assert "inspect sample failure" in thinkback_output
-    assert "thinkback-play: replaying" in replay_output
+    assert "session: replaying" in replay_output
     assert "assistant: checking it" in replay_output
     assert "debug-tool-call:" in tool_output
     assert "run_shell" in tool_output
     assert "debug-tool-call: detail" in tool_detail_output
     assert "sample failed" not in tool_detail_output
-    assert "bughunter: local triage" in bughunter_output
-    assert "focus: sample" in bughunter_output
-    assert "working_tree:" in bughunter_output
-    assert "diff_evidence:" in bughunter_output
 
 
 def test_insights_command_reports_session_counts(tmp_path, monkeypatch, session_factory):
@@ -793,7 +782,7 @@ def test_insights_command_reports_session_counts(tmp_path, monkeypatch, session_
 
     output = _run_with_scheduler("/insights", handler=handler, scheduler=scheduler)
 
-    assert "Session Insights:" in output
+    assert "Session activity:" in output
     assert "Transcript items: 4" in output
     assert "Messages: 3" in output
     assert "User messages: 1" in output
@@ -805,10 +794,10 @@ def test_insights_command_reports_session_counts(tmp_path, monkeypatch, session_
     assert "Files in context: 2" in output
     assert "- AGENTS.md" in output
     assert "- docs/runtime-notes.md" in output
-    assert "Requests: 2" in output
-    assert "Input tokens: 120" in output
-    assert "Output tokens: 45" in output
-    assert "Total cost: $0.0012" in output
+    assert "requests: 2" in output
+    assert "input_tokens: 120" in output
+    assert "output_tokens: 45" in output
+    assert "cost: 0.0012" in output
     assert "Avg tokens/request: 60 in / 22 out" in output
 
 
@@ -855,8 +844,8 @@ def test_schedule_command_lists_cron_registry_and_edges(tmp_path, monkeypatch):
     handler = HarnessInteractiveCommandHandler(emit_console=False)
     try:
         empty_output = _run("/schedule", handler=handler)
-        assert "No scheduled tasks" in empty_output
-        assert _run("/schedule delete fixture", handler=handler) == "Usage: /schedule"
+        assert "No loop jobs" in empty_output
+        assert "Usage: /loop" in _run("/schedule delete fixture", handler=handler)
 
         first = json.loads(cron_module.cron_create("0 9 * * *", "morning standup"))
         second = json.loads(
@@ -864,7 +853,7 @@ def test_schedule_command_lists_cron_registry_and_edges(tmp_path, monkeypatch):
         )
 
         list_output = _run("/schedule", handler=handler)
-        assert "Scheduled tasks (2):" in list_output
+        assert "Loop jobs (2):" in list_output
         assert f"id: {first['id']}" in list_output
         assert "cron: 0 9 * * *" in list_output
         assert "human_schedule: at 9:00" in list_output
@@ -878,7 +867,7 @@ def test_schedule_command_lists_cron_registry_and_edges(tmp_path, monkeypatch):
 
         cron_module.cron_delete(first["id"])
         after_delete_output = _run("/schedule", handler=handler)
-        assert "Scheduled tasks (1):" in after_delete_output
+        assert "Loop jobs (1):" in after_delete_output
         assert first["id"] not in after_delete_output
         assert f"id: {second['id']}" in after_delete_output
 
@@ -886,7 +875,7 @@ def test_schedule_command_lists_cron_registry_and_edges(tmp_path, monkeypatch):
         registry_path.write_text("{not json", encoding="utf-8")
         cron_module._set_cron_storage(None)
         malformed_output = _run("/schedule", handler=handler)
-        assert "schedule: failed to read scheduled task registry" in malformed_output
+        assert "loop: failed to read scheduled task registry" in malformed_output
         assert str(registry_path) in malformed_output
         assert "error:" in malformed_output
     finally:
@@ -976,48 +965,6 @@ def test_command_list_prefers_runtime_command_over_shadowed_skill():
     assert command_names.count("loop") == 1
 
 
-def test_bughunter_reports_diff_evidence_and_clean_edge(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-
-    def git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
-
-    git("init")
-    git("config", "user.email", "koder@example.invalid")
-    git("config", "user.name", "Koder Test")
-    target = repo / "bughunter_target.py"
-    target.write_text(
-        "def ratio(numerator, denominator):\n    return numerator / denominator\n",
-        encoding="utf-8",
-    )
-    git("add", "bughunter_target.py")
-    git("commit", "-m", "bughunter baseline")
-    target.write_text(
-        "def ratio(numerator, denominator):\n    return numerator / 0\n",
-        encoding="utf-8",
-    )
-
-    monkeypatch.chdir(repo)
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    dirty_output = _run("/bughunter division regression", handler=handler)
-
-    assert "working_tree: dirty" in dirty_output
-    assert "bughunter_target.py" in dirty_output
-    assert "diff_evidence:" in dirty_output
-    assert "-    return numerator / denominator" in dirty_output
-    assert "+    return numerator / 0" in dirty_output
-
-    git("add", "bughunter_target.py")
-    git("commit", "-m", "bughunter clean edge")
-    clean_output = _run("/bughunter clean edge", handler=handler)
-
-    assert "working_tree: clean" in clean_output
-    assert "diff_stat:\nnone" in clean_output
-    assert "diff_evidence:\nnone" in clean_output
-
-
 def test_debug_tool_call_redacts_sensitive_arguments_and_outputs(
     tmp_path, monkeypatch, session_factory
 ):
@@ -1097,32 +1044,19 @@ def test_local_setup_and_diagnostic_gap_commands_are_runtime_backed(
     mcp_invalid_output = _run("/mcp now", handler=handler)
     assistant_output = _run_with_scheduler("/assistant", handler=handler, scheduler=scheduler)
     assistant_list_output = _run("/assistant list", handler=handler)
-    verifier_output = _run("/init-verifiers cli", handler=handler)
-    skills_output = _run("/skills", handler=handler)
-    verifier_exists_output = _run("/init-verifiers cli", handler=handler)
+    status_output = _run_with_scheduler("/status", handler=handler, scheduler=scheduler)
 
     assert mcp_output == "No MCP servers configured."
     assert mcp_invalid_output == "Usage: /mcp"
-    assert "assistant:" in assistant_output
-    assert "active_profile:" in assistant_output
-    assert "related_commands: /agents, /model, /session, /skills" in assistant_output
-    assert "assistant_profiles:" in assistant_list_output
+    assert "agents:" in assistant_output
+    assert "active_profile: general-purpose" in status_output
+    assert assistant_output == assistant_list_output
     assert "general-purpose" in assistant_list_output
-    assert "init-verifiers: created" in verifier_output
-    assert "name: verifier-cli" in verifier_output
-    assert "type: cli" in verifier_output
-    assert "verifier-cli" in skills_output
-    assert "Verify CLI and TUI behavior" in skills_output
-    assert "init-verifiers: exists" in verifier_exists_output
-
-    skill_file = repo / ".koder" / "skills" / "verifier-cli" / "SKILL.md"
-    assert skill_file.exists()
-    skill_text = skill_file.read_text(encoding="utf-8")
-    assert "allowed-tools:" in skill_text
-    assert "run_shell:tmux *" in skill_text
 
 
-def test_init_command_generates_local_agents_md_and_refuses_overwrite(tmp_path, monkeypatch):
+def test_init_command_dispatches_repository_aware_skill_without_template_writes(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -1135,30 +1069,25 @@ def test_init_command_generates_local_agents_md_and_refuses_overwrite(tmp_path, 
     monkeypatch.chdir(repo)
     handler = HarnessInteractiveCommandHandler(emit_console=False)
 
-    assert _run("/init extra", handler=handler) == "Usage: /init"
-    output = _run("/init", handler=handler)
-
-    assert "AGENTS.md generated." in output
-    assert f"path: {repo / 'AGENTS.md'}" in output
-    assert "commands_detected: 4" in output
-    assert "Found 1 magic doc(s):" in output
-    assert "docs/runtime-notes.md: Runtime Notes" in output
-    assert "tip: run /init-explore" in output
-
-    agents_md = repo / "AGENTS.md"
-    assert agents_md.exists()
-    content = agents_md.read_text(encoding="utf-8")
-    assert "# AGENTS.md" in content
-    assert "This file provides guidance to Koder" in content
-    assert "## Commands" in content
-    assert "`uv run pytest`" in content
-    assert "## Working Guidelines" in content
-
-    assert (
-        _run("/init", handler=handler)
-        == "AGENTS.md already exists. Run /init-explore to improve it from the codebase."
+    scheduler = SimpleNamespace(
+        session=SimpleNamespace(session_id="init-skill"),
+        handle=AsyncMock(return_value="repository-aware guide"),
     )
-    assert agents_md.read_text(encoding="utf-8") == content
+    output = _run_with_scheduler("/init tests", handler=handler, scheduler=scheduler)
+    assert output == "repository-aware guide"
+    prompt = scheduler.handle.await_args.args[0]
+    assert "AGENTS.md" in prompt and "tests" in prompt
+    assert "uv run black" not in prompt
+    agents_md = repo / "AGENTS.md"
+    assert not agents_md.exists()  # The model/tool loop owns writes, not the slash handler.
+    agents_md.write_text("# Existing human guide\n", encoding="utf-8")
+    assert (
+        _run_with_scheduler("/init-explore tests", handler=handler, scheduler=scheduler)
+        == "repository-aware guide"
+    )
+    assert scheduler.handle.await_args.args[0] == prompt
+    assert agents_md.read_text(encoding="utf-8") == "# Existing human guide\n"
+    assert "Usage: /init" in _run("/init --help", handler=handler)
 
 
 def test_advisor_command_runs_local_review_with_current_session_and_repo(
@@ -1274,10 +1203,10 @@ def test_ctx_viz_command_reports_session_snapshot_when_scheduler_present(
     assert "Session messages: 2" in output
     assert "Investigate auth failures." in output
     assert "Context usage (estimated):" in output
-    assert "project context:" in output
+    assert "### Instructions" in output or "Working directory:" in output
     assert "user messages:" in output
     assert "assistant messages:" in output
-    assert "free space:" in output
+    assert "Free space" in output
     assert "tokens (" in output
 
 
@@ -2042,57 +1971,6 @@ def test_diff_command_reports_git_and_conversation_edits(tmp_path, monkeypatch):
     assert "src/auth.py" in diff_output
 
 
-def test_commit_command_reports_staged_unstaged_untracked_and_clean_states(tmp_path, monkeypatch):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, text=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    tracked = repo / "tracked.txt"
-    tracked.write_text("old line\n", encoding="utf-8")
-    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-m", "seed"], cwd=repo, check=True)
-
-    tracked.write_text("new line\n", encoding="utf-8")
-    staged = repo / "staged.txt"
-    staged.write_text("staged\n", encoding="utf-8")
-    subprocess.run(["git", "add", "staged.txt"], cwd=repo, check=True)
-    (repo / "untracked.txt").write_text("untracked\n", encoding="utf-8")
-    monkeypatch.chdir(repo)
-
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    output = _run("/commit", handler=handler)
-
-    assert "Branch:" in output
-    assert "Staged changes:" in output
-    assert "staged.txt" in output
-    assert "Unstaged changes:" in output
-    assert "tracked.txt" in output
-    assert "1 untracked file(s):" in output
-    assert "- untracked.txt" in output
-    assert "Ready to commit." in output
-
-    subprocess.run(["git", "add", "tracked.txt", "untracked.txt"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-m", "scenario-clean"], cwd=repo, check=True)
-
-    clean_output = _run("/commit", handler=handler)
-    assert "No staged changes." in clean_output
-    assert "Nothing to commit, working tree clean." in clean_output
-    assert "untracked file(s)" not in clean_output
-
-
 def test_security_review_command_short_circuits_when_repo_has_no_pending_changes(
     tmp_path, monkeypatch
 ):
@@ -2131,7 +2009,7 @@ def test_security_review_command_short_circuits_when_repo_has_no_pending_changes
 
     output = _run("/security-review", handler=handler)
 
-    assert output == "security-review: no pending changes to review."
+    assert output == "No changes to review (uncommitted changes)."
 
 
 def test_security_review_command_uses_prompt_backed_markdown_contract(tmp_path, monkeypatch):
@@ -2171,31 +2049,29 @@ def test_security_review_command_uses_prompt_backed_markdown_contract(tmp_path, 
     )
     monkeypatch.chdir(repo)
 
-    captured_messages: list[dict] = []
+    captured: dict = {}
 
-    async def _fake_completion(messages, model=None, **kwargs):
-        captured_messages.extend(messages)
+    async def _fake_review(*args, **kwargs):
+        captured.update(kwargs)
         return (
             "# Vuln 1: XSS: `src/auth.py:2`\n\n"
             "* Severity: High\n"
             "* Description: User-controlled input is interpolated into HTML.\n"
             "* Exploit Scenario: An attacker can inject script content.\n"
-            "* Recommendation: Escape user input before rendering."
+            "* Recommendation: Escape user input before rendering.\n"
+            "KODER_REVIEW_RESULT: findings"
         )
 
-    monkeypatch.setattr(
-        "koder_agent.harness.commands.security_review.llm_completion", _fake_completion
-    )
+    monkeypatch.setattr("koder_agent.harness.agents.service.AgentService.run_sync", _fake_review)
 
     handler = HarnessInteractiveCommandHandler(emit_console=False)
     output = _run("/security-review", handler=handler)
 
     assert output.startswith("# Vuln 1: XSS:")
-    prompt_text = "\n".join(str(message.get("content", "")) for message in captured_messages)
-    assert "GIT STATUS:" in prompt_text
-    assert "FILES MODIFIED:" in prompt_text
-    assert "src/auth.py" in prompt_text
-    assert "DIFF CONTENT:" in prompt_text
+    assert "src/auth.py" in captured["prompt"]
+    assert "<review_diff>" in captured["prompt"]
+    assert captured["agent_definition"].permission_mode == "plan"
+    assert "high-confidence" in captured["agent_definition"].system_prompt
 
 
 def test_pr_comments_command_formats_review_threads_from_gh(monkeypatch):
@@ -2225,75 +2101,6 @@ def test_pr_comments_command_formats_review_threads_from_gh(monkeypatch):
     assert "```diff" in output
     assert "Escape this value" in output
     assert "- @carol:" in output
-
-
-def test_issue_command_reports_gh_failure_instead_of_empty_state(monkeypatch):
-    def _fake_run(args, capture_output=True, text=True, timeout=15):
-        return subprocess.CompletedProcess(args, 2, "", "gh issue list failed")
-
-    monkeypatch.setattr(subprocess, "run", _fake_run)
-
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    output = _run("/issue", handler=handler)
-
-    assert output == "Failed to fetch issues: gh issue list failed"
-    assert "No open issues" not in output
-
-
-def test_subscribe_pr_command_reports_gh_failure_instead_of_empty_state(monkeypatch):
-    def _fake_run(args, capture_output=True, text=True, timeout=10):
-        return subprocess.CompletedProcess(args, 2, "", "gh pr list failed")
-
-    monkeypatch.setattr(subprocess, "run", _fake_run)
-
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    output = _run("/subscribe-pr", handler=handler)
-
-    assert output == "Failed to fetch PRs: gh pr list failed"
-    assert "No open PRs" not in output
-
-
-def test_oauth_refresh_command_reports_seeded_token_states(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    tokens = tmp_path / ".koder" / "tokens"
-    tokens.mkdir(parents=True)
-    (tokens / "google.json").write_text(
-        json.dumps(
-            {
-                "provider": "google",
-                "access_token": "google-access",
-                "refresh_token": "google-refresh",
-                "expires_at": 4102444800000,
-                "email": "google@example.invalid",
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tokens / "claude.json").write_text(
-        json.dumps(
-            {
-                "provider": "claude",
-                "access_token": "claude-access",
-                "refresh_token": "claude-refresh",
-                "expires_at": 1,
-                "email": "claude@example.invalid",
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tokens / "chatgpt.json").write_text("{not json", encoding="utf-8")
-
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    output = _run("/oauth-refresh", handler=handler)
-
-    assert "oauth_refresh:" in output
-    assert "- claude: expired" in output
-    assert "email: claude@example.invalid" in output
-    assert "- google: valid" in output
-    assert "email: google@example.invalid" in output
-    assert "refresh_command: koder auth login <provider>" in output
-    assert "chatgpt" not in output
-    assert _run("/oauth-refresh now", handler=handler) == "Usage: /oauth-refresh"
 
 
 def test_peers_history_command_renders_discussion_events(tmp_path):

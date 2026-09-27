@@ -53,7 +53,7 @@ Koder is in the same broad family as terminal-first and open-source AI coding ag
 |---|---|
 | Interactive TUI | Streaming output, slash completion, shell mode, file mentions, status line, reverse history search, and multi-line prompts. |
 | Model routing | Universal `KODER_*` variables, provider-specific keys, custom base URLs, reasoning effort, and subscription-backed OAuth providers. |
-| Durable context | SQLite sessions, named sessions, goals, resume, export, compaction, rewind, thinkback, local memories, and AutoDream consolidation. |
+| Durable context | SQLite sessions, named sessions, goals, resume, export, compaction, rewind, session history, local memories, and AutoDream consolidation. |
 | Coding tools | File operations, search, shell execution, git helpers, notebooks, web fetch/search, todos, and local code intelligence. |
 | Workflows | Goals, scheduled loops, review, security review, advisor, planning, commit readiness, PR comments, GitHub Actions setup, release notes, and verification summaries. |
 | Agents and teams | Project/user agents, `task_delegate`, `/fork`, `/peers`, in-process teammates, tmux teammates, mailbox routing, tasks, and team memory. |
@@ -138,12 +138,12 @@ Review the current diff for correctness and missing verification.
 | Print script-friendly output | `koder --print "summarize"` |
 | Use a named session | `koder -s my-project` |
 | Resume previous work | `koder --resume` or `koder --continue` |
-| Inspect runtime state | `/status`, `/summary`, `/stats`, `/doctor` |
-| Inspect context | `/files`, `/context`, `/ctx_viz` |
-| Review changes | `/diff`, `/review`, `/security-review` |
-| Check usage and cost | `/usage`, `/cost` |
+| Inspect runtime state | `/status`, `/session summary`, `/doctor` |
+| Inspect context | `/files`, `/context`, `/context details` |
+| Review changes | `/diff`, `/review`, `/review --mode security` |
+| Check usage and cost | `/usage`, `/usage details` |
 | Manage agents and teams | `/agents`, `/fork`, `/peers`, `/tasks` |
-| Manage goals and loops | `/goal`, `/loop`, `/schedule` |
+| Manage goals and loops | `/goal`, `/loop`, `/loop list` |
 | Manage extensions | `/skills`, `/plugin`, `/mcp`, `/channels` |
 | Manage permissions | `/permissions`, `/sandbox`, `/add-dir` |
 
@@ -284,7 +284,9 @@ allowed_tools:
 Review public API changes for request shape, response shape, status codes, and migration notes.
 ```
 
-Inspect skills with `/skills`. Create verifier skills with `/init-verifiers`.
+Inspect skills with `/skills`. `/init` creates or updates `AGENTS.md` from
+repository evidence. For project-specific verifier skills, see the
+[optional verifier-writing skill](examples/skills/init-verifiers/SKILL.md).
 
 ### MCP Servers
 

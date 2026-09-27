@@ -788,6 +788,12 @@ def discover_merged_skills(
 
     merged: dict[str, Skill] = {}
 
+    from koder_agent.harness.commands.prompt_commands import discover_prompt_commands
+
+    # Native skills have always won over legacy slash-only command files.
+    for skill in discover_prompt_commands(current_cwd).values():
+        _merge_skill(merged, skill)
+
     for _name, skill in get_bundled_skills().items():
         _merge_skill(merged, skill)
 
@@ -870,6 +876,9 @@ def _compute_merged_skills_cache_key(
     an unrelated file retains the newest modification time.
     """
     scanned_dirs: list[Path] = [Path(user_dir), Path(project_dir), Path(plugin_root)]
+    from koder_agent.harness.paths import project_commands_dir, user_commands_dir
+
+    scanned_dirs.extend((user_commands_dir(), project_commands_dir(cwd)))
     scanned_dirs.extend(_project_skill_dirs(Path(cwd)))
     scanned_dirs.extend(Path(p) for p in additional)
     scanned_dirs.extend(_additional_skill_dirs([Path(p) for p in additional]))

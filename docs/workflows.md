@@ -9,11 +9,29 @@ Use review commands before committing or opening a PR:
 ```bash
 /diff
 /review
-/security-review
+/review --mode security
+/review --mode spec
 /pr-comments
 ```
 
-`/diff` summarizes pending git and conversation edits. `/review` focuses on local or PR diffs. `/security-review` focuses on security-sensitive risks. `/pr-comments` renders GitHub PR comments for the current branch through `gh` when available.
+`/diff` summarizes pending Git and conversation edits. `/review` uses a read-only
+agent with file/search tools and the complete selected diff. The `code`,
+`security`, and `spec` modes share execution while retaining their respective
+skill instructions. `/code-review`, `/security-review`, and `/review-spec`
+remain aliases. `/pr-comments` renders GitHub PR comments through `gh`.
+
+The default target is tracked uncommitted changes. Use `/review --base main`
+for a branch range, `/review #123` for a PR, or `--focus <text>` to narrow the
+review question. The reviewer cannot edit files, execute shell commands, or
+spawn workers. Missing context is reported as incomplete, not as a clean review.
+Interactive reviews also receive the current session's text for requirements
+and constraints; prior assistant claims still need verification. A bare
+`low`, `medium`, or `high` selects code-review depth; use `--base` for a branch
+with one of those names.
+
+For automation, use `koder review` with the same arguments. Exit codes are
+`0` for a completed clean review or no changes, `1` for actionable findings,
+and `2` for an incomplete review, invalid request, or execution failure.
 
 Good prompts after a review command:
 
@@ -32,11 +50,12 @@ Use planning commands when you want structure before implementation:
 ```bash
 /advisor local fixture
 /brief
-/torch
-/ultraplan
+/plan
 ```
 
-`/advisor` reviews session and git context with an advisor model route. `/brief` toggles concise responses. `/torch` explores a codebase topic with a structured plan. `/ultraplan` creates a deeper implementation plan without mutating the workspace.
+`/advisor` reviews session and Git context with an advisor model route. `/brief`
+toggles concise responses. `/plan` enters read-only planning mode; describe
+what to explore or plan so the agent can inspect the repository with its tools.
 
 Use `/goal` for long-running implementation objectives that should keep status, token budget, and continuation state across turns.
 
@@ -46,26 +65,25 @@ Use these commands around commits and branches:
 
 ```bash
 /branch
-/commit
-/commit-push-pr
+/diff
 /release-notes
 ```
 
-`/commit` inspects staged, unstaged, and untracked state. `/commit-push-pr` checks branch, remote, diff, and PR readiness without silently publishing changes.
+Ask Koder to inspect, stage, and commit the intended changes when ready.
+Pushing or creating a PR requires an explicit request; a readiness check is
+not permission to publish.
 
 ## Issue And PR Helpers
 
 Useful commands:
 
 ```bash
-/issue
-/subscribe-pr
-/autofix-pr
 /pr-comments
-/pr_comments
 ```
 
-These commands inspect GitHub state through local CLI integrations. They should report missing auth, missing repository context, and empty-state cases rather than pretending remote state is available.
+For issues, PR fixes, or notification settings, describe the desired operation
+and let Koder use `gh` under normal permissions. There are no built-in
+`/issue`, `/autofix-pr`, or `/subscribe-pr` placeholders.
 
 ## Verification
 
@@ -73,12 +91,12 @@ For normal code changes in this repository, the project instructions require:
 
 ```bash
 uv run ruff format && uv run ruff check --fix
-uv run pytest
+bash scripts/test.sh -q
 ```
 
 For focused work, run the narrowest meaningful test first, then broaden when the affected surface is shared.
 
-Use `/status` and `/summary` to see what the active session believes about the branch before you claim work is done.
+Use `/status` and `/session summary` to inspect the active session and branch state.
 
 ## Useful Workflow Combos
 
@@ -87,14 +105,13 @@ Small bug fix:
 ```bash
 /diff
 /review
-!uv run pytest tests/test_target.py
-/commit
+!bash scripts/test.sh --test tests/test_target.py
 ```
 
 Security-sensitive change:
 
 ```bash
-/security-review
+/review --mode security
 /permissions
 !uv run pytest tests/security
 ```
@@ -102,7 +119,7 @@ Security-sensitive change:
 Large refactor:
 
 ```bash
-/ultraplan
+/plan
 /fork "inspect the test impact of this refactor"
 /diff
 /review

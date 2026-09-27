@@ -1,5 +1,5 @@
 ---
-name: init-explore
+name: init
 description: Create or refresh AGENTS.md from verified repository commands, architecture, and constraints.
 argument_hint: "[extra focus]"
 disable_model_invocation: true

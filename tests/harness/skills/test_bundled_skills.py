@@ -23,8 +23,7 @@ def test_required_skills_exist():
         "batch",
         "code-review",
         "debug",
-        "init-explore",
-        "loop",
+        "init",
         "simplify",
         "remember",
         "review-spec",
@@ -78,21 +77,17 @@ def test_update_config_skill_points_to_runtime_hook_events():
     assert example_events <= set(HOOK_EVENTS)
 
 
-def test_loop_skill_delegates_to_runtime_command():
-    skills = get_bundled_skills()
-    s = skills["loop"]
+def test_loop_has_only_a_runtime_command():
+    from koder_agent.harness.commands.registry import CommandRegistry
 
-    assert s.disable_model_invocation is True
-    assert "/loop" in s.content
-    assert "@every:300" in s.content
-    assert "45m" in s.content
-    assert "execute the prompt once immediately" not in s.content
+    assert "loop" not in get_bundled_skills()
+    assert CommandRegistry.with_defaults().get("loop") is not None
 
 
 def test_user_only_skills_disable_model_invocation():
-    """batch/debug/init-explore/loop are user-invoked only; the rest stay model-invocable."""
+    """batch/debug/init are user-invoked only; the rest stay model-invocable."""
     skills = get_bundled_skills()
-    for name in ["batch", "debug", "init-explore", "loop"]:
+    for name in ["batch", "debug", "init"]:
         assert skills[name].disable_model_invocation is True, name
     for name in [
         "code-review",

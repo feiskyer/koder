@@ -76,16 +76,19 @@ Use these commands to understand what the active session contains:
 
 ```bash
 /status
-/summary
-/insights
+/session summary
+/session history
 /usage
-/cost
+/usage details
 /files
 /context
-/ctx_viz
+/context details
 ```
 
-`/summary` is a compact local status report. `/insights` focuses on transcript roles, tool activity, context files, and usage counters.
+`/session summary` combines session, usage, and Git information. `/usage details`
+adds transcript roles, tool activity, context files, and per-model statistics.
+`/summary`, `/insights`, `/cost`, and `/ctx_viz` remain compatibility aliases;
+they do not have separate implementations.
 
 ## Legacy Session Import
 
@@ -132,10 +135,11 @@ Use local loop jobs for recurring prompts that should run through the active sch
 /loop once 30 14 * * 1 monday review
 /loop list
 /loop delete <id>
-/schedule
+/loop list
 ```
 
-Loop jobs are stored in `~/.koder/scheduled_tasks.json`. `/schedule` is the read-only registry view; `/loop` creates, lists, and deletes jobs.
+Loop jobs are stored in `~/.koder/scheduled_tasks.json`. `/loop` creates, lists,
+and deletes jobs. `/schedule` remains a read-only alias for `/loop list`.
 
 Storage mutations are locked across threads/processes and publish complete JSON
 snapshots atomically. Concurrent create/delete operations cannot lose unrelated
@@ -229,13 +233,15 @@ Memory files are local markdown files. User memory is shared across projects; pr
 ```bash
 /memory
 /remember prefers focused tests before full suites
-/thinkback
-/thinkback-play
+/session history
+/session transcript
 ```
 
 `/remember` hands the request to the model, which follows the bundled remember skill: it picks the memory type and scope (project `.koder/memory/` or user `~/.koder/memory/`), updates an existing memory instead of duplicating it, and adds the index entry to `MEMORY.md`. Writing markdown files directly inside those two memory directories does not prompt for approval; the rest of `.koder/` stays protected.
 
-`/thinkback` summarizes recent local session context and prompt counts without running a model request. `/thinkback-play` replays recent turns from the active session.
+`/session history [count]` shows recent prompts and message counts without a
+model request. `/session transcript [count]` replays recent turns; use `/export`
+for the full transcript. `/thinkback` and `/thinkback-play` remain aliases.
 
 ## AutoDream
 

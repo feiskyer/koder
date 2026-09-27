@@ -35,13 +35,11 @@ MENU_PRIORITY: tuple[str, ...] = (
     "init",
     "diff",
     "review",
-    "code-review",
     "mcp",
     "permissions",
     "config",
     "context",
     "usage",
-    "cost",
     "agents",
     "skills",
     "plan",
@@ -56,11 +54,7 @@ MENU_PRIORITY: tuple[str, ...] = (
 HIDDEN_MENU_COMMANDS: frozenset[str] = frozenset(
     {
         "backfill-sessions",
-        "ctx_viz",
         "debug-tool-call",
-        "issue",
-        "pr_comments",
-        "summary",
     }
 )
 

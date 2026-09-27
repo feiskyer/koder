@@ -20,15 +20,13 @@ def test_debug_and_diagnostic_commands_available():
     registry = CommandRegistry.with_all_commands()
     names = set(registry.list_names())
     expected_debug = {
-        "bughunter",
         "debug-tool-call",
         "version",
         "env",
-        "issue",
-        "summary",
-        "oauth-refresh",
     }
     assert expected_debug <= names
+    assert {"bughunter", "issue", "oauth-refresh", "summary"}.isdisjoint(names)
+    assert registry.get("summary").name == "session"
 
 
 def test_debug_commands_not_in_default_registry():

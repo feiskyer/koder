@@ -337,23 +337,10 @@ def create_doctor_subparser(subparsers):
 
 def create_review_subparser(subparsers):
     """Create the top-level review subcommand parser."""
+    from .harness.review_flow import add_review_arguments
+
     review_parser = subparsers.add_parser("review", help="Run a headless code review")
-    review_parser.add_argument(
-        "target",
-        nargs="?",
-        default=None,
-        help="Optional PR reference (e.g. #123) to review",
-    )
-    review_parser.add_argument(
-        "--base",
-        default=None,
-        help="Review the diff of base...HEAD",
-    )
-    review_parser.add_argument(
-        "--uncommitted",
-        action="store_true",
-        help="Review uncommitted changes (git diff HEAD)",
-    )
+    add_review_arguments(review_parser)
 
 
 def create_completion_subparser(subparsers):

@@ -39,6 +39,16 @@ Inspect available skills:
 
 Invoke a manual skill by its command name when the skill exposes one, or ask Koder to use it in plain language.
 
+`disable-model-invocation: true` prevents automatic selection and model-side
+`get_skill` loading. An explicit `/skill-name` invocation still runs the skill
+through the configured model and normal tool permissions; it is not a prompt preview.
+
+Legacy `~/.koder/commands/*.md` and `.koder/commands/*.md` files remain supported
+as explicit-only skills. They share argument expansion and tool-policy
+enforcement with native skills. Project command files override user command
+files; native skills take precedence over legacy commands with the same name.
+No user files are moved or rewritten during discovery.
+
 Subsequent `get_skill` calls refresh the merged cache when discovered skill files
 are added, removed, renamed or edited. The cache tracks each file's path,
 identity, size and timestamps, so a newer unrelated skill cannot hide those
@@ -54,7 +64,9 @@ restrictions. Explicit/model-selected skill loading remains the activation path.
 
 ## Verifier Skills
 
-Use `/init-verifiers` to create project-local verifier skills:
+Verifier scaffolding is optional rather than a native command. Copy the
+[verifier-writing skill](../examples/skills/init-verifiers/SKILL.md) to
+`.koder/skills/init-verifiers/SKILL.md` if you want this workflow, then invoke it:
 
 ```bash
 /init-verifiers cli
@@ -62,7 +74,9 @@ Use `/init-verifiers` to create project-local verifier skills:
 /init-verifiers api
 ```
 
-Verifier skills are useful when a project has a repeatable acceptance workflow that should be explained in one place and loaded on demand.
+The skill derives launch and acceptance steps from the project instead of
+generating a generic template or broad permission rules. Existing verifier
+skills are unchanged by this cleanup.
 
 ## Plugins
 

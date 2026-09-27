@@ -333,48 +333,6 @@ def test_clear_scenario_is_acceptance_backed_by_session_switch_and_history_reset
     ]
 
 
-def test_commit_scenario_is_acceptance_backed_by_full_git_state_matrix():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["commit"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert scenario["turns"][0]["send"].startswith("!git add AGENTS.md")
-    assert "commit-fixture" in scenario["turns"][0]["expect_all"]
-    dirty_turn = scenario["turns"][1]
-    assert dirty_turn["send"] == "/commit"
-    assert "Branch:" in dirty_turn["expect_all"]
-    assert "Staged changes:" in dirty_turn["expect_all"]
-    assert "staged.txt" in dirty_turn["expect_all"]
-    assert "Unstaged changes:" in dirty_turn["expect_all"]
-    assert "sample.txt" in dirty_turn["expect_all"]
-    assert "1 untracked file(s):" in dirty_turn["expect_all"]
-    assert "- untracked.txt" in dirty_turn["expect_all"]
-    assert "Ready to commit." in dirty_turn["expect_all"]
-    assert scenario["turns"][2] == {
-        "send": "!git add sample.txt untracked.txt && git commit -m scenario-commit && echo commit-created",
-        "expect_all": ["scenario-commit", "commit-created"],
-    }
-    assert scenario["turns"][3] == {
-        "send": "/commit",
-        "expect_all": [
-            "Branch:",
-            "No staged changes.",
-            "Nothing to commit, working tree clean.",
-        ],
-    }
-    assert scenario["turns"][4] == {
-        "send": '!test -z "$(git status --short)" && git log -1 --pretty=%s && echo clean-status',
-        "expect_all": ["scenario-commit", "clean-status"],
-    }
-    assert scenario["post_assertions"] == [
-        {"file_contains": ["$REPO/staged.txt", "staged"]},
-        {"file_contains": ["$REPO/untracked.txt", "untracked"]},
-        {"file_contains": ["$REPO/.git/COMMIT_EDITMSG", "scenario-commit"]},
-    ]
-
-
 def test_channels_scenario_is_acceptance_backed_by_launch_cli_args():
     manifest = _load_manifest(DEFAULT_MANIFEST)
     scenario = manifest["slash_commands"]["channels"]
@@ -423,18 +381,18 @@ def test_channels_scenario_is_acceptance_backed_by_launch_cli_args():
 
 def test_schedule_scenario_is_acceptance_backed_by_cron_registry_flow():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["schedule"]
+    scenario = manifest["features"]["alias-schedule"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
     assert scenario["turns"][0] == {
         "send": "/schedule extra",
-        "expect_all": ["Usage: /schedule"],
+        "expect_all": ["Usage: /loop"],
     }
     assert scenario["turns"][1] == {
         "send": "/schedule",
-        "expect_all": ["No scheduled tasks", "cron_create", "/loop"],
+        "expect_all": ["No loop jobs.", "Usage: /loop"],
     }
     create_turn = scenario["turns"][2]
     assert create_turn["send"].startswith(
@@ -446,7 +404,7 @@ def test_schedule_scenario_is_acceptance_backed_by_cron_registry_flow():
     list_turn = scenario["turns"][3]
     assert list_turn["send"] == "/schedule"
     assert {
-        "Scheduled tasks (2):",
+        "Loop jobs (2):",
         "cron: 0 9 * * *",
         "human_schedule: at 9:00",
         "recurring: true",
@@ -463,7 +421,7 @@ def test_schedule_scenario_is_acceptance_backed_by_cron_registry_flow():
     assert scenario["turns"][5] == {
         "send": "/schedule",
         "expect_all": [
-            "Scheduled tasks (1):",
+            "Loop jobs (1):",
             "cron: 30 14 * * 1",
             "recurring: false",
             "prompt: monday review",
@@ -473,7 +431,7 @@ def test_schedule_scenario_is_acceptance_backed_by_cron_registry_flow():
     assert scenario["turns"][7] == {
         "send": "/schedule",
         "expect_all": [
-            "schedule: failed to read scheduled task registry",
+            "loop: failed to read scheduled task registry",
             "scheduled_tasks.json",
             "error:",
         ],
@@ -592,44 +550,6 @@ def test_compact_scenario_is_acceptance_backed_by_persisted_session_rewrite():
     ]
 
 
-def test_bughunter_scenario_is_acceptance_backed_by_diff_evidence_and_clean_edge():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["bughunter"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    setup_turn = scenario["turns"][0]
-    assert setup_turn["send"].startswith(
-        "!git add AGENTS.md docs/runtime-notes.md .koder sample.txt"
-    )
-    assert "bughunter-fixture" in setup_turn["expect_all"]
-    dirty_turn = scenario["turns"][1]
-    assert dirty_turn["send"] == "/bughunter division regression"
-    assert "working_tree: dirty" in dirty_turn["expect_all"]
-    assert "M bughunter_target.py" in dirty_turn["expect_all"]
-    assert "diff --git a/bughunter_target.py b/bughunter_target.py" in dirty_turn["expect_all"]
-    assert "-    return numerator / denominator" in dirty_turn["expect_all"]
-    assert "+    return numerator / 0" in dirty_turn["expect_all"]
-    assert scenario["turns"][2] == {
-        "send": "!git add bughunter_target.py && git commit -m bughunter-clean-edge && echo bughunter-cleaned",
-        "expect_all": ["bughunter-clean-edge", "bughunter-cleaned"],
-    }
-    clean_turn = scenario["turns"][3]
-    assert clean_turn["send"] == "/bughunter clean edge"
-    assert "working_tree: clean" in clean_turn["expect_all"]
-    assert "diff_evidence:" in clean_turn["expect_all"]
-    assert "none" in clean_turn["expect_all"]
-    assert scenario["turns"][4] == {
-        "send": '!test -z "$(git status --short)" && git log -1 --pretty=%s && echo bughunter-final-clean',
-        "expect_all": ["bughunter-clean-edge", "bughunter-final-clean"],
-    }
-    assert scenario["post_assertions"] == [
-        {"file_contains": ["$REPO/bughunter_target.py", "return numerator / 0"]},
-        {"file_contains": ["$REPO/.git/COMMIT_EDITMSG", "bughunter-clean-edge"]},
-    ]
-
-
 def test_diff_scenario_is_acceptance_backed_by_git_and_conversation_edits():
     manifest = _load_manifest(DEFAULT_MANIFEST)
     scenario = manifest["slash_commands"]["diff"]
@@ -671,109 +591,47 @@ def test_init_scenario_is_acceptance_backed_by_local_generation_flow():
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
-    assert scenario["turns"][0] == {
-        "send": "/init",
-        "expect_all": [
-            "AGENTS.md already exists. Run /init-explore to improve it from the codebase."
-        ],
+    assert scenario["fake_openai"]["scenario"] == "init_project_tool"
+    assert scenario["turns"][0]["send"].startswith("!mv AGENTS.md original-agents.md")
+    assert "Makefile" in scenario["turns"][0]["send"]
+    assert scenario["turns"][1]["send"] == "/init"
+    assert scenario["turns"][3]["send"] == "/init-explore commands"
+    assert "Human-owned note stays." in scenario["turns"][2]["send"]
+    assert scenario["post_assertions"][0] == {
+        "file_contains": [
+            "$REPO/AGENTS.md",
+            ["# AGENTS.md", "make test", "Human-owned note stays."],
+        ]
     }
-    assert scenario["turns"][1] == {
-        "send": "/init extra",
-        "expect_all": ["Usage: /init"],
+    assert scenario["post_assertions"][1] == {
+        "file_not_contains": ["$REPO/AGENTS.md", ["uv run black", "uv run pytest"]]
     }
-    remove_turn = scenario["turns"][2]
-    assert remove_turn["send"].startswith("!mv AGENTS.md AGENTS.original")
-    assert "init-removed" not in remove_turn["send"]
-    assert remove_turn["expect_all"] == ["init-removed"]
-    generate_turn = scenario["turns"][3]
-    assert generate_turn["send"] == "/init"
-    assert {
-        "AGENTS.md generated.",
-        "path:",
-        "commands_detected: 0",
-        "Found 1 magic doc(s):",
-        "docs/runtime-notes.md: Runtime Notes",
-        "tip: run /init-explore",
-    } <= set(generate_turn["expect_all"])
-    grep_turn = scenario["turns"][4]
-    assert "This file provides guidance to Koder" in grep_turn["send"]
-    assert "init-file-ok" not in grep_turn["send"]
-    assert grep_turn["expect_all"] == [
-        "This file provides guidance to Koder",
-        "## Commands",
-        "## Working Guidelines",
-        "# Test project",
-        "init-file-ok",
-    ]
-    assert scenario["turns"][5] == {
-        "send": "/init",
-        "expect_all": [
-            "AGENTS.md already exists. Run /init-explore to improve it from the codebase."
-        ],
-    }
-    assert scenario["post_assertions"] == [
-        {
-            "file_contains": [
-                "$REPO/AGENTS.md",
-                [
-                    "# AGENTS.md",
-                    "This file provides guidance to Koder",
-                    "## Commands",
-                    "## Working Guidelines",
-                ],
-            ]
-        },
-        {"file_contains": ["$REPO/AGENTS.original", "# Test project"]},
+    assert scenario["post_assertions"][2]["file_contains"][1] == [
+        "call_init_agents",
+        "call_init_makefile",
+        "call_init_write",
+        '"type": "function_call_output"',
     ]
 
 
-def test_init_verifiers_scenario_is_acceptance_backed_by_generated_skill_contract():
+def test_optional_verifier_scenario_preserves_explicit_skill_installation():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["init-verifiers"]
+    assert "init-verifiers" not in manifest["slash_commands"]
+    scenario = manifest["skills"]["optional-verifier"]
 
     assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {
-        "KODER_VERIFIER_MARKER": "verifier-skill-ok",
-        "KODER_VERIFIER_FILE_MARKER": "verifier-skill-file-present",
-    }
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
-    create_turn = scenario["turns"][0]
-    assert create_turn["send"] == "/init-verifiers cli"
-    assert "init-verifiers: created" in create_turn["expect_all"]
-    assert "name: verifier-cli" in create_turn["expect_all"]
-    assert "type: cli" in create_turn["expect_all"]
-    grep_turn = scenario["turns"][1]
-    assert grep_turn["send"].startswith("!grep -F 'name: verifier-cli'")
-    assert '"$KODER_VERIFIER_MARKER"' in grep_turn["send"]
-    assert "run_shell:tmux *" in grep_turn["expect_all"]
-    assert "Report PASS or FAIL" in grep_turn["expect_all"]
-    assert "verifier-skill-ok" in grep_turn["expect_all"]
-    skills_turn = scenario["turns"][2]
+    assert "examples/skills/init-verifiers/SKILL.md" in scenario["turns"][0]["send"]
+    skills_turn = scenario["turns"][1]
     assert skills_turn["send"] == "/skills"
-    assert "[project] verifier-cli" in skills_turn["expect_all"]
-    assert "[project] demo-skill" in skills_turn["expect_all"]
-    exists_turn = scenario["turns"][3]
-    assert exists_turn["send"] == "/init-verifiers cli"
-    assert "init-verifiers: exists" in exists_turn["expect_all"]
-    file_turn = scenario["turns"][4]
-    assert file_turn["send"].startswith("!test -f .koder/skills/verifier-cli/SKILL.md")
-    assert '"$KODER_VERIFIER_FILE_MARKER"' in file_turn["send"]
-    assert file_turn["expect_all"] == ["lines=39", "verifier-skill-file-present"]
-    assert scenario["post_assertions"] == [
-        {
-            "file_contains": [
-                "$REPO/.koder/skills/verifier-cli/SKILL.md",
-                [
-                    "name: verifier-cli",
-                    "description: Verify CLI and TUI behavior with tmux and multi-turn assertions",
-                    "allowed-tools:",
-                    "run_shell:tmux *",
-                    "Report PASS or FAIL",
-                ],
-            ]
-        }
-    ]
+    assert "[project] init-verifiers" in skills_turn["expect_all"]
+    assert scenario["turns"][2]["send"] == "/init-verifiers cli"
+    assert scenario["turns"][2]["expect_all"] == ["optional-verifier-executed"]
+    assert any("file_not_contains" in assertion for assertion in scenario["post_assertions"])
+    assert (
+        scenario["post_assertions"][-1]["file_contains"][1][0] == '"type": "function_call_output"'
+    )
 
 
 def test_doctor_scenario_is_acceptance_backed_by_runtime_diagnostic_matrix():
@@ -983,7 +841,7 @@ def test_memory_scenario_is_acceptance_backed_by_project_user_and_remember_files
 
 def test_ctx_viz_scenario_is_acceptance_backed_by_seeded_transcript_and_files():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["ctx_viz"]
+    scenario = manifest["features"]["alias-ctx_viz"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["env"] == {"KODER_CTX_VIZ_MARKER": "ctx-viz-fixture-ok"}
@@ -1011,7 +869,7 @@ def test_ctx_viz_scenario_is_acceptance_backed_by_seeded_transcript_and_files():
     seeded_turn = scenario["turns"][2]
     assert seeded_turn["send"] == "/ctx_viz"
     assert "Session messages: 2" in seeded_turn["expect_all"]
-    assert "Files in session context:" in seeded_turn["expect_all"]
+    assert "### Files in context" in seeded_turn["expect_all"]
     assert "- AGENTS.md" in seeded_turn["expect_all"]
     assert "- docs/runtime-notes.md" in seeded_turn["expect_all"]
     assert "Recent transcript:" in seeded_turn["expect_all"]
@@ -1877,125 +1735,6 @@ def test_btw_scenario_is_acceptance_backed_by_fake_provider_and_session_context(
     ]
 
 
-def test_torch_scenario_is_acceptance_backed_by_fake_provider_prompt_shape():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["torch"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {
-        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
-        "OPENAI_API_KEY": "torch-secret-token",
-    }
-    assert scenario["fake_openai"] == {
-        "port": 0,
-        "response": "torch-fixture-plan: inspect koder_agent/core/usage_tracker.py and search for context token accounting.",
-        "log_file": "$HOME/fake-openai-torch.log",
-        "ready_file": "$HOME/fake-openai-torch.ready",
-    }
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert scenario["turns"][0] == {
-        "send": "/torch",
-        "expect_all": ["Usage: /torch <topic>", "Deeply explores a codebase topic"],
-    }
-    assert scenario["turns"][1] == {
-        "send": '!test -f "$HOME/fake-openai-torch.ready" && cat "$HOME/fake-openai-torch.ready"',
-        "expect_all": ["ready $FAKE_OPENAI_URL"],
-    }
-    assert scenario["turns"][2] == {
-        "send": "/torch context token accounting",
-        "expect_all": [
-            "Torch: Exploring 'context token accounting'",
-            "torch-fixture-plan: inspect koder_agent/core/usage_tracker.py",
-        ],
-        "expect_not": ["torch-secret-token"],
-    }
-    assert (
-        "The user wants to deeply explore: context token accounting" in scenario["turns"][3]["send"]
-    )
-    assert "Suggested search queries" in scenario["turns"][3]["send"]
-    assert scenario["turns"][4] == {
-        "send": "/status",
-        "expect_regex": ["(?m)^Status\\s*$", "(?m)^\\s*Commands\\s+\\d+\\s*$"],
-    }
-    assert scenario["post_assertions"] == [
-        {
-            "file_contains": [
-                "$HOME/fake-openai-torch.log",
-                [
-                    "/v1/chat/completions",
-                    "code exploration assistant",
-                    "The user wants to deeply explore: context token accounting",
-                    "Suggested search queries",
-                ],
-            ]
-        },
-        {"file_not_contains": ["$HOME/fake-openai-torch.log", "torch-secret-token"]},
-    ]
-
-
-def test_ultraplan_scenario_is_acceptance_backed_by_fake_provider_and_no_writes():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["ultraplan"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {
-        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
-        "OPENAI_API_KEY": "ultraplan-secret-token",
-    }
-    assert scenario["fake_openai"] == {
-        "port": 0,
-        "response": "ultraplan-fixture-plan: update koder_agent/core/usage_tracker.py, add tests, and run tmux validation.",
-        "log_file": "$HOME/fake-openai-ultraplan.log",
-        "ready_file": "$HOME/fake-openai-ultraplan.ready",
-    }
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert scenario["turns"][0] == {
-        "send": "/ultraplan",
-        "expect_all": [
-            "Usage: /ultraplan <feature/task>",
-            "Creates a detailed, comprehensive implementation plan",
-        ],
-    }
-    assert scenario["turns"][1] == {
-        "send": '!test -f "$HOME/fake-openai-ultraplan.ready" && cat "$HOME/fake-openai-ultraplan.ready"',
-        "expect_all": ["ready $FAKE_OPENAI_URL"],
-    }
-    assert scenario["turns"][2] == {
-        "send": '!git status --short > "$HOME/ultraplan-status-before.txt" && cat "$HOME/ultraplan-status-before.txt"',
-        "expect_all": ["M sample.txt"],
-    }
-    assert scenario["turns"][3] == {
-        "send": "/ultraplan add usage snapshot export",
-        "expect_all": [
-            "Ultra Plan: add usage snapshot export",
-            "ultraplan-fixture-plan: update koder_agent/core/usage_tracker.py",
-        ],
-        "expect_not": ["ultraplan-secret-token"],
-    }
-    assert "You are a senior architect" in scenario["turns"][4]["send"]
-    assert (
-        "Create a comprehensive implementation plan for: add usage snapshot export"
-        in scenario["turns"][4]["send"]
-    )
-    assert scenario["turns"][5]["expect_all"] == ["ultraplan-status-unchanged"]
-    assert scenario["post_assertions"] == [
-        {
-            "file_contains": [
-                "$HOME/fake-openai-ultraplan.log",
-                [
-                    "/v1/chat/completions",
-                    "You are a senior architect",
-                    "Create a comprehensive implementation plan for: add usage snapshot export",
-                ],
-            ]
-        },
-        {"file_not_contains": ["$HOME/fake-openai-ultraplan.log", "ultraplan-secret-token"]},
-        {"file_contains": ["$HOME/ultraplan-status-after.txt", "M sample.txt"]},
-    ]
-
-
 def test_files_scenario_is_acceptance_backed_by_seeded_context_and_missing_edge():
     manifest = _load_manifest(DEFAULT_MANIFEST)
     scenario = manifest["slash_commands"]["files"]
@@ -2031,7 +1770,7 @@ def test_files_scenario_is_acceptance_backed_by_seeded_context_and_missing_edge(
 
 def test_cost_scenario_is_acceptance_backed_by_usage_snapshots_and_model_costs():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["cost"]
+    scenario = manifest["features"]["alias-cost"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
@@ -2140,7 +1879,7 @@ def test_usage_scenario_is_acceptance_backed_by_persisted_usage_and_clear_edge()
 
 def test_insights_scenario_is_acceptance_backed_by_seeded_session_analytics():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["insights"]
+    scenario = manifest["features"]["alias-insights"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
@@ -2148,7 +1887,7 @@ def test_insights_scenario_is_acceptance_backed_by_seeded_session_analytics():
     assert scenario["turns"][0] == {
         "send": "/insights",
         "expect_all": [
-            "Session Insights:",
+            "Session activity:",
             "Transcript items: 0",
             "Messages: 0",
             "User messages: 0",
@@ -2156,10 +1895,10 @@ def test_insights_scenario_is_acceptance_backed_by_seeded_session_analytics():
             "Tool results: 0",
             "Tool calls: 0",
             "Files in context: 0",
-            "Requests: 0",
-            "Input tokens: 0",
-            "Output tokens: 0",
-            "Total cost: $0.0000",
+            "requests: 0",
+            "input_tokens: 0",
+            "output_tokens: 0",
+            "cost: 0.0000",
         ],
     }
     assert any(
@@ -2179,7 +1918,7 @@ def test_insights_scenario_is_acceptance_backed_by_seeded_session_analytics():
         "Files in context: 2",
         "- AGENTS.md",
         "- docs/runtime-notes.md",
-        "Total cost: $0.0000",
+        "cost: 0.0000",
     ]:
         assert expected in seeded_turn["expect_all"]
     assert scenario["turns"][3] == {
@@ -2197,7 +1936,7 @@ def test_insights_scenario_is_acceptance_backed_by_seeded_session_analytics():
 
 def test_summary_scenario_is_acceptance_backed_by_session_usage_and_git_state():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["summary"]
+    scenario = manifest["features"]["alias-summary"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
@@ -2212,8 +1951,9 @@ def test_summary_scenario_is_acceptance_backed_by_session_usage_and_git_state():
     for expected in [
         "Session Summary:",
         "Title: summary-fixture",
-        "Requests: 0",
-        "Tokens: 0 in / 0 out",
+        "requests: 0",
+        "input_tokens: 0",
+        "output_tokens: 0",
         "Uncommitted changes:",
         "sample.txt | 1 +",
         "1 file changed, 1 insertion(+)",
@@ -2235,14 +1975,14 @@ def test_summary_scenario_is_acceptance_backed_by_session_usage_and_git_state():
 
 def test_thinkback_scenario_is_acceptance_backed_by_seeded_local_session():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["thinkback"]
+    scenario = manifest["features"]["alias-thinkback"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
     assert scenario["turns"][0] == {
         "send": "/thinkback nope",
-        "expect_all": ["Usage: /thinkback [recent-turn-count]"],
+        "expect_all": ["Usage: /session history [recent-turn-count]"],
     }
     assert scenario["turns"][1] == {
         "send": "/rename thinkback-fixture",
@@ -2259,7 +1999,7 @@ def test_thinkback_scenario_is_acceptance_backed_by_seeded_local_session():
     thinkback_turn = scenario["turns"][3]
     assert thinkback_turn["send"] == "/thinkback 2"
     for expected in [
-        "thinkback: session review",
+        "session: recent prompts",
         "title: thinkback-fixture",
         "messages: 6",
         "user_turns: 3",
@@ -2285,19 +2025,19 @@ def test_thinkback_scenario_is_acceptance_backed_by_seeded_local_session():
 
 def test_thinkback_play_scenario_is_acceptance_backed_by_seeded_replay():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["thinkback-play"]
+    scenario = manifest["features"]["alias-thinkback-play"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
     assert scenario["acceptance_artifacts"]
     assert scenario["turns"][0] == {
         "send": "/thinkback-play",
-        "expect_all": ["thinkback-play: no session turns available"],
+        "expect_all": ["session: no transcript available"],
         "expect_not": ["thinking...", "AuthenticationError"],
     }
     assert scenario["turns"][1] == {
         "send": "/thinkback-play nope",
-        "expect_all": ["Usage: /thinkback-play [recent-turn-count]"],
+        "expect_all": ["Usage: /session transcript [recent-turn-count]"],
     }
     seed_turn = scenario["turns"][2]
     assert seed_turn["send"].startswith(
@@ -2310,7 +2050,7 @@ def test_thinkback_play_scenario_is_acceptance_backed_by_seeded_replay():
     replay_turn = scenario["turns"][3]
     assert replay_turn["send"] == "/thinkback-play 3"
     for expected in [
-        "thinkback-play: replaying 3 turn(s)",
+        "session: replaying 3 turn(s)",
         "assistant: play assistant second",
         "tool: play tool third",
         "user: play user fourth",
@@ -2442,7 +2182,7 @@ def test_agents_slash_scenario_is_acceptance_backed_by_lifecycle_assertions():
 
 def test_assistant_slash_scenario_is_acceptance_backed_by_profile_inspection():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["assistant"]
+    scenario = manifest["features"]["alias-assistant"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["acceptance_criteria"]
@@ -2450,22 +2190,17 @@ def test_assistant_slash_scenario_is_acceptance_backed_by_profile_inspection():
     status_turn = scenario["turns"][0]
     assert status_turn["send"] == "/assistant"
     for expected in [
-        "assistant:",
-        "active_profile:",
-        "model:",
-        "provider:",
-        "session_id:",
+        "agents:",
         "project_agents_dir:",
         "user_agents_dir:",
-        "related_commands: /agents, /model, /session, /skills",
     ]:
         assert expected in status_turn["expect_all"]
     assert scenario["turns"][1] == {
         "send": "/assistant list",
         "expect_all": [
-            "assistant_profiles:",
-            "reviewer [projectSettings] model=sonnet",
-            "general-purpose [built-in]",
+            "agents:",
+            "reviewer",
+            "general-purpose",
         ],
     }
     assert scenario["turns"][2] == {
@@ -2477,14 +2212,15 @@ def test_assistant_slash_scenario_is_acceptance_backed_by_profile_inspection():
             "permission_mode: plan",
         ],
     }
-    assert scenario["turns"][-2] == {
+    assert scenario["turns"][-3] == {
         "send": "/assistant show missing-profile",
-        "expect_all": ["assistant: profile not found missing-profile"],
+        "expect_all": ["agents: not found missing-profile"],
     }
-    assert scenario["turns"][-1] == {
+    assert scenario["turns"][-2] == {
         "send": "/assistant nope",
-        "expect_all": ["Usage: /assistant [list|show <agent-name>]"],
+        "expect_all": ["Usage: /agents"],
     }
+    assert scenario["turns"][-1] == {"send": "/status", "expect_all": ["Agent", "general-purpose"]}
     assert scenario["post_assertions"] == [
         {
             "file_contains": [
@@ -3750,7 +3486,7 @@ def test_release_notes_scenario_is_acceptance_backed_by_cached_changelog():
 def test_pr_comments_scenarios_are_acceptance_backed_by_fake_gh_fixture():
     manifest = _load_manifest(DEFAULT_MANIFEST)
     canonical = manifest["slash_commands"]["pr-comments"]
-    alias = manifest["slash_commands"]["pr_comments"]
+    alias = manifest["features"]["alias-pr_comments"]
 
     for scenario in (canonical, alias):
         assert scenario["validation_level"] == "acceptance"
@@ -3799,80 +3535,6 @@ def test_pr_comments_scenarios_are_acceptance_backed_by_fake_gh_fixture():
     assert "pr-comments-alias-log-ok" not in alias["turns"][3]["send"]
 
 
-def test_issue_scenario_is_acceptance_backed_by_fake_gh_fixture():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["issue"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {"PATH": "$REPO/bin:$PATH"}
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert "fake_gh_issue.sh" in scenario["turns"][0]["send"]
-    assert "issue-gh-fixture" not in scenario["turns"][0]["send"]
-    assert scenario["turns"][1] == {
-        "send": "/issue",
-        "expect_all": [
-            "Recent issues:",
-            "42",
-            "Fix flaky tmux validation",
-            "43",
-            "Document release checklist",
-        ],
-    }
-    assert scenario["turns"][2] == {
-        "send": "/issue fixture title",
-        "expect_all": [
-            "To create an issue",
-            'Create a GitHub issue titled "fixture title"',
-        ],
-    }
-    assert scenario["turns"][4] == {
-        "send": "/issue",
-        "expect_all": ["No open issues found. Create one with: /issue <title>"],
-    }
-    assert scenario["turns"][6] == {
-        "send": "/issue",
-        "expect_all": ["Failed to fetch issues: gh issue list failed for scenario"],
-    }
-    assert scenario["post_assertions"] == [
-        {"file_contains": ["$HOME/.koder/issue-gh.log", "issue list --limit 10"]}
-    ]
-
-
-def test_subscribe_pr_scenario_is_acceptance_backed_by_fake_gh_fixture():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["subscribe-pr"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {"PATH": "$REPO/bin:$PATH"}
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert "fake_gh_subscribe_pr.sh" in scenario["turns"][0]["send"]
-    assert "subscribe-pr-gh-fixture" not in scenario["turns"][0]["send"]
-    assert scenario["turns"][1] == {
-        "send": "/subscribe-pr",
-        "expect_all": [
-            "Open PRs (subscribe via GitHub notifications):",
-            "17",
-            "Improve tmux validation UX",
-            "18",
-            "Fix docs counter drift",
-            "Use 'gh pr view <number>' for details.",
-        ],
-    }
-    assert scenario["turns"][3] == {
-        "send": "/subscribe-pr",
-        "expect_all": ["No open PRs. PR subscription is managed via GitHub notifications."],
-    }
-    assert scenario["turns"][5] == {
-        "send": "/subscribe-pr",
-        "expect_all": ["Failed to fetch PRs: gh pr list failed for scenario"],
-    }
-    assert scenario["post_assertions"] == [
-        {"file_contains": ["$HOME/.koder/subscribe-pr-gh.log", "pr list --state open --limit 5"]}
-    ]
-
-
 def test_review_scenario_is_acceptance_backed_by_fake_gh_and_provider():
     manifest = _load_manifest(DEFAULT_MANIFEST)
     scenario = manifest["slash_commands"]["review"]
@@ -3885,7 +3547,8 @@ def test_review_scenario_is_acceptance_backed_by_fake_gh_and_provider():
     }
     assert scenario["fake_openai"] == {
         "port": 0,
-        "response": "review-fixture-finding: verify the changed diff path and add regression coverage.",
+        "scenario": "streaming_tool_queue",
+        "response": "review-fixture-finding: verify the changed diff path and add regression coverage.\nKODER_REVIEW_RESULT: findings",
         "log_file": "$HOME/fake-openai-review.log",
         "ready_file": "$HOME/fake-openai-review.ready",
     }
@@ -3895,50 +3558,56 @@ def test_review_scenario_is_acceptance_backed_by_fake_gh_and_provider():
     assert scenario["turns"][1] == {
         "send": "/review",
         "expect_all": [
-            "Code Review (uncommitted changes):",
+            "review-fixture-finding:",
             "review-fixture-finding: verify the changed diff path",
         ],
         "expect_not": ["review-secret-token"],
         "timeout": 30,
     }
-    assert "sample.txt" in scenario["turns"][2]["send"]
-    assert "+changed" in scenario["turns"][2]["send"]
+    assert "assert_review_agent.py" in scenario["turns"][2]["send"]
+    assert '--target "uncommitted changes"' in scenario["turns"][2]["send"]
     assert scenario["turns"][3] == {
         "send": "/review #123",
         "expect_all": [
-            "Code Review (PR #123):",
+            "review-fixture-finding:",
             "review-fixture-finding: verify the changed diff path",
         ],
         "expect_not": ["review-secret-token"],
         "timeout": 30,
     }
-    assert "pr diff 123" in scenario["turns"][4]["send"]
-    assert "pr_review.py" in scenario["turns"][4]["send"]
+    assert "assert_review_agent.py" in scenario["turns"][4]["send"]
+    assert '--target "PR #123"' in scenario["turns"][4]["send"]
     assert scenario["turns"][6] == {
         "send": "/review",
-        "expect_all": [
-            "No changes to review. Make some changes or specify a PR number: /review #123"
-        ],
+        "expect_all": ["No changes to review (uncommitted changes)."],
     }
     assert scenario["turns"][7] == {
         "send": "/review #0",
-        "expect_all": ["Failed to fetch PR #0: gh pr diff failed for scenario"],
+        "expect_all": [
+            "Review unavailable: Could not inspect PR #0: gh pr diff failed for scenario"
+        ],
     }
     assert scenario["post_assertions"] == [
         {"file_contains": ["$HOME/.koder/review-gh.log", ["pr diff 123", "pr diff 0"]]},
         {
             "file_contains": [
                 "$HOME/fake-openai-review.log",
-                ["/v1/chat/completions", "uncommitted changes", "PR #123", "pr_review.py"],
+                ["/v1/responses", "uncommitted changes", "PR #123", "pr_review.py"],
             ]
         },
         {"file_not_contains": ["$HOME/fake-openai-review.log", "review-secret-token"]},
+        {
+            "file_contains": [
+                "$HOME/fake-openai-review.log",
+                ['"type": "function_call_output"', "read_file"],
+            ]
+        },
     ]
 
 
 def test_security_review_scenario_is_acceptance_backed_by_fake_provider_and_clean_edge():
     manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["security-review"]
+    scenario = manifest["features"]["alias-security-review"]
 
     assert scenario["validation_level"] == "acceptance"
     assert scenario["env"] == {
@@ -3947,7 +3616,8 @@ def test_security_review_scenario_is_acceptance_backed_by_fake_provider_and_clea
     }
     assert scenario["fake_openai"] == {
         "port": 0,
-        "response": "# Security Review\n\nNo high-confidence security findings.",
+        "scenario": "streaming_tool_queue",
+        "response": "# Security Review\n\nNo high-confidence security findings.\nKODER_REVIEW_RESULT: clean",
         "log_file": "$HOME/fake-openai-security-review.log",
         "ready_file": "$HOME/fake-openai-security-review.ready",
     }
@@ -3959,29 +3629,34 @@ def test_security_review_scenario_is_acceptance_backed_by_fake_provider_and_clea
         "expect_not": ["security-review-secret-token"],
         "timeout": 30,
     }
-    assert "You are a senior security engineer" in scenario["turns"][1]["send"]
-    assert "BASE RANGE: HEAD" in scenario["turns"][1]["send"]
-    assert "sample.txt" in scenario["turns"][1]["send"]
-    assert "+changed" in scenario["turns"][1]["send"]
+    assert "assert_review_agent.py" in scenario["turns"][1]["send"]
+    assert '--target "uncommitted changes" --mode security' in scenario["turns"][1]["send"]
     assert scenario["turns"][3] == {
         "send": "/security-review",
-        "expect_all": ["security-review: no pending changes to review."],
+        "expect_all": ["No changes to review (uncommitted changes)."],
     }
     assert scenario["turns"][4] == {
         "send": "/status",
         "expect_regex": ["(?m)^Status\\s*$", "(?m)^\\s*Commands\\s+\\d+\\s*$"],
+        "expect_all": [],
     }
     assert scenario["post_assertions"] == [
         {
             "file_contains": [
                 "$HOME/fake-openai-security-review.log",
-                ["/v1/chat/completions", "senior security engineer", "DIFF CONTENT", "sample.txt"],
+                ["/v1/responses", "Do a focused security review", "review_diff", "sample.txt"],
             ]
         },
         {
             "file_not_contains": [
                 "$HOME/fake-openai-security-review.log",
                 "security-review-secret-token",
+            ]
+        },
+        {
+            "file_contains": [
+                "$HOME/fake-openai-security-review.log",
+                ['"type": "function_call_output"', "read_file"],
             ]
         },
     ]
@@ -4038,132 +3713,6 @@ def test_advisor_scenario_is_acceptance_backed_by_fake_provider_and_no_context_e
             ]
         },
         {"file_not_contains": ["$HOME/fake-openai-advisor.log", "advisor-secret-token"]},
-    ]
-
-
-def test_autofix_pr_scenario_is_acceptance_backed_by_fake_gh_fixture():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["autofix-pr"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["env"] == {"PATH": "$REPO/bin:$PATH"}
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert "fake_gh_autofix_pr.sh" in scenario["turns"][0]["send"]
-    assert "autofix-pr-gh-fixture" not in scenario["turns"][0]["send"]
-    assert scenario["turns"][1] == {
-        "send": "/autofix-pr",
-        "expect_all": [
-            "Usage: /autofix-pr #<PR-number>",
-            "Inspects the PR diff size and tells you how to request an automated fix.",
-        ],
-    }
-    assert scenario["turns"][2] == {
-        "send": "/autofix-pr #123",
-        "expect_all": ["PR #123: 5 diff lines", "review and fix PR #123"],
-    }
-    assert scenario["turns"][4] == {
-        "send": "/autofix-pr #456",
-        "expect_all": ["PR #456 has no changes."],
-    }
-    assert scenario["turns"][6] == {
-        "send": "/autofix-pr #0",
-        "expect_all": ["Failed to fetch PR #0: gh pr diff failed for scenario"],
-    }
-    assert scenario["post_assertions"] == [
-        {
-            "file_contains": [
-                "$HOME/.koder/autofix-pr-gh.log",
-                ["pr diff 123", "pr diff 456", "pr diff 0"],
-            ]
-        },
-        {"path_not_exists": "$REPO/autofix-pr-output.patch"},
-    ]
-
-
-def test_oauth_refresh_scenario_is_acceptance_backed_by_seeded_tokens():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["oauth-refresh"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert scenario["turns"][0] == {
-        "send": "/oauth-refresh",
-        "expect_all": [
-            "oauth_refresh:",
-            "providers: none",
-            "login_command: koder auth login <provider>",
-        ],
-    }
-    seed_turn = scenario["turns"][1]
-    assert "google@example.invalid" in seed_turn["send"]
-    assert "claude@example.invalid" in seed_turn["send"]
-    assert "oauth-refresh-token-fixture" not in seed_turn["send"]
-    assert scenario["turns"][2] == {
-        "send": "/oauth-refresh",
-        "expect_all": [
-            "oauth_refresh:",
-            "providers:",
-            "- claude: expired",
-            "email: claude@example.invalid",
-            "expires_at: 1",
-            "- google: valid",
-            "email: google@example.invalid",
-            "expires_at: 4102444800000",
-            "refresh_command: koder auth login <provider>",
-        ],
-    }
-    assert scenario["turns"][3] == {
-        "send": "/oauth-refresh now",
-        "expect_all": ["Usage: /oauth-refresh"],
-    }
-    assert scenario["post_assertions"] == [
-        {"file_contains": ["$HOME/.koder/tokens/google.json", "google@example.invalid"]},
-        {"file_contains": ["$HOME/.koder/tokens/claude.json", "claude@example.invalid"]},
-        {"file_contains": ["$HOME/.koder/tokens/chatgpt.json", "{not json"]},
-    ]
-
-
-def test_commit_push_pr_scenario_is_acceptance_backed_by_git_readiness_state():
-    manifest = _load_manifest(DEFAULT_MANIFEST)
-    scenario = manifest["slash_commands"]["commit-push-pr"]
-
-    assert scenario["validation_level"] == "acceptance"
-    assert scenario["acceptance_criteria"]
-    assert scenario["acceptance_artifacts"]
-    assert "commit-push-pr-fixture" not in scenario["turns"][0]["send"]
-    assert "commit-push-pr-baseline" in scenario["turns"][0]["expect_all"]
-    assert scenario["turns"][1] == {
-        "send": "/commit-push-pr",
-        "expect_all": [
-            "branch:",
-            "remote: No git remote configured.",
-            "status:",
-            "M sample.txt",
-            "A  publish-ready.txt",
-            "staged_diff:",
-            "publish-ready.txt",
-            "unstaged_diff:",
-            "sample.txt",
-        ],
-    }
-    assert scenario["turns"][3] == {
-        "send": "/commit-push-pr",
-        "expect_all": [
-            "branch:",
-            "remote: No git remote configured.",
-            "status:",
-            "Clean working tree.",
-            "staged_diff:",
-            "No staged diff.",
-            "unstaged_diff:",
-            "No working tree diff.",
-        ],
-    }
-    assert scenario["post_assertions"] == [
-        {"file_contains": ["$REPO/.git/COMMIT_EDITMSG", "commit-push-pr-clean"]},
-        {"path_not_exists": "$REPO/.git/refs/remotes/origin"},
     ]
 
 
@@ -4233,7 +3782,7 @@ def test_rewind_scenario_is_acceptance_backed_by_prompt_restore_and_db_trim():
     ]
 
 
-def test_manual_skill_scenario_is_acceptance_backed_by_no_model_error():
+def test_manual_skill_scenario_is_acceptance_backed_by_explicit_model_execution():
     manifest = _load_manifest(DEFAULT_MANIFEST)
     scenario = manifest["skills"]["manual-skill-command"]
 
@@ -4242,17 +3791,22 @@ def test_manual_skill_scenario_is_acceptance_backed_by_no_model_error():
     assert scenario["acceptance_artifacts"]
     first_turn = scenario["turns"][0]
     assert first_turn["send"] == "/demo-skill"
-    assert "Use deterministic local output." in first_turn["expect_all"]
-    assert {"thinking...", "AuthenticationError", "Execution error"} <= set(
-        first_turn["expect_not"]
-    )
+    assert "manual-skill-executed" in first_turn["expect_all"]
+    assert {"AuthenticationError", "Execution error"} <= set(first_turn["expect_not"])
+    assert scenario["fake_openai"]["scenario"] == "streaming_tool_queue"
     assert scenario["post_assertions"] == [
         {
             "file_contains": [
                 "$REPO/.koder/skills/demo-skill/SKILL.md",
                 ["disable-model-invocation: true", "Use deterministic local output."],
             ]
-        }
+        },
+        {
+            "file_contains": [
+                "$HOME/fake-openai-manual-skill.log",
+                ["Use deterministic local output.", '"type": "function_call_output"'],
+            ]
+        },
     ]
 
 
@@ -4276,7 +3830,18 @@ def test_project_and_plugin_skill_scenario_is_acceptance_backed_by_lifecycle():
         for turn in scenario["turns"]
     )
     assert scenario["post_assertions"] == [
-        {"file_contains": ["$HOME/.koder/plugins/state.json", ['"demo-plugin"', '"enabled": true']]}
+        {
+            "file_contains": [
+                "$HOME/.koder/plugins/state.json",
+                ['"demo-plugin"', '"enabled": true'],
+            ]
+        },
+        {
+            "file_contains": [
+                "$HOME/fake-openai-plugin-skill.log",
+                ["Plugin skill body.", '"type": "function_call_output"'],
+            ]
+        },
     ]
 
 

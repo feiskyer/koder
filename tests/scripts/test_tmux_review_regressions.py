@@ -134,14 +134,14 @@ def test_mcp_fixture_uses_the_resolved_interpreter_for_project_admission():
     assert "$RUNTIME_PYTHON_RESOLVED -m scenario_server" in scenario["turns"][3]["expect_all"]
 
 
-def test_ultraplan_status_witnesses_are_outside_the_worktree():
-    scenario = _load_manifest(DEFAULT_MANIFEST)["slash_commands"]["ultraplan"]
-    before = scenario["turns"][2]["send"]
-    after = scenario["turns"][5]["send"]
+def test_review_status_witnesses_are_outside_the_worktree():
+    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["review-modes"]
+    before = scenario["turns"][0]["send"]
+    after = scenario["turns"][-1]["send"]
 
-    assert '> "$HOME/ultraplan-status-before.txt"' in before
-    assert '> "$HOME/ultraplan-status-after.txt"' in after
-    assert 'cmp "$HOME/ultraplan-status-before.txt" "$HOME/ultraplan-status-after.txt"' in after
+    assert '> "$HOME/review-status-before.txt"' in before
+    assert '> "$HOME/review-status-after.txt"' in after
+    assert 'cmp "$HOME/review-status-before.txt" "$HOME/review-status-after.txt"' in after
     assert "--untracked-files=no" not in before + after
 
 

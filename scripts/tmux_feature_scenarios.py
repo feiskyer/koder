@@ -557,6 +557,8 @@ def validate_manifest(manifest: dict[str, Any], *, strict_acceptance: bool = Fal
                     "git_query_mutation",
                     "sed_query_mutation",
                     "remember_memory_tool",
+                    "init_project_tool",
+                    "command_policy_tool",
                     "sandbox_shell_tool",
                     "streaming_subagent_tool",
                     "streaming_tool_error",

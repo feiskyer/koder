@@ -91,7 +91,7 @@ Koder starts from the current working directory. Add another workspace root only
 /add-dir /path/to/other/workspace
 ```
 
-Use `/files`, `/context`, and `/ctx_viz` to see what the session has loaded.
+Use `/files`, `/context`, and `/context details` to see what the session has loaded.
 
 An in-process subagent binds its own execution directory without changing the
 parent process's cwd. Its relative file targets and shell/sandbox execution are

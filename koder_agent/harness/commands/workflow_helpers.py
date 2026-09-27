@@ -25,10 +25,6 @@ def diff_stat(*, cwd: str | None = None) -> str:
     return _run_git(["diff", "--stat"], cwd=cwd) or "No working tree diff."
 
 
-def staged_diff_stat(*, cwd: str | None = None) -> str:
-    return _run_git(["diff", "--cached", "--stat"], cwd=cwd) or "No staged diff."
-
-
 def status_short(*, cwd: str | None = None) -> str:
     return _run_git(["status", "--short"], cwd=cwd) or "Clean working tree."
 

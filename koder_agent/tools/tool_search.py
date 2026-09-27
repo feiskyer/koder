@@ -4,21 +4,43 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from .compat import function_tool
 
 # --- Deferred tool registry ---
 
 _deferred_tools: list | None = None
+_search_scope_active: ContextVar[bool] = ContextVar("tool_search_scope_active", default=False)
+_scoped_tools: ContextVar[list | None] = ContextVar("tool_search_scoped_tools", default=None)
 
 
 def _set_deferred_tools(tools: list | None) -> None:
     global _deferred_tools
-    _deferred_tools = tools
+    if _search_scope_active.get():
+        _scoped_tools.set(tools)
+    else:
+        _deferred_tools = tools
 
 
 def _get_deferred_tools() -> list:
+    if _search_scope_active.get():
+        return _scoped_tools.get() or []
     return _deferred_tools or []
+
+
+@contextmanager
+def deferred_tool_scope():
+    """Keep an auxiliary agent's tool index out of the main session's registry."""
+    inherited = _get_deferred_tools()
+    active_token = _search_scope_active.set(True)
+    tools_token = _scoped_tools.set(inherited)
+    try:
+        yield
+    finally:
+        _scoped_tools.reset(tools_token)
+        _search_scope_active.reset(active_token)
 
 
 # --- Scoring ---

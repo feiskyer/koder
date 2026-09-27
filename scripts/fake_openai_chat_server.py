@@ -26,6 +26,8 @@ _TOOL_SCENARIOS = (
     "git_query_mutation",
     "sed_query_mutation",
     "remember_memory_tool",
+    "init_project_tool",
+    "command_policy_tool",
 )
 _RETRY_SCENARIOS = {
     "streaming_tool_retry_429": 429,
@@ -1434,6 +1436,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_response(body)
             return
 
+        if self.path.rstrip("/").endswith("/responses") and self.scenario in {
+            "streaming_tool_queue",
+            "init_project_tool",
+            "command_policy_tool",
+        }:
+            self._handle_command_responses(body)
+            return
+
         if self.scenario in _TOOL_SCENARIOS:
             if not body.get("tools"):
                 self._send_json(self._chat_completion(body, self.response_text))
@@ -1442,7 +1452,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._handle_subagent_tool_scenario(body)
                 return
             if (
-                self.scenario == "remember_memory_tool"
+                self.scenario in {"remember_memory_tool", "init_project_tool"}
                 and _ux_tool_rounds(body.get("messages")) == 1
             ):
                 if body.get("stream"):
@@ -1469,6 +1479,109 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_text_stream(body)
         else:
             self._send_json(self._chat_completion(body, self.response_text))
+
+    @staticmethod
+    def _command_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+        """Project native Responses history onto the small command fixture script."""
+        messages = []
+        for item in body.get("input", []):
+            kind = item.get("type")
+            if kind == "function_call":
+                call = {
+                    "id": item["call_id"],
+                    "type": "function",
+                    "function": {"name": item["name"], "arguments": item["arguments"]},
+                }
+                if messages and messages[-1].get("tool_calls"):
+                    messages[-1]["tool_calls"].append(call)
+                else:
+                    messages.append({"role": "assistant", "tool_calls": [call]})
+            elif kind == "function_call_output":
+                messages.append(
+                    {"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]}
+                )
+            elif "role" in item:
+                messages.append(item)
+        return {**body, "messages": messages}
+
+    def _handle_command_responses(self, body: dict[str, Any]) -> None:
+        chat = self._command_chat_body(body)
+        rounds = _ux_tool_rounds(chat["messages"])
+        if not body.get("tools") or (
+            self._request_has_tool_output(chat)
+            and not (self.scenario == "init_project_tool" and rounds == 1)
+        ):
+            self._send_response(body)
+            return
+        output = []
+        for call in self._tool_call_payloads(chat):
+            function = call["function"]
+            arguments = json.loads(function["arguments"])
+            if function["name"] == "read_file":
+                arguments.setdefault("offset", None)
+                arguments.setdefault("limit", None)
+            output.append(
+                {
+                    "type": "function_call",
+                    "id": "fc_" + call["id"],
+                    "call_id": call["id"],
+                    "name": function["name"],
+                    "arguments": json.dumps(arguments),
+                    "status": "completed",
+                }
+            )
+        response = {
+            "id": "resp_command_tools",
+            "object": "response",
+            "created_at": int(time.time()),
+            "model": body.get("model", "gpt-4.1"),
+            "status": "completed",
+            "output": output,
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "total_tokens": 18,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        }
+        if not body.get("stream"):
+            self._send_json(response)
+            return
+        events = [
+            {
+                "type": "response.created",
+                "response": {**response, "status": "in_progress", "output": []},
+            }
+        ]
+        for index, item in enumerate(output):
+            location = {"output_index": index, "item_id": item["id"]}
+            events.extend(
+                [
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": index,
+                        "item": {**item, "arguments": "", "status": "in_progress"},
+                    },
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        **location,
+                        "delta": item["arguments"],
+                    },
+                    {
+                        "type": "response.function_call_arguments.done",
+                        **location,
+                        "name": item["name"],
+                        "arguments": item["arguments"],
+                    },
+                    {"type": "response.output_item.done", "output_index": index, "item": item},
+                ]
+            )
+        events.append({"type": "response.completed", "response": response})
+        self._send_sse([{**event, "sequence_number": i} for i, event in enumerate(events)])
 
     def _handle_ux_script(self, body: dict[str, Any]) -> None:
         messages = body.get("messages")
@@ -2290,6 +2403,17 @@ class _Handler(BaseHTTPRequestHandler):
             return _approval_calls(self.scenario)
         if self.scenario == "remember_memory_tool":
             return self._remember_tool_calls(body)
+        if self.scenario == "init_project_tool":
+            return self._init_project_tool_calls(body)
+        if self.scenario == "command_policy_tool":
+            return [
+                self._function_tool_call("call_policy_read", "read_file", {"path": "sample.txt"}),
+                self._function_tool_call(
+                    "call_policy_write",
+                    "write_file",
+                    {"path": "policy-must-not-exist.txt", "content": "unauthorized change"},
+                ),
+            ]
         if not self._eight_subagents(body):
             return [self._tool_call_payload(body)]
         return self._eight_tool_call_payloads(self._subagent_child(body))
@@ -2356,6 +2480,49 @@ class _Handler(BaseHTTPRequestHandler):
                 "call_koder_remember_index",
                 "append_file",
                 {"path": index_path, "content": f"- {fact}: {memory_path}\n"},
+            )
+        ]
+
+    @classmethod
+    def _init_project_tool_calls(cls, body: dict[str, Any]) -> list[dict[str, Any]]:
+        """Exercise /init through real reads/writes, preserving the read guide."""
+        messages = body.get("messages") or []
+        if _ux_tool_rounds(messages) == 0:
+            return [
+                cls._function_tool_call("call_init_agents", "read_file", {"path": "AGENTS.md"}),
+                cls._function_tool_call(
+                    "call_init_makefile",
+                    "read_file",
+                    {"path": "Makefile", "offset": 1, "limit": 50},
+                ),
+            ]
+        latest_user = max(
+            (i for i, message in enumerate(messages) if message.get("role") == "user"),
+            default=-1,
+        )
+        results = {
+            message.get("tool_call_id"): str(message.get("content", ""))
+            for message in messages[latest_user + 1 :]
+            if message.get("role") == "tool"
+        }
+        if "test:" not in results.get("call_init_makefile", ""):
+            raise ValueError("init fixture requires a verified Makefile test target")
+        raw = results.get("call_init_agents", "")
+        lines = [
+            match.group(1)
+            for line in raw.splitlines()
+            if (match := re.match(r"^\s*\d+\|(.*)$", line))
+        ]
+        if not lines and not any(marker in raw.lower() for marker in ("not found", "no such file")):
+            raise ValueError("init fixture requires a complete guide read or a missing-file result")
+        content = "\n".join(lines).rstrip() if lines else "# AGENTS.md"
+        if "make test" not in content:
+            content += "\n\n## Commands\n\n- `make test` — verified from Makefile.\n"
+        return [
+            cls._function_tool_call(
+                "call_init_write",
+                "write_file",
+                {"path": "AGENTS.md", "content": content.rstrip() + "\n"},
             )
         ]
 

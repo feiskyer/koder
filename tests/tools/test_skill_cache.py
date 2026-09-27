@@ -170,3 +170,16 @@ async def test_future_invocation_uses_changed_skill_tool_policy(skill_directory)
         await _load()
         assert get_active_restrictions().is_tool_allowed("read_file")
         assert not get_active_restrictions().is_tool_allowed("run_shell")
+
+
+@pytest.mark.asyncio
+async def test_legacy_command_changes_invalidate_shared_skill_cache(skill_directory):
+    command = skill_directory.parent / "commands" / "legacy.md"
+    _write_skill(command, "legacy", "old command")
+    assert "cannot be loaded by the model" in await _load("legacy")
+    assert skills._get_merged_skills()["legacy"].content.strip() == "old command"
+    _write_skill(command, "legacy", "updated command")
+    assert "cannot be loaded by the model" in await _load("legacy")
+    assert skills._get_merged_skills()["legacy"].content.strip() == "updated command"
+    command.unlink()
+    assert "not found" in await _load("legacy")

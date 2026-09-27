@@ -83,13 +83,13 @@ Command families:
 |---|---|
 | Session | `/session`, `/resume`, `/rename`, `/clear`, `/export` |
 | Model and UI | `/model`, `/effort`, `/theme`, `/color`, `/vim`, `/statusline`, `/output-style` |
-| Context | `/files`, `/context`, `/ctx_viz`, `/summary`, `/insights`, `/doctor` |
-| Workflows | `/review`, `/security-review`, `/advisor`, `/brief`, `/branch` |
-| Memory and goals | `/memory`, `/remember`, `/thinkback`, `/thinkback-play`, `/compact`, `/rewind`, `/goal` |
-| Agents and loops | `/agents`, `/fork`, `/peers`, `/tasks`, `/loop`, `/schedule` |
+| Context | `/files`, `/context`, `/context details`, `/usage details`, `/doctor` |
+| Workflows | `/init`, `/review`, `/review --mode security`, `/advisor`, `/brief`, `/branch` |
+| Memory and goals | `/memory`, `/remember`, `/session history`, `/session transcript`, `/compact`, `/rewind`, `/goal` |
+| Agents and loops | `/agents`, `/fork`, `/peers`, `/tasks`, `/loop`, `/loop list` |
 | Extensions | `/skills`, `/plugin`, `/reload-plugins`, `/mcp`, `/channels`, `/magic-docs` |
 | Permissions | `/permissions`, `/sandbox`, `/add-dir` |
-| GitHub | `/pr-comments`, `/release-notes`, `/subscribe-pr`, `/autofix-pr` |
+| GitHub | `/pr-comments`, `/release-notes`; ask Koder to use `gh` for other operations |
 
 See [Command Reference](commands.md) for the complete catalog.
 
@@ -121,11 +121,12 @@ Helpful context commands:
 ```bash
 /files
 /context
-/ctx_viz
+/context details
 /magic-docs
 ```
 
-`/files` shows tracked session files. `/context` and `/ctx_viz` show what Koder is injecting into the active turn.
+`/files` shows tracked session files. `/context` shows context usage;
+`/context details` also shows project context, per-role estimates, and recent transcript lines.
 
 ## Status And Usage
 
@@ -134,7 +135,7 @@ The status line can show model, session, usage, and workspace details. These com
 ```bash
 /status
 /usage
-/cost
+/usage details
 ```
 
 Changing the model updates the status label without clearing accumulated usage.

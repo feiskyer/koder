@@ -84,11 +84,106 @@ async def test_single_fixture_serves_real_client_stream_and_completion(stream, a
     assert not worker.is_alive()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_command_fixture_serves_native_responses_tool_roundtrip(stream):
+    from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+
+    class Handler(_Handler):
+        response_text = "native command tool completed"
+        log_file = None
+        scenario = "streaming_tool_queue"
+
+    server = _ReusableHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        async with AsyncOpenAI(
+            api_key="synthetic-fixture",
+            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            max_retries=0,
+            timeout=5,
+            http_client=DefaultAsyncHttpxClient(trust_env=False),
+        ) as client:
+            inputs = [{"role": "user", "content": "Read sample.txt"}]
+            tools = [{"type": "function", "name": "read_file", "parameters": {"type": "object"}}]
+
+            async def request():
+                result = await client.responses.create(
+                    model="fixture", input=inputs, tools=tools, stream=stream
+                )
+                if stream:
+                    async with result:
+                        events = [event async for event in result]
+                    return events[-1].response
+                return result
+
+            first = await request()
+            call = first.output[0]
+            assert call.type == "function_call" and call.name == "read_file"
+            assert first.usage.input_tokens == 11
+            assert json.loads(call.arguments) == {
+                "path": "sample.txt",
+                "offset": None,
+                "limit": None,
+            }
+            inputs.extend(
+                [
+                    call.model_dump(exclude_none=True),
+                    {
+                        "type": "function_call_output",
+                        "call_id": call.call_id,
+                        "output": "     1|initial",
+                    },
+                ]
+            )
+            completed = await request()
+            assert completed.output_text == Handler.response_text
+            assert completed.usage.output_tokens == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+
+
 def _handler():
     handler = object.__new__(_Handler)
     handler.scenario = "streaming_subagent_tool"
     handler.log_file = None
     return handler
+
+
+def test_init_fixture_reads_manifests_before_writing_and_preserves_human_guide():
+    handler = _handler()
+    handler.scenario = "init_project_tool"
+    body = {"messages": [{"role": "user", "content": "Create or refresh AGENTS.md"}]}
+    reads = handler._tool_call_payloads(body)
+    assert [call["function"]["name"] for call in reads] == ["read_file", "read_file"]
+    body["messages"].extend(
+        [
+            {"role": "assistant", "tool_calls": reads},
+            {
+                "role": "tool",
+                "tool_call_id": "call_init_agents",
+                "content": "     1|# Human guide\n     2|Keep this note.",
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_init_makefile",
+                "content": "     1|test:\n     2|\t@echo verified",
+            },
+        ]
+    )
+    writes = handler._tool_call_payloads(body)
+    assert len(writes) == 1 and writes[0]["function"]["name"] == "write_file"
+    payload = json.loads(writes[0]["function"]["arguments"])
+    assert payload["path"] == "AGENTS.md"
+    assert payload["content"].startswith("# Human guide\nKeep this note.\n")
+    assert "make test" in payload["content"]
+    body["messages"][-1]["content"] = "     1|no verified commands"
+    with pytest.raises(ValueError, match="verified Makefile"):
+        handler._tool_call_payloads(body)
 
 
 def _request(prompt, tool):

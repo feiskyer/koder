@@ -346,26 +346,32 @@ class TestAtomicWritePreservesMode:
 
 
 class TestPromptCommandPositionalArgs:
-    def _cmd(self, body: str):
-        from koder_agent.harness.commands.prompt_commands import PromptCommand
+    def _cmd(self, body: str, tmp_path):
+        from koder_agent.harness.commands.prompt_commands import discover_prompt_commands
 
-        return PromptCommand(name="t", description="d", body=body)
+        directory = tmp_path / ".koder" / "commands"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "t.md").write_text(
+            f"---\nname: t\ndescription: Positional argument regression\n---\n{body}",
+            encoding="utf-8",
+        )
+        return discover_prompt_commands(tmp_path)["t"]
 
-    def test_multi_digit_positional_resolves_correctly(self):
+    def test_multi_digit_positional_resolves_correctly(self, tmp_path):
         args = [f"a{i}" for i in range(12)]  # a0..a11
-        pc = self._cmd("first=$0 tenth=$10 eleventh=$11")
+        pc = self._cmd("first=$0 tenth=$10 eleventh=$11", tmp_path)
         out = pc.render_prompt(args)
         assert "tenth=a10" in out
         assert "eleventh=a11" in out
         assert "first=a0" in out
 
-    def test_bracket_form_multi_digit(self):
+    def test_bracket_form_multi_digit(self, tmp_path):
         args = [f"a{i}" for i in range(12)]
-        pc = self._cmd("val=$ARGUMENTS[10]")
+        pc = self._cmd("val=$ARGUMENTS[10]", tmp_path)
         out = pc.render_prompt(args)
         assert "val=a10" in out
 
-    def test_out_of_range_index_left_literal(self):
-        pc = self._cmd("x=$5")
+    def test_out_of_range_index_left_literal(self, tmp_path):
+        pc = self._cmd("x=$5", tmp_path)
         out = pc.render_prompt(["only-one"])
         assert "$5" in out

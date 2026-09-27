@@ -15,7 +15,7 @@ from koder_agent.harness.diagnostics import (
     redact_doctor_report,
     render_doctor_text,
 )
-from koder_agent.harness.review_flow import run_review
+from koder_agent.harness.review_flow import ReviewArgumentError, review_options, run_review
 from koder_agent.harness.upgrade import detect_upgrade_plan, run_upgrade
 
 
@@ -32,17 +32,21 @@ async def handle_doctor_command(args: argparse.Namespace) -> int:
 async def handle_review_command(args: argparse.Namespace) -> int:
     """Handle `koder review [--base <ref>] [--uncommitted] [#PR]`.
 
-    Returns a non-zero exit code when the review produced findings so it is
-    usable as a CI gate.
+    Exit 0 means clean/no changes, 1 means findings, and 2 means incomplete or
+    failed. An error is never a clean review.
     """
-    target = getattr(args, "target", None)
-    pr = target if target and target.startswith("#") else None
-    base = getattr(args, "base", None)
-    uncommitted = bool(getattr(args, "uncommitted", False))
-
-    text, has_findings = await run_review(pr=pr, base=base, uncommitted=uncommitted)
-    print(text)
-    return 1 if has_findings else 0
+    try:
+        options = review_options(args)
+    except ReviewArgumentError as exc:
+        print(f"review: {exc}")
+        return 2
+    try:
+        result = await run_review(**options)
+    except Exception as exc:
+        print(f"Review failed: {exc}")
+        return 2
+    print(result.text)
+    return result.exit_code
 
 
 def handle_completion_command(args: argparse.Namespace) -> int:

@@ -73,7 +73,7 @@ def test_skills_command_lists_available_skills(tmp_path, monkeypatch):
     result = asyncio.run(_run_skills(handler))
     assert "batch" in result
     assert "debug" in result
-    assert "loop" in result
+    assert "init" in result
     assert "simplify" in result
     assert "demo-skill" in result
     assert "proj-skill" in result
@@ -260,7 +260,7 @@ def test_direct_restricted_skill_cleans_up_after_scheduler_exit(tmp_path, monkey
     assert get_active_restrictions() is None
 
 
-def test_direct_manual_skill_invocation_renders_without_model(tmp_path, monkeypatch):
+def test_direct_manual_skill_invocation_dispatches_only_when_explicit(tmp_path, monkeypatch):
     project_dir = tmp_path / "project-skills" / "manual-check"
     project_dir.mkdir(parents=True)
     (project_dir / "SKILL.md").write_text(
@@ -274,18 +274,21 @@ def test_direct_manual_skill_invocation_renders_without_model(tmp_path, monkeypa
 
     class _Scheduler:
         session = type("Session", (), {"session_id": "skill-session"})()
+        prompts = []
 
         async def handle(
             self, prompt: str, render_output: bool = True, multimodal_input=None
         ) -> str:
-            raise AssertionError("manual skill should not call the model scheduler")
+            self.prompts.append(prompt)
+            return "manual skill executed"
 
     handler = HarnessInteractiveCommandHandler()
     result = asyncio.run(
         handler.handle_slash_input("/manual-check fixture", scheduler=_Scheduler())
     )
 
-    assert result == "Manual fixture"
+    assert result == "manual skill executed"
+    assert _Scheduler.prompts == ["Manual fixture"]
 
 
 def test_remember_skill_is_handled_by_the_model(tmp_path, monkeypatch):

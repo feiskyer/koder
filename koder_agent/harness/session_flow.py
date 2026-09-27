@@ -43,7 +43,6 @@ from koder_agent.utils.terminal_theme import get_adaptive_console
 
 logger = logging.getLogger(__name__)
 console = get_adaptive_console()
-DIRECT_COMMAND_PASSTHROUGHS = {"commit"}
 
 
 class _UnsuccessfulTurnError(RuntimeError):
@@ -1563,13 +1562,6 @@ async def run_harness_session_flow(
     from koder_agent.ui.startup import current_startup_terminal
 
     startup_terminal = current_startup_terminal()
-
-    if first_arg in DIRECT_COMMAND_PASSTHROUGHS and argv == [first_arg]:
-        command_handler = HarnessInteractiveCommandHandler(emit_console=False)
-        result = await command_handler.handle_slash_input(f"/{first_arg}", scheduler=None)
-        if result:
-            sys.stdout.write(result + "\n")
-        return 0
 
     from koder_agent.cli import _build_cli_parser
 

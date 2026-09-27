@@ -109,8 +109,8 @@ def test_tmux_security_review_short_circuits_for_clean_repo(tmp_path):
         _tmux("new-session", "-d", "-s", session, launch)
         _wait_for_prompt(session)
         _send(session, "/security-review")
-        output = _wait_for_output(session, "security-review: no pending changes to review.")
-        assert "security-review: no pending changes to review." in output
+        output = _wait_for_output(session, "No changes to review (uncommitted changes).")
+        assert "No changes to review (uncommitted changes)." in output
     finally:
         subprocess.run(
             ["tmux", "kill-session", "-t", session],

@@ -34,6 +34,7 @@ class CommandRegistry:
     ):
         self._commands = commands or {}
         self._aliases = aliases or {}
+        self._alias_arguments: dict[str, tuple[str, ...]] = {}
 
     @classmethod
     def with_defaults(cls) -> "CommandRegistry":
@@ -54,10 +55,6 @@ class CommandRegistry:
         registry._register_builtins(DIAGNOSTIC_COMMAND_SPECS)
         return registry
 
-    @classmethod
-    def with_all_program_commands(cls) -> "CommandRegistry":
-        return cls.with_all_commands()
-
     def _register_builtins(self, command_specs: dict[str, dict]) -> None:
         for name, metadata in command_specs.items():
             spec = CommandSpec(
@@ -69,11 +66,19 @@ class CommandRegistry:
             self._commands[name] = spec
             for alias in spec.aliases:
                 self._aliases[alias] = name
+                self._alias_arguments[alias] = tuple(
+                    metadata.get("alias_arguments", {}).get(alias, ())
+                )
 
     def list_names(self) -> list[str]:
         return list(self._commands.keys())
 
     def get(self, name: str) -> CommandSpec | None:
-        if name in self._aliases:
-            name = self._aliases[name]
+        name, _ = self.resolve(name, [])
         return self._commands.get(name)
+
+    def resolve(self, name: str, args: list[str]) -> tuple[str, list[str]]:
+        """Resolve one legacy spelling without registering a duplicate handler."""
+        if name in self._commands:
+            return name, args
+        return self._aliases.get(name, name), [*self._alias_arguments.get(name, ()), *args]
