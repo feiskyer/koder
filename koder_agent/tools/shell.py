@@ -404,14 +404,10 @@ def build_sandbox_unavailable_approval(
 async def run_shell(command: str, timeout: int = 120, run_in_background: bool = False) -> str:
     """Execute a shell command with security checks.
 
-    For reading, editing, creating, or searching files, use read_file, edit_file,
-    write_file, glob_search, and grep_search instead of cat, sed, echo redirection,
-    find, or grep: they are easier for the user to review and approve. Talk to the
-    user in your response text rather than through echo.
-
-    Commands cannot read interactive input, so use non-interactive flags (e.g.
-    --yes) instead of prompts or -i. For long-running commands (dev servers,
-    watchers, long builds), set run_in_background=true rather than appending '&';
+    Commands cannot read interactive input; use non-interactive forms for
+    authorized actions. Talk to the user in response text, not echo.
+    For long-running commands (dev servers, watchers, long builds), set
+    run_in_background=true rather than appending '&';
     then monitor with shell_output and stop with shell_kill. Output over about
     30,000 characters is truncated to its head and tail, so filter verbose
     commands (tail, --quiet) to keep the part you need.

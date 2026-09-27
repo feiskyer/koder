@@ -1451,8 +1451,7 @@ def inject_tool_hardening_instruction(
     if existing and isinstance(existing, dict) and "parts" in existing:
         parts = existing.get("parts", [])
         if isinstance(parts, list) and any(
-            isinstance(p, dict) and "CRITICAL TOOL USAGE INSTRUCTIONS" in (p.get("text") or "")
-            for p in parts
+            isinstance(p, dict) and instruction_text in (p.get("text") or "") for p in parts
         ):
             return
 

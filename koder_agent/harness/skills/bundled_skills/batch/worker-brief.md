@@ -24,6 +24,8 @@ table for the user:
 | # | Unit | Status | Evidence |
 |---|------|--------|----------|
 
-Parse each worker's `UNIT:` line; treat a missing or malformed status line as
-FAILED. For a failed unit, read the worker's output and either retry once with
-a corrected brief or fix it yourself. Do not silently drop a unit.
+Use the `UNIT:` line to track results, then inspect the actual changes and
+verification evidence. A status label alone proves nothing; recover missing
+evidence before accepting the unit. For a failed unit, read the output and
+either retry once with a corrected brief or fix it yourself. Do not silently
+drop a unit.

@@ -1,6 +1,6 @@
 ---
 name: run
-description: Launch and drive this project's app (CLI, server, TUI, web frontend, or library) to see it working. Use when asked to run the app, start the server, demo a change live, or check that the app launches.
+description: Launch and exercise the project's app when asked to run, demo, or check its runtime behavior.
 argument_hint: "[what to run or check]"
 ---
 
@@ -18,16 +18,13 @@ Done means you launched the app with an exact command, drove it until it
 produced output a user would see, quoted that output, and stopped every
 background process you started.
 
-## Check for a project skill first
+## Use the project's launch instructions
 
-A project-specific run or dev skill is the repo's tested path: its author
-already hit the obstacles and recorded what worked. `glob_search` for
-`SKILL.md` under `.koder/skills/` and `~/.koder/skills/`, and `grep_search`
-their `description:` lines for launching, running, serving, or driving this
-app. If one matches, `read_file` it and follow it as written, including the
-exact commands, env vars, and workarounds; steps that look optional are often
-the workarounds. If several match and the target does not pick one out, ask the
-user which to run. If none covers running, continue below.
+Use the launch path or project-specific run skill already identified for this
+app. If none is known, look for relevant project instructions or skill
+descriptions, then inspect the manifests below. Preserve documented runtime
+and isolation constraints; load only instructions needed for the requested
+surface. Ask only when competing launch targets would materially change the work.
 
 ## Otherwise, work from the manifests
 

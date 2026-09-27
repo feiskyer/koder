@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: Review the current diff for correctness bugs at a chosen effort level (low, medium, or high). Use when asked to review changes, a branch, a PR, or the working tree for bugs before committing or merging.
+description: Review a diff, branch, PR, or working tree for correctness bugs. Use for bug review, not style cleanup.
 argument_hint: "[low|medium|high]"
 ---
 
@@ -41,8 +41,8 @@ for what changed.
 | Level | Shape | Stance | Cap |
 |---|---|---|---|
 | low | one pass by you, no subagents, no separate verification | precision | 4 |
-| medium | 3-4 parallel finder subagents, dedup, you verify each | balanced | 8 |
-| high | 6+ parallel finder subagents, dedup, verify with CONFIRMED/PLAUSIBLE verdicts | recall | 10 |
+| medium | relevant finder angles, dedup, verify each candidate | balanced | 8 |
+| high | deeper tracing, including relevant security/concurrency angles; CONFIRMED/PLAUSIBLE verdicts | recall | 10 |
 
 **Low.** Read the diff yourself hunk by hunk, without `task_delegate` and
 without full-file reads beyond what a hunk's context needs. Report only bugs
@@ -52,12 +52,11 @@ value can be absent, removed guard, falsy-zero check, missing `await`,
 wrong-variable copy-paste, an error swallowed that should propagate, dead code
 the diff leaves behind.
 
-**Medium and high.** Dispatch the finders in a single `task_delegate` call, one
-task per angle, then verify every surviving candidate yourself. Before
-dispatching, read `${KODER_SKILL_DIR}/code-review/finders.md`: it holds the
-angle briefs to hand each finder, the instructions every finder prompt needs,
-and the verdict rules for high. At medium, every reported finding should be one
-a maintainer would act on, and correctness bugs outrank conventions findings
+**Medium and high.** Read `${KODER_SKILL_DIR}/code-review/finders.md` for the
+relevant angles and verdict rules. Work locally or, when delegation is
+authorized and useful, dispatch independent angles together via task_delegate.
+Verify every surviving candidate yourself. At medium, every reported finding
+should be one a maintainer would act on, and correctness bugs outrank conventions findings
 when the cap forces a cut. At high, catching real bugs matters more than
 avoiding false positives, so a real mechanism with an uncertain trigger is
 reported as PLAUSIBLE rather than dropped.

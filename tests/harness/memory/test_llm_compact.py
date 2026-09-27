@@ -33,9 +33,9 @@ def test_compaction_prompt_has_9_sections():
         assert section in COMPACTION_SUMMARY_PROMPT, f"Missing section: {section}"
 
 
-def test_compaction_prompt_has_analysis_instruction():
-    assert "analysis" in COMPACTION_SUMMARY_PROMPT.lower()
-    assert "summary" in COMPACTION_SUMMARY_PROMPT.lower()
+def test_compaction_prompt_requests_summary_output():
+    assert "Return only a <summary> section" in COMPACTION_SUMMARY_PROMPT
+    assert "</summary>" in COMPACTION_SUMMARY_PROMPT
 
 
 def test_deterministic_compact_still_works():

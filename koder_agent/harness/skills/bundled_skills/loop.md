@@ -1,6 +1,6 @@
 ---
 name: loop
-description: Translate a recurring or scheduled prompt into the /loop runtime command. Use when the user wants a prompt or slash command to run on an interval or cron schedule.
+description: Convert a recurring or scheduled prompt into Koder's /loop command.
 argument_hint: "[interval] <prompt>"
 disable_model_invocation: true
 ---

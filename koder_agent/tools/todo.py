@@ -135,12 +135,9 @@ def _format_todo_list(todos: List[dict], *, title: str = "Current Plan") -> str:
 def todo_write(todos: List[TodoItem]) -> str:
     """Write the todo list, replacing it entirely (an empty list clears it).
 
-    Use it for work with three or more distinct steps or when the user asks for
-    several things at once; skip it for a single simple task or a conversational
-    request. Keep one item in_progress at a time and mark each item completed as
-    soon as it is done, so the user sees accurate progress. An item counts as
-    completed only when it actually works: while tests fail or errors remain,
-    leave it in_progress and add an item for the blocker.
+    Use it when multi-step work benefits from visible progress tracking.
+    Keep statuses current and mark an item completed only when its work is
+    finished; leave unfinished or blocked work visible.
 
     Args:
         todos: Full todo list; each item has content (task text), status

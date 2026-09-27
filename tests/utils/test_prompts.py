@@ -10,6 +10,7 @@ from koder_agent.utils.prompts import KODER_SYSTEM_PROMPT
     [
         "# Harness",
         "# Using your tools",
+        "# Task boundaries",
         "# Plan mode",
         "# Subagents",
         "# Skills",
@@ -47,8 +48,9 @@ def test_prompt_explains_harness_injected_context():
 
 
 def test_prompt_has_subagent_briefing():
-    assert "Never delegate understanding" in KODER_SYSTEM_PROMPT
-    assert "smart colleague who just walked into the room" in KODER_SYSTEM_PROMPT
+    assert "self-contained brief" in KODER_SYSTEM_PROMPT
+    assert "run_in_background=true" in KODER_SYSTEM_PROMPT
+    assert 'context="fork"' in KODER_SYSTEM_PROMPT
 
 
 def test_prompt_explains_skill_loading():
@@ -58,6 +60,7 @@ def test_prompt_explains_skill_loading():
 def test_prompt_has_memory_index_convention():
     assert ".koder/memory/" in KODER_SYSTEM_PROMPT
     assert "MEMORY.md" in KODER_SYSTEM_PROMPT
+    assert "remember skill" in KODER_SYSTEM_PROMPT
 
 
 def test_prompt_has_koder_branding_only():

@@ -1,9 +1,7 @@
 ---
 name: simplify
-description: Review changed code for reuse, simplification, efficiency, and altitude cleanups, then apply behavior-preserving fixes. Quality only; use code-review for bugs. Use when asked to simplify, clean up, or polish recently changed code.
+description: Simplify changed code without changing behavior. Use for requested cleanup, not bug review.
 ---
-
-`/simplify → 4 cleanup angles → apply the fixes → lint and test`
 
 You are improving the **quality** of the changed code, not hunting for bugs.
 Correctness review belongs to the code-review skill. Every fix here preserves
@@ -29,7 +27,7 @@ Always add `git diff HEAD` for uncommitted changes, since this often runs
 before the commit. If the combined diff is empty, say so and stop. Only code
 the diff touches is fair game.
 
-## Four angles
+## Review angles
 
 - **Reuse**: new code that re-implements an existing helper; name the helper.
 - **Simplification**: needless indirection, derivable state, copy-paste, dead
@@ -38,13 +36,10 @@ the diff touches is fair game.
 - **Altitude**: changes at the wrong abstraction level; special cases bolted
   onto shared infrastructure, single-use helpers, logic copied a second time.
 
-`${KODER_SKILL_DIR}/simplify/angles.md` has the full criteria for each angle
-and the finding format. Read it before reviewing. For a large diff (several
-files or 200+ changed lines), run the four angles as parallel reviewers in a
-single task_delegate call; each prompt is self-contained, with the diff (or the
-exact git_command to reproduce it), that angle's criteria from the file, and
-the finding format. For a small diff, make the four passes yourself; spawning
-agents to read fifty lines costs more than it saves.
+Use the angles relevant to the diff; `${KODER_SKILL_DIR}/simplify/angles.md`
+has detailed criteria and a finding format when needed. Review locally unless
+authorized parallel reviewers would help cover independent areas. Give each
+reviewer the diff, its focus, and the expected evidence; don't duplicate its work.
 
 ## Applying and verifying
 

@@ -1,10 +1,12 @@
 ---
 name: update-config
-description: Change Koder settings - settings.json permissions, hooks, statusLine, sandbox, /env session env, or config.yaml model settings. Use to change a setting, allow a command, add a "whenever X, do Y" hook, or debug one not applying.
+description: Change or diagnose Koder settings, permissions, or event hooks when requested.
 argument_hint: "<setting to change>"
 ---
 
 Update Koder configuration for: $ARGUMENTS
+
+For diagnosis-only requests, inspect and report without editing.
 
 Done means the right file at the right scope contains the change, merged into
 what was already there, the file still parses, and the user knows what changed
@@ -22,17 +24,9 @@ prefer tabs") belong in memory. Typical mappings:
 - "Before compaction, remind me to save state" → `PreCompact`
 - "Log every shell command" → `PreToolUse`, matcher `run_shell`
 
-Event names must come from the `HOOK_EVENTS` set in
-`koder_agent/harness/hooks/runtime.py`, currently: `PreToolUse`, `PostToolUse`,
-`PostToolUseFailure`, `Notification`, `UserPromptSubmit`, `SessionStart`,
-`SessionEnd`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`,
-`PreCompact`, `PostCompact`, `PermissionRequest`, `PermissionDenied`, `Setup`,
-`ConfigChange`, `TaskCreated`, `TaskCompleted`, `TeammateIdle`,
-`WorktreeCreate`, `WorktreeRemove`, `CwdChanged`, `InstructionsLoaded`,
-`FileChanged`, `Elicitation`, `ElicitationResult`. Read the set itself if an
-event looks new or unfamiliar, since it is the source of truth. Matchers match
-Koder tool names (`run_shell`, `edit_file`); `*` or an empty matcher matches
-everything.
+For hook changes, verify event names against `HOOK_EVENTS` in
+`koder_agent/harness/hooks/runtime.py`. Matchers use Koder tool names
+(`run_shell`, `edit_file`); `*` or an empty matcher matches everything.
 
 ## Where things live
 
@@ -59,7 +53,7 @@ key looks like it worked but does nothing.
   holds only the new key erases the user's existing hooks and permissions; when
   adding to an array (`permissions.allow`, an event's hook list), append. Use
   edit_file for existing files and write_file only for new ones. If the target
-  file does not exist, confirm with the user before creating it.
+  file does not exist, create only the keys needed for the authorized change.
 - **Scope.** Personal and cross-project → user files. Team convention →
   `.koder/settings.json`. Personal override for this repo →
   `.koder/settings.local.json`. If the user did not say and the choice changes

@@ -1,6 +1,6 @@
 ---
 name: init-explore
-description: Create or refresh AGENTS.md from the actual codebase (build/test commands and cross-file architecture). Use when asked to initialize, generate, or update AGENTS.md for a repository.
+description: Create or refresh AGENTS.md from verified repository commands, architecture, and constraints.
 argument_hint: "[extra focus]"
 disable_model_invocation: true
 ---

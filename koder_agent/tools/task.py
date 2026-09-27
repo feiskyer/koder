@@ -516,15 +516,10 @@ async def task_delegate(tasks: TaskInput) -> str:
 
     Tasks in one call run in parallel, and the call returns only after all of
     them finish. Sub-agents cannot see this conversation, so each prompt must be
-    self-contained: include the file paths, constraints, and the output you
-    expect. Write it from your own understanding of the problem, naming the
-    specific files and the exact question or command, rather than handing over
-    the thinking.
-
-    Delegation costs a full agent run, so use it for explorations likely to need
-    more than three searches or reads, or for independent subtasks; do smaller
-    lookups directly. Treat results as reports to spot-check before building on
-    them, and avoid redoing the delegated work yourself.
+    self-contained: include the goal, file paths, constraints, and expected output.
+    Use agent_tool with run_in_background=true instead when the caller has other
+    work to do while a task runs. Do small directed lookups locally; review the
+    returned work before integrating it.
 
     Args:
         tasks: Task or list of tasks; each has description (short label),

@@ -1,6 +1,6 @@
 ---
 name: debug
-description: Diagnose Koder itself (session, tools, config, providers, MCP servers) from real debug output. Use when Koder misbehaves, a tool call fails unexpectedly, or a provider or MCP error appears.
+description: Diagnose failures in Koder's sessions, tools, configuration, providers, or MCP connections.
 argument_hint: "[issue description]"
 disable_model_invocation: true
 ---
@@ -19,19 +19,16 @@ This skill covers Koder: its session, tools, configuration, providers, and MCP s
 problem turns out to be in the user's own application, say so and debug it the normal way,
 from that app's logs and tests.
 
-## Debug logging only covers what happens after it is enabled
+## Gather available evidence before requesting a restart
 
-Koder logs at FATAL level unless it was started with `koder --debug`, and nothing from before
-that point is recoverable. So:
+Start with the reported error, recent `/debug-tool-call` records, and relevant
+read-only diagnostics below. These may establish the cause without a restart.
 
-- Session not started with `--debug`: there is no trace of the failure. Tell the user, ask them
-  to restart with `koder --debug` (plus `--resume` to keep this session's history), reproduce
-  the issue, and come back. Don't reconstruct a trace from memory.
-- Session started with `--debug`: diagnostics stream to the terminal. Ask the user to reproduce
-  now and read the fresh output rather than whatever was on screen before.
-
-Evidence from a real reproduction comes before any proposed fix. Guessing from "what usually
-breaks" tends to send the user down the wrong path.
+Verbose logs cover only events after `koder --debug` is enabled. If those logs
+are needed, ask the user to restart with `koder --debug --resume` and reproduce;
+if debug is already enabled, inspect fresh output. Do not invent a missing trace.
+Keep hypotheses distinct from confirmed causes. Redact secrets; for API keys,
+inspect presence and configuration source, not the value.
 
 ## Where to look
 

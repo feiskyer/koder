@@ -1,6 +1,6 @@
 ---
 name: fewer-permission-prompts
-description: Mine session history for frequent read-only run_shell commands and propose a prioritized permissions.allow list for .koder/settings.json. Use when asked to reduce permission prompts or tune the permission allowlist.
+description: Propose narrow, read-only shell allow rules when asked to reduce Koder permission prompts.
 ---
 
 Reduce approval prompts by allowlisting the read-only commands the user runs
@@ -14,7 +14,7 @@ was added, what was already present, and what you skipped and why.
 ## Rule format
 
 `tool_name(content)`, e.g. `run_shell(git status *)` or an exact
-`run_shell(uv run pytest --collect-only)`. A trailing ` *` (with the space)
+`run_shell(git diff --stat)`. A trailing ` *` (with the space)
 matches both the bare command and any arguments.
 
 ## Finding candidates
@@ -28,11 +28,17 @@ and wrapped commands.
 Keep only pure-inspection commands: `git status`, `git log`, `git diff`,
 `git show`, `git branch`, `ls`, `rg`, `grep`, `find`, `wc`, `which`, `file`,
 `head`, `tail`, `cat`, `stat`, `tree`, `du`, `df`, `ps`, `npm ls`,
-`uv run pytest --collect-only`, and similar. Anything that writes, deletes,
+and similar. Check the original command and flags, not just the normalized
+frequency count: `git branch -D`, `find -exec`, and `rg --pre` are not pure
+inspection. Anything that writes, deletes,
 moves, installs, deploys, or sends network traffic is out (`rm`, `mv`, `curl`,
-`git push`, `npm install`, `pip install`, `docker run`). Test runs execute
-project code, so they are not read-only. When unsure, leave it out: a missing
-rule costs one prompt, a wrong one silently removes a safety check.
+`git push`, `npm install`, `pip install`, `docker run`). Test runs, including
+`pytest --collect-only`, execute project code and are not read-only. When unsure,
+leave it out: a missing rule costs one prompt, a wrong one silently removes a
+safety check.
+
+A safe observed command does not make all its argument variants safe. Use an
+exact rule when extra flags can introduce writes or execution.
 
 ## Never allowlist arbitrary code execution
 

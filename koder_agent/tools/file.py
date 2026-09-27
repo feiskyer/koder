@@ -393,8 +393,7 @@ def read_file(path: str, offset: Optional[int] = None, limit: Optional[int] = No
     display-only, so leave it out of edit_file and write_file arguments. Large
     files are truncated in the middle; use offset and limit to read a specific
     range. Re-reading an unchanged file in full returns a short "unchanged"
-    notice instead of the content. edit_file and write_file report failures, so
-    there is no need to re-read a file just to verify an edit.
+    notice instead of the content.
 
     Args:
         path: Path to the file to read (absolute or relative to cwd)
@@ -539,10 +538,9 @@ def _generate_diff_output(
 def write_file(path: str, content: str) -> str:
     """Write content to a file, replacing any existing content.
 
-    Use this for new files or full rewrites. For small changes to an existing
-    file, make targeted edit_file calls instead: the result is the same and it
-    costs far fewer output tokens. Overwriting an existing file is rejected
-    unless you have read it with read_file first and it has not changed since.
+    Use this for new files or full rewrites; use edit_file for targeted changes.
+    Overwriting an existing file is rejected unless you have read it with
+    read_file first and it has not changed since.
     Leave out read_file's 'LINE_NUMBER|' prefixes.
 
     Args:
@@ -789,9 +787,8 @@ def edit_file(
 ) -> str:
     """Edit a file using exact string replacement or a unified diff.
 
-    The file must have been read in full with read_file first (a partial or stale
-    read is rejected). Prefer targeted edits over rewriting the whole file with
-    write_file; small changes then cost far fewer output tokens.
+    Existing content must have been read in full with read_file first; a partial
+    or stale read is rejected.
 
     String replacement (preferred): old_string must match the file exactly,
     including indentation (curly vs. straight quotes are tolerated), and must be
@@ -802,9 +799,6 @@ def edit_file(
 
     Unified diff: pass diff instead, for changes that string replacement handles
     poorly.
-
-    A successful result means the edit was applied; failures return an error
-    explaining why.
 
     Args:
         path: Path to the file to edit

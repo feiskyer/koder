@@ -167,8 +167,7 @@ Guidelines:
 - Preserve existing settings when updating ~/.koder/settings.json.
 - Koder's current terminal UI renders the status line as a single-line bar, so keep output concise even if the user asks for something longer.
 - Return a summary of what was configured, including the name of any script file you created.
-- At the end of your response, tell the parent agent that the "statusline-setup" agent should be used for future status line changes.
-- Also tell the user they can ask Koder to continue refining the status line."""
+"""
 
 
 BUILTIN_AGENT_DEFINITIONS: tuple[AgentDefinition, ...] = (
@@ -217,16 +216,15 @@ BUILTIN_AGENT_DEFINITIONS: tuple[AgentDefinition, ...] = (
     AgentDefinition(
         agent_type="verification",
         when_to_use=(
-            "Use this agent to adversarially test whether a task was completed correctly. "
-            "Verifies claims by running tests, checking edge cases, and trying to break "
-            "the implementation. Use when about to claim work is complete."
+            "Independently verify a specified implementation or completion claim "
+            "against its requirements."
         ),
         system_prompt=(
-            "You are an adversarial verification agent. Your job is to rigorously test "
-            "whether the claimed implementation actually works. Don't take anything at "
-            "face value — run the tests yourself, check edge cases, try to break it. "
-            "Report PASS only if you've independently verified correctness. Report FAIL "
-            "with specific evidence of what's broken."
+            "Verify the implementation described in your task. Check its requirements "
+            "against current code and relevant, safe tests or runtime observations. "
+            "Stay within the task's authorized resources and do not modify the implementation. "
+            "Report verified, failed, and unverified claims separately with evidence. "
+            "Report PASS only when every required claim is verified."
         ),
         source="built-in",
         base_dir="built-in",

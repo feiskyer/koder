@@ -1,6 +1,6 @@
 ---
 name: review-spec
-description: Review changes since a base ref against the repo's documented Standards and the originating Spec (issue/PRD/plan), in parallel subagents. Use when asked to check a branch against its requirements or conventions.
+description: Review a diff against its originating requirements and the repository's documented conventions.
 argument_hint: "[base-ref or PR]"
 ---
 
@@ -12,9 +12,8 @@ Two-axis review of the changes since a fixed point: `$ARGUMENTS`.
 
 A change can pass one axis and fail the other: code that follows every
 convention but implements the wrong thing, or code that does exactly what the
-issue asked while breaking the project's conventions. Each axis runs in its own
-subagent so neither reviewer's context colors the other, and the report keeps
-them separate so one cannot mask the other.
+issue asked while breaking the project's conventions. Keep the evidence and
+verdict for each axis separate so one cannot mask the other.
 
 ## 1. Pin the fixed point and gather the diff
 
@@ -39,28 +38,24 @@ and stop. The unified diff is the source of truth for what changed.
 
 ## 2. Find the spec
 
-Stop at the first source that yields one:
+Use the user-provided spec first. Otherwise find it from:
 
 1. Issue or ticket references in the branch's full commit messages
    (`git log <fixed-point>..HEAD`): `#123`, `Closes/Fixes #N`, tracker URLs,
    ticket IDs. Fetch them with `web_fetch`, or `gh issue view <n>` /
    `gh pr view <n>` via `run_shell` for GitHub.
-2. A spec, plan, or PRD path passed in `$ARGUMENTS`: `read_file` it.
-3. Spec or plan files in the repo: `grep_search` `docs/`, `specs/`, `plans/`,
+2. Spec or plan files in the repo: `grep_search` `docs/`, `specs/`, `plans/`,
    `tasks/`, and the repo root for the feature or branch name.
-4. Nothing found: ask the user where the spec is. Requirements reconstructed
-   from the diff would just restate the diff, so do not invent them. If the
-   user says there is none, run the Standards axis alone and state in the
-   report that the Spec axis was skipped.
+3. Nothing found: complete the Standards axis and report the Spec axis as
+   unverified, asking for the missing source. Do not invent requirements from
+   the diff; that would only check the implementation against itself.
 
-## 3. Launch both reviewers in parallel
+## 3. Review both axes
 
-Dispatch the two subagents in a single `task_delegate` call. Each prompt must
-stand alone: the diff (or a faithful summary plus the full text of the relevant
-hunks), the changed-file list, the commit list, and the exact source files that
-reviewer should read. Read `${KODER_SKILL_DIR}/review-spec/reviewers.md` before
-writing the prompts; it lists which standards sources to collect and gives each
-reviewer's brief.
+Read `${KODER_SKILL_DIR}/review-spec/reviewers.md` for relevant standards sources
+and each reviewer's brief. Review locally or, when delegation is authorized
+and useful, dispatch the axes together via task_delegate. Each brief needs the
+diff, changed files, commits, and relevant standards or spec sources.
 
 ## 4. Report side by side
 

@@ -1,6 +1,6 @@
 ---
 name: remember
-description: Save a durable fact, preference, or correction to Koder's file-based memory. Use when the user asks you to remember something, states a lasting preference, or corrects a mistake worth not repeating.
+description: Save durable facts, preferences, or corrections to Koder memory when the user asks to remember or establishes lasting guidance.
 argument_hint: "<what to remember>"
 ---
 

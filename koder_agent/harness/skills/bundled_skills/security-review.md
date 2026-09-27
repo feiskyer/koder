@@ -1,6 +1,6 @@
 ---
 name: security-review
-description: Security review of the pending branch changes, reporting only high-confidence exploitable vulnerabilities the diff introduces. Use when asked for a security review or vulnerability check before merging.
+description: Review changed code for newly introduced, high-confidence exploitable vulnerabilities.
 argument_hint: "[optional focus area]"
 ---
 

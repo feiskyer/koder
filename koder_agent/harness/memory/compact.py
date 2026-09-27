@@ -330,9 +330,7 @@ def compact_messages(
 
 COMPACTION_SUMMARY_PROMPT = """You are summarizing a conversation between a user and an AI coding assistant. The summary replaces the transcript, and the work will continue from it in a new context window, so include everything needed to carry on without redoing work or asking the user to repeat constraints or context.
 
-First, write an <analysis> section where you work out what matters. It is stripped from the final output.
-
-Then write a <summary> section with these 9 numbered sections. Use the analysis and summary tags only as section delimiters; do not nest or repeat them inside a section, and escape them when quoting examples.
+Return only a <summary> section, ending with </summary>, with these 9 numbered sections. Do not nest or repeat summary tags inside a section; escape them when quoting examples.
 
 1. **Primary Request and Intent**: What the user is trying to achieve, including every explicit requirement.
 
@@ -354,7 +352,7 @@ Then write a <summary> section with these 9 numbered sections. Use the analysis 
 
 Preserve these exactly, even at the cost of length: anything the user asked for, decided, agreed, ruled out, or set as a preference, constraint, or boundary; and details that would be hard to reconstruct, such as names, numbers, paths, commands, exact wording, and links. Keep what the user said close to their own words. The assistant's own explanations and reasoning can be condensed to what they concluded or produced. Keep everything else concise. If a section doesn't apply, write "N/A".
 
-The conversation to summarize is below. Produce your <analysis> followed by <summary>."""
+The conversation to summarize is below."""
 
 
 def _strip_images_from_message(msg: dict) -> dict:

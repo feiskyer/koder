@@ -7,7 +7,8 @@ to 6 candidates, each with `file`, `line`, a one-line `summary`, and a concrete
 
 ## Angles
 
-Medium uses A-D (3-4 finders). High uses at least 6: A-F.
+Choose the relevant angles from A-D for medium effort. At high effort, also
+consider E-F where the diff reaches security or concurrent/stateful behavior.
 
 - **A — line-by-line diff scan.** Read every hunk line by line, then
   `read_file` the enclosing function for each hunk; bugs on unchanged lines of

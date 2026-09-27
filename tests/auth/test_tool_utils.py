@@ -2,7 +2,10 @@
 
 import json
 
+import pytest
+
 from koder_agent.auth.tool_utils import (
+    CLAUDE_TOOL_SYSTEM_INSTRUCTION,
     apply_tool_pairing_fixes,
     # Tool ID management
     assign_tool_call_ids,
@@ -20,8 +23,31 @@ from koder_agent.auth.tool_utils import (
     extract_tool_calls_from_codex_response,
     # Tool call extraction
     extract_tool_calls_from_gemini_response,
+    inject_tool_hardening_instruction,
     match_tool_response_ids,
 )
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [CLAUDE_TOOL_SYSTEM_INSTRUCTION, "Use the supplied tool schema."],
+    ids=["default", "custom"],
+)
+@pytest.mark.parametrize(
+    "vendor_prefix", ["", "Vendor routing prefix\n\n"], ids=["plain", "vendor-prefixed"]
+)
+def test_tool_hardening_is_idempotent(instruction, vendor_prefix):
+    payload = {"systemInstruction": "Project instructions"}
+    inject_tool_hardening_instruction(payload, instruction)
+    parts = payload["systemInstruction"]["parts"]
+    parts[0]["text"] = vendor_prefix + parts[0]["text"]
+    expected = json.loads(json.dumps(payload))
+
+    inject_tool_hardening_instruction(payload, instruction)
+
+    assert payload == expected
+    assert parts[-1] == {"text": "Project instructions"}
+    assert sum(instruction in part["text"] for part in parts) == 1
 
 
 class TestCleanJsonSchemaForAntigravity:

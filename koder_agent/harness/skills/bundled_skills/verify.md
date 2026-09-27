@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Verify that a code change does what it claims by running the app and observing real behavior. Use when asked to verify a change, confirm a fix works, or manually test local changes before pushing.
+description: Verify a change through the running app when runtime or manual acceptance is requested.
 argument_hint: "[what to verify]"
 ---
 
@@ -9,11 +9,10 @@ Verify the change described by: $ARGUMENTS (if empty, verify the pending changes
 Verification here means runtime observation: run the application, drive it to the point where
 the changed code executes, and capture what it outputs. That captured output is the evidence.
 
-Two things look like verification but are not, so skip them:
+Distinguish runtime evidence from other useful checks:
 
-- Test suites and typecheckers. They show that CI can run, not that the change works, and they
-  are not a warm-up or a follow-up regression sweep for this task either. Spend the time
-  running the app.
+- Tests and typecheckers can complement this work, and required repository checks
+  still apply, but they do not replace observing the changed runtime path.
 - Importing an internal function and printing its return value. That is a unit test written
   on the spot; the app never ran. Whatever calls that code ends at a CLI, a server endpoint, or
   a UI, and that is where to observe.

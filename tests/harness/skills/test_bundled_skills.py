@@ -1,5 +1,7 @@
 """Tests for bundled skills completeness."""
 
+import re
+
 from koder_agent.harness.hooks.runtime import HOOK_EVENTS
 from koder_agent.harness.skills.bundled import (
     BUNDLED_SKILLS_DIR,
@@ -70,10 +72,10 @@ def test_update_config_skill_points_to_runtime_hook_events():
     content = skills["update-config"].content
 
     assert "HOOK_EVENTS" in content
-    assert "Hook events include:" not in content
-    for event_name in ["ConfigChange", "CwdChanged", "InstructionsLoaded", "FileChanged"]:
-        assert event_name in HOOK_EVENTS
-        assert event_name in content
+    assert "koder_agent/harness/hooks/runtime.py" in content
+    example_events = set(re.findall(r"`([A-Z][a-zA-Z]+)`", content))
+    assert example_events
+    assert example_events <= set(HOOK_EVENTS)
 
 
 def test_loop_skill_delegates_to_runtime_command():

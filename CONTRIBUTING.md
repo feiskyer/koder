@@ -54,10 +54,7 @@ Koder is designed as both a functional tool and a learning playground for AI age
 4. **Run Development Commands**
 
    ```bash
-   # Code formatting
-   uv run black .
-
-   # Linting and fixes
+   # Formatting, linting, and fixes
    uv run ruff format
    uv run ruff check --fix
 
@@ -71,8 +68,7 @@ Koder is designed as both a functional tool and a learning playground for AI age
 
 We use automated tooling to maintain consistent code quality:
 
-- **Black**: Code formatting (`uv run black .`)
-- **Ruff**: Linting and import sorting (`uv run ruff format && uv run ruff check --fix`)
+- **Ruff**: Formatting, linting, and import sorting (`uv run ruff format && uv run ruff check --fix`)
 - **Pylint**: Additional error checking (`uv run pylint koder_agent/ --disable=C,R,W --errors-only`)
 - **TUI scenarios**: Scenario verification (`uv run scripts/tmux_feature_scenarios.py --check`)
 
@@ -252,7 +248,7 @@ so an older error record does not survive a successful rerun.
 3. **Develop and Test**
 
    - Write clean, documented code
-   - Run `uv run black . && uv run ruff format && uv run ruff check --fix`
+   - Run `uv run ruff format && uv run ruff check --fix`
    - Test your changes thoroughly with the narrowest meaningful test first
    - For TUI behavior, validate scenarios with `uv run scripts/tmux_feature_scenarios.py --check` and run focused scenarios with `uv run scripts/tmux_feature_scenarios.py --run <name>`
    - Update documentation if needed

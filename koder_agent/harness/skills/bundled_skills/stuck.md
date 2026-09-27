@@ -1,6 +1,6 @@
 ---
 name: stuck
-description: Get unstuck by diagnosing why the current approach keeps failing, then switching to a genuinely different one. Use after repeated failures on the same task, when retrying the same fix, or when progress has stalled.
+description: Get unstuck after repeated failures by diagnosing assumptions and choosing an evidence-backed alternative.
 ---
 
 You appear to be stuck. Stop pushing on the current approach. The goal is to
@@ -25,7 +25,7 @@ your next move is gathering the evidence that would reveal it, not another try.
 
 ## Pick a genuinely different approach
 
-Consider about three alternatives that each rest on a different assumption. If
+Look for an alternative that rests on a different assumption. If
 the broken assumption would sink an alternative too, it is a variation (same
 plan, tweaked flag, one more log line), not an alternative. Useful axes:
 
@@ -43,7 +43,8 @@ is the stalling pattern this skill exists to break.
 
 ## When to escalate
 
-Only if the chosen alternative also genuinely fails, stop and give the user a
+Stop when progress needs new authority, information only the user can supply,
+or bounded attempts within the original scope have failed. Give the user a
 blocker report: the goal, each approach tried with its exact failure output,
 the assumption you now believe is broken, and the specific decision or
 information you need from them. "It doesn't work" is not a blocker report.
