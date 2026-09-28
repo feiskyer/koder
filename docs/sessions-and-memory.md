@@ -42,6 +42,18 @@ listing uses the same migration path as cwd, agent and title operations.
 Cancellation before the migration commits rolls it back before the connection
 is released; a later opener can retry without a partially published upgrade.
 
+## First Turn Context
+
+A new session's first request is one user message with separate blocks, in
+order: the project Context (working directory and the `AGENTS.md` files, in
+their usual order), then any recalled memories, framed as untrusted background,
+then your task with its mentions and images. The system prompt is unchanged, and
+a new task or different memories never alter the Context block, so providers can
+reuse the cached prefix. Koder records only the block kinds and digests in
+`koder.db` (`koder_prompt_layouts`); display, titles and memory extraction use
+the task block alone. Sessions created before this layout keep working as
+before. Resumed sessions and bare mode get no Context block.
+
 ## Named Sessions
 
 Use named sessions when you want durable work streams:
@@ -192,6 +204,15 @@ tool-call/result pairs. Unfinished tool calls are included in the summary source
 instead of being replayed without results. Older image payloads become `[image]`
 placeholders in that source, while their accompanying text is retained.
 
+In a session with a structured first turn, the project Context block is pinned:
+compaction keeps it word for word as the first user message, ahead of the
+summary, and never summarizes it or re-reads `AGENTS.md` from disk. If the
+instructions and that block alone exceed the compaction budget, compaction is
+refused and history stays unchanged; shorten the `AGENTS.md` files or start a
+new session. When compaction uses the main model on a route with history
+caching, the summary request continues the session's cached prefix instead of
+resending a flattened copy of the history.
+
 An empty, analysis-only, or malformed summary response leaves the original
 history unchanged. Plain untagged summaries are still supported; tagged output
 must contain one unambiguous final summary. This checks the response structure,
@@ -238,6 +259,14 @@ Memory files are local markdown files. User memory is shared across projects; pr
 ```
 
 `/remember` hands the request to the model, which follows the bundled remember skill: it picks the memory type and scope (project `.koder/memory/` or user `~/.koder/memory/`), updates an existing memory instead of duplicating it, and adds the index entry to `MEMORY.md`. Writing markdown files directly inside those two memory directories does not prompt for approval; the rest of `.koder/` stays protected.
+
+Session notes under `.koder/session-memory/` are extracted in the background
+once a session grows past its local thresholds: the turn finishes and the next
+prompt is accepted without waiting. At most one extraction runs per session, it
+uses the small model (`KODER_SMALL_MODEL` or `model.small_model`, else the main
+model), skips the injected project context and recalled memories of the first
+turn, and is recorded under the `memory_extraction` operation in
+`/usage`. Clearing, switching or exiting waits briefly for it, then cancels it.
 
 `/session history [count]` shows recent prompts and message counts without a
 model request. `/session transcript [count]` replays recent turns; use `/export`

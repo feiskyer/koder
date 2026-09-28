@@ -2,15 +2,27 @@
 
 import asyncio
 import inspect
+import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from agents.usage import Usage
+from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
+from koder_agent.core.usage_collector import MAIN, observe_request
+from koder_agent.core.usage_tracker import UsageTracker
 from koder_agent.harness.memory.auto_compact import AutoCompactManager
 from koder_agent.harness.memory.budget import estimate_messages_tokens
 from koder_agent.harness.memory.compact import CompactionResult
 from koder_agent.harness.memory.extraction import ExtractionResult
 from koder_agent.harness.memory.session_memory import SessionMemoryManager
+from tests.fixtures.prefix_capture import (
+    ROUTES,
+    CaptureServer,
+    SchedulerDriver,
+    prepare_environment,
+)
 
 
 def test_streaming_output_does_not_clear_terminal_scrollback():
@@ -1173,7 +1185,210 @@ class TestCaptureUsageIntegration:
 
             await scheduler._capture_usage(mock_result)
 
-            scheduler._run_session_memory_extraction.assert_called_once_with(11_000, 5)
+            # The flush starts the extraction as the scheduler's background
+            # task instead of awaiting it (design 7.4).
+            extraction = scheduler._session_memory_task
+            assert extraction is not None
+            await extraction
+            scheduler._run_session_memory_extraction.assert_awaited_once_with(11_000, 5)
+
+
+def _reconciling_scheduler():
+    """A scheduler with a fresh tracker; only the provider-reported context sizes a run."""
+    with (
+        patch("koder_agent.core.scheduler.get_all_tools", return_value=[]),
+        patch("koder_agent.core.scheduler.get_display_hooks"),
+        patch("koder_agent.core.scheduler.ApprovalHooks"),
+        patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as mock_session_cls,
+    ):
+        mock_session = AsyncMock()
+        mock_session.session_id = "reconcile"
+        mock_session.db_path = ":memory:"
+        mock_session_cls.return_value = mock_session
+
+        from koder_agent.core.scheduler import AgentScheduler
+
+        scheduler = AgentScheduler(session_id="reconcile")
+    scheduler.usage_tracker = UsageTracker()
+    scheduler._estimate_session_tokens = AsyncMock(return_value=0)
+    scheduler._estimate_static_context_tokens = MagicMock(return_value=0)
+    return scheduler
+
+
+def _observe(input_tokens=None, output_tokens=0, *, cached=0, written=0, error=None):
+    """One native wrapper request committing to the current run, as the real wrapper does."""
+    observation = observe_request(model="gpt-4o", transport_kind="native_responses")
+    if input_tokens is not None:
+        observation.observe_responses_usage(
+            {
+                "input_tokens": input_tokens,
+                "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
+                "output_tokens": output_tokens,
+            }
+        )
+    observation.close(error)
+
+
+def _aggregate(*responses):
+    """The SDK run aggregate of (input, output, cached, written) responses."""
+    usage = Usage()
+    for input_tokens, output_tokens, cached, written in responses:
+        usage.add(
+            Usage(
+                requests=1,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=input_tokens + output_tokens,
+                input_tokens_details=InputTokensDetails(
+                    cached_tokens=cached, cache_write_tokens=written
+                ),
+                output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+            )
+        )
+    return usage
+
+
+def _run_result(usage):
+    return SimpleNamespace(final_output="done", context_wrapper=SimpleNamespace(usage=usage))
+
+
+# A tool call, then the answer: (input, output, cached, written) of each request.
+OBSERVED_RUN = ((120_000, 1_000, 100_000, 0), (121_000, 500, 118_000, 1_000))
+
+
+class TestUsageReconciliation:
+    """A run's SDK aggregate only checks its observed requests (design 5.1)."""
+
+    @staticmethod
+    async def _flush(scheduler, aggregate) -> None:
+        with scheduler.usage_scope(MAIN, agent_run=True):
+            for input_tokens, output_tokens, cached, written in OBSERVED_RUN:
+                _observe(input_tokens, output_tokens, cached=cached, written=written)
+            await scheduler._capture_usage(_run_result(aggregate))
+
+    @pytest.mark.asyncio
+    async def test_an_agreeing_aggregate_leaves_no_diagnostic(self):
+        scheduler = _reconciling_scheduler()
+
+        await self._flush(scheduler, _aggregate(*OBSERVED_RUN))
+
+        assert list(scheduler.usage_mismatches) == []
+        summary = scheduler.usage_tracker.summary()
+        assert (summary.model_request_count, summary.input_total) == (2, 241_000)
+
+    @pytest.mark.asyncio
+    async def test_a_disagreement_is_kept_and_logged_but_never_billed(self, caplog):
+        scheduler = _reconciling_scheduler()
+        # The aggregate lost the cached part of each request's input.
+        aggregate = _aggregate((20_000, 1_000, 100_000, 0), (3_000, 500, 118_000, 1_000))
+
+        with caplog.at_level(logging.DEBUG, logger="koder_agent.core.scheduler"):
+            await self._flush(scheduler, aggregate)
+
+        [mismatch] = scheduler.usage_mismatches
+        assert mismatch.mismatched == ("input_tokens",)
+        assert mismatch.observed == {
+            "input_tokens": 241_000,
+            "cached_tokens": 218_000,
+            "cache_write_tokens": 1_000,
+            "output_tokens": 1_500,
+        }
+        assert mismatch.sdk == {**mismatch.observed, "input_tokens": 23_000}
+        assert "disagrees with the SDK aggregate on input_tokens" in caplog.text
+        # Billed once, from the observed requests only: never the two added together.
+        summary = scheduler.usage_tracker.summary()
+        assert (summary.model_request_count, summary.input_total) == (2, 241_000)
+        assert summary.output_tokens == 1_500
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("extra", ["unreported", "failed"])
+    async def test_unknown_counters_and_unfinished_requests_are_not_compared(self, extra):
+        scheduler = _reconciling_scheduler()
+        with scheduler.usage_scope(MAIN, agent_run=True):
+            _observe(120_000, 1_000, cached=100_000)
+            if extra == "unreported":
+                # Completed without usage, while the SDK kept an estimate for it.
+                _observe()
+                aggregate = _aggregate((120_000, 1_000, 100_000, 0), (5_000, 20, 0, 0))
+            else:
+                # Failed after reporting its input; the SDK never got a response.
+                _observe(50_000, error=RuntimeError("synthetic stream failure"))
+                aggregate = _aggregate((120_000, 1_000, 100_000, 0))
+            await scheduler._capture_usage(_run_result(aggregate))
+
+        assert list(scheduler.usage_mismatches) == []
+        assert scheduler.usage_tracker.summary().model_request_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["incomplete", "failed"])
+    async def test_an_unfinished_response_returned_to_the_sdk_is_compared(self, status):
+        scheduler = _reconciling_scheduler()
+        with scheduler.usage_scope(MAIN, agent_run=True):
+            observation = observe_request(model="gpt-4o", transport_kind="native_responses")
+            observation.observe_responses_usage(
+                {
+                    "input_tokens": 1_000,
+                    "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                    "output_tokens": 50,
+                }
+            )
+            # The native wrapper keeps the status, then hands the response to the SDK.
+            observation.note_response_status({"status": status})
+            observation.close(None)
+            await scheduler._capture_usage(_run_result(_aggregate((1_000, 50, 0, 0))))
+
+        # The SDK counted the response it received, and so does the comparison.
+        assert list(scheduler.usage_mismatches) == []
+        [record] = scheduler.usage_tracker.recent_requests()
+        assert (record["status"], record["response_returned"]) == ("failed", True)
+
+
+@pytest.fixture
+def capture_server():
+    try:
+        server = CaptureServer()
+    except OSError as exc:
+        pytest.skip(f"cannot bind a loopback port: {exc}")
+    with server:
+        yield server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [pytest.param(route, id=name) for name, route in ROUTES.items()])
+# LiteLLM's stream chunk check reads Pydantic's deprecated instance attributes
+# (litellm_core_utils/model_response_utils.py; third-party, can't fix).
+@pytest.mark.filterwarnings(
+    "ignore:Accessing the 'model_(computed_)?fields' attribute on the instance"
+    ":DeprecationWarning:litellm"
+)
+async def test_observed_requests_agree_with_the_sdk_aggregate_on_every_wire(
+    capture_server, tmp_path, monkeypatch, route
+):
+    from koder_agent.core.scheduler import AgentScheduler
+
+    reconciled = []
+    reconcile = AgentScheduler._reconcile_run_usage
+
+    def spy(self, observed, usage):
+        reconciled.append((list(observed), usage))
+        reconcile(self, observed, usage)
+
+    monkeypatch.setattr(AgentScheduler, "_reconcile_run_usage", spy)
+    workspace = prepare_environment(monkeypatch, tmp_path, route, capture_server)
+    driver = SchedulerDriver(capture_server, workspace, f"reconcile-{route.name}")
+    try:
+        await driver.turn("Compare beta with gamma. [[read:beta.txt]] [[read:gamma.txt]]")
+        mismatches = list(driver._state.scheduler.usage_mismatches)
+    finally:
+        await driver.close()
+
+    assert capture_server.errors == []
+    # The tool call and the answer, as both the wrappers and the SDK saw them.
+    [(observed, usage)] = reconciled
+    assert len(observed) == usage.requests == 2
+    assert sum(record.input_total for record in observed) == usage.input_tokens
+    assert sum(record.output_total for record in observed) == usage.output_tokens
+    assert mismatches == []
 
 
 @pytest.mark.asyncio

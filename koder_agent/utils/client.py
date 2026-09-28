@@ -15,13 +15,14 @@ from openai import AsyncOpenAI
 from tenacity import (
     before_sleep_log,
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_random_exponential,
 )
 
 from ..config import get_config, get_config_manager
 from ..core.turn_cancellation import await_with_turn_cancellation
+from ..core.usage_collector import RequestObservation, UsageOwner, observe_completion
 from ..harness.memory.budget import (
     ContextPreflightError,
     estimate_messages_tokens,
@@ -71,6 +72,37 @@ LITELLM_RETRYABLE_ERRORS = (
     getattr(_LITELLM_EXC, "Timeout", Exception),
     getattr(_LITELLM_EXC, "InternalServerError", Exception),
 )
+
+
+def replay_vetoed(error: BaseException) -> bool:
+    """Whether ``error``, or an error it wraps, forbids resending its request.
+
+    A terminal provider failure is marked ``unsafe_to_replay``: the provider
+    already processed, and billed, that response. LiteLLM wraps such an error
+    from a Koder OAuth handler in a retryable type (``MidStreamFallbackError``,
+    ``APIConnectionError``) and keeps the original as ``original_exception``
+    or as the cause or context of the wrapper.
+    """
+    seen: set[int] = set()
+    pending: list[object] = [error]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if getattr(current, "unsafe_to_replay", False):
+            return True
+        pending += [
+            getattr(current, "original_exception", None),
+            current.__cause__,
+            current.__context__,
+        ]
+    return False
+
+
+def _completion_retry_allowed(error: BaseException) -> bool:
+    return isinstance(error, LITELLM_RETRYABLE_ERRORS) and not replay_vetoed(error)
+
 
 # Configure global retry settings for LiteLLM
 # num_retries will be applied to all litellm API calls unless overridden
@@ -231,7 +263,15 @@ def _strip_matching_provider(raw_model: str, provider: str) -> str:
 
 
 def _resolve_model_settings(env: Mapping[str, str | None] | None = None):
-    """Resolve the effective config, provider, and raw model string.
+    """Resolve the effective config, provider, and raw model string."""
+    config = get_config()
+    config_manager = get_config_manager()
+    provider, raw_model, model_from_env = _configured_model(config, env)
+    return config, config_manager, provider, raw_model, model_from_env
+
+
+def _configured_model(config, env: Mapping[str, str | None] | None = None):
+    """Resolve the main model's provider and raw model string from ``config``.
 
     When model comes from KODER_MODEL env var, it may use 'provider/model' format
     (e.g., 'openrouter/x-ai/grok-4.1-fast:free'), so we extract the provider from it.
@@ -241,9 +281,6 @@ def _resolve_model_settings(env: Mapping[str, str | None] | None = None):
     Model names can contain '/' (e.g., 'x-ai/grok-4.1-fast:free') which should not
     be interpreted as a provider prefix.
     """
-    config = get_config()
-    config_manager = get_config_manager()
-
     env_model = _read_environment_value("KODER_MODEL", env)
     model_from_env = env_model is not None
     raw_model = env_model if model_from_env else config.model.name
@@ -261,7 +298,7 @@ def _resolve_model_settings(env: Mapping[str, str | None] | None = None):
         if explicit_provider:
             provider = explicit_provider
 
-    return config, config_manager, provider, raw_model, model_from_env
+    return provider, raw_model, model_from_env
 
 
 def _get_provider_api_key(
@@ -605,6 +642,12 @@ def get_base_url(model_override: Optional[str] = None):
     return _resolve_base_url(config, config_manager, provider)
 
 
+def _configured_base_url(config, config_manager) -> Optional[str]:
+    """The main model's base URL, which ``model.prompt_cache.endpoint_protocol`` describes."""
+    provider, _, _ = _configured_model(config)
+    return _resolve_base_url(config, config_manager, provider)
+
+
 def _get_oauth_extra_headers(provider: str) -> Optional[dict]:
     """Get OAuth-specific headers for a provider.
 
@@ -762,13 +805,6 @@ def get_configured_context_window(
     return get_context_window_size(model, max_context_size=parsed_override)
 
 
-@retry(
-    retry=retry_if_exception_type(LITELLM_RETRYABLE_ERRORS),
-    stop=stop_after_attempt(3),
-    wait=wait_random_exponential(multiplier=1),
-    before_sleep=before_sleep_log(logger, logging.INFO),
-    reraise=True,
-)
 async def llm_completion(
     messages: list,
     model: Optional[str] = None,
@@ -777,12 +813,15 @@ async def llm_completion(
     response_reserve: int | None = None,
     overflow_policy: Literal["error", "truncate"] = "error",
     return_metadata: bool = False,
+    operation_kind: str | None = None,
+    usage_owner: UsageOwner | None = None,
 ) -> str | LLMCompletionResult:
     """
     Make an LLM completion call using the configured provider settings.
 
     This function reuses the same configuration as the main agent, ensuring
     consistent API key and model settings. Includes automatic retry for 429 errors.
+    Requests are never reused, so they write no prompt cache (design 4.3).
 
     Args:
         messages: List of message dicts with 'role' and 'content' keys
@@ -797,10 +836,55 @@ async def llm_completion(
         return_metadata: Return :class:`LLMCompletionResult`. Required when
                          ``overflow_policy="truncate"`` so callers cannot hide
                          partial-input provenance.
+        operation_kind: Usage operation of this call (``title``,
+                        ``memory_retrieval``, ``compaction``, ...). Defaults to
+                        the current usage scope's kind: ``auxiliary`` inside an
+                        agent run.
+        usage_owner: Owner whose tracker records this call. Defaults to the
+                     owner bound when the call starts; without one nothing is
+                     recorded.
 
     Returns:
         The completion response content as string
     """
+    # Resolved now, so a call finishing after a session switch keeps its owner.
+    observation = observe_completion(owner=usage_owner, operation_kind=operation_kind)
+    error = None
+    try:
+        return await _llm_completion_attempts(
+            messages,
+            model,
+            use_small,
+            response_reserve=response_reserve,
+            overflow_policy=overflow_policy,
+            return_metadata=return_metadata,
+            observation=observation,
+        )
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        observation.close(error)
+
+
+@retry(
+    retry=retry_if_exception(_completion_retry_allowed),
+    stop=stop_after_attempt(3),
+    wait=wait_random_exponential(multiplier=1),
+    before_sleep=before_sleep_log(logger, logging.INFO),
+    reraise=True,
+)
+async def _llm_completion_attempts(
+    messages: list,
+    model: Optional[str],
+    use_small: bool,
+    *,
+    response_reserve: int | None,
+    overflow_policy: Literal["error", "truncate"],
+    return_metadata: bool,
+    observation: RequestObservation,
+) -> str | LLMCompletionResult:
+    """Run one attempt of :func:`llm_completion`; retries stay attempts of that call."""
     # If use_small requested and no explicit model override, try small model
     selected_small_model = False
     explicit_model_override = model is not None
@@ -915,6 +999,7 @@ async def llm_completion(
         }
 
     if is_copilot and "codex" in model_lower:
+        # A subscription route, where the one-shot cache policy adds nothing (design 4.2).
         # Import lazily: agentic's package initializer imports this client module.
         from ..agentic.responses_compat import terminal_response_error
 
@@ -936,7 +1021,10 @@ async def llm_completion(
             responses_kwargs["base_url"] = base_url
         if extra_headers:
             responses_kwargs["extra_headers"] = extra_headers
+        observation.set_request(model=model, transport_kind="litellm_responses")
+        observation.begin_attempt()
         response = await await_with_turn_cancellation(litellm.aresponses(**responses_kwargs))
+        observation.observe_responses_usage(_response_field(response, "usage"))
         if failure := terminal_response_error(response):
             raise failure
         text = _extract_responses_text(response)
@@ -944,11 +1032,92 @@ async def llm_completion(
 
     if extra_headers:
         kwargs["extra_headers"] = extra_headers
-    from ..auth.oauth_routing import acompletion
+    from ..auth.oauth_routing import acompletion, is_oauth_model
 
+    oauth = is_oauth_model(model)
+    transport = "oauth" if oauth else "litellm_chat"
+    rendered = _one_shot_chat_request(
+        config,
+        config_manager,
+        messages,
+        model=model,
+        provider=provider,
+        base_url=base_url,
+        transport=transport,
+    )
+    kwargs["messages"] = rendered.messages
+    # LiteLLM sends unknown fields such as prompt_cache_options in the body too.
+    kwargs.update(rendered.body_fields)
+    decision = rendered.decision
+    observation.note_prompt_cache(
+        decision=decision.outcome,
+        reason=decision.reason,
+        requested_mode=decision.requested_mode,
+        effective_mode=decision.effective_mode,
+    )
+    observation.set_request(model=model, transport_kind=transport)
+    observation.begin_attempt()
+    if oauth:
+        # This call's retry loop is the only one that honors a handler's replay
+        # veto: LiteLLM's own retries would resend a refused response first.
+        kwargs["num_retries"] = 0
+        if observation.active:
+            # One observer per provider request; routing hands it to the handler only.
+            kwargs["koder_usage_observer"] = observation.oauth_observer()
     response = await await_with_turn_cancellation(acompletion(**kwargs))
+    observation.observe_chat_usage(_response_field(response, "usage"))
     text = response.choices[0].message.content
     return LLMCompletionResult(text=text, truncation=truncation) if return_metadata else text
+
+
+def _one_shot_chat_request(
+    config,
+    config_manager,
+    messages: list,
+    *,
+    model: str,
+    provider: str,
+    base_url: Optional[str],
+    transport: Literal["litellm_chat", "oauth"],
+):
+    """Apply the one-shot prompt-cache policy to an auxiliary chat request (design 4.3).
+
+    Auxiliary requests are never reused, so they pay for no cache write: GPT-5.6+
+    routes get explicit mode without breakpoints, Anthropic routes no markers,
+    and other routes nothing. Capabilities are those of the model and endpoint
+    this call actually uses. ``model.prompt_cache.endpoint_protocol`` describes
+    the main model's base_url, so it applies only to calls that go there.
+    Messages that already carry cache markers are the caller's and stay as sent.
+    """
+    # Import lazily: agentic's package initializer imports this client module.
+    from ..agentic.prompt_cache import resolve_cache_capabilities, resolve_prompt_cache_settings
+    from ..agentic.prompt_render import render_chat_request
+    from ..agentic.request_context import effective_litellm_endpoint
+
+    settings = resolve_prompt_cache_settings(getattr(config, "model", None))
+    endpoint_protocol = settings.endpoint_protocol
+    if endpoint_protocol != "unknown" and (
+        not base_url or base_url != _configured_base_url(config, config_manager)
+    ):
+        endpoint_protocol = "unknown"
+    caps = resolve_cache_capabilities(
+        transport=transport,
+        model=model,
+        provider=provider,
+        base_url=effective_litellm_endpoint(model, base_url),
+        mode=settings.mode,
+        endpoint_protocol=endpoint_protocol,
+        one_shot=True,
+    )
+    return render_chat_request(
+        messages, None, caps, None, None, None, lane="auxiliary", one_shot=True, side_job_cold=False
+    )
+
+
+def _response_field(response: object, name: str) -> object:
+    if isinstance(response, Mapping):
+        return response.get(name)
+    return getattr(response, name, None)
 
 
 def _extract_responses_text(response: object) -> str:

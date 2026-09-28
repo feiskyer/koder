@@ -1,4 +1,8 @@
-"""ToolSearch — deferred tool discovery via keyword or direct selection."""
+"""ToolSearch — keyword or exact-name search over the tools already registered.
+
+Every registered tool, MCP tools included, is sent to the model in full; no
+schema is deferred. ToolSearch only returns names from that set.
+"""
 
 from __future__ import annotations
 
@@ -92,7 +96,7 @@ def tool_search(query: str, max_results: int = 5) -> str:
 
     Args:
         query: Keywords to match against tool names/descriptions, or
-            "select:name1,name2" to activate specific tools by exact name
+            "select:name1,name2" to look up specific tools by exact name
         max_results: Maximum number of matching tools to return
     """
     tools = _get_deferred_tools()

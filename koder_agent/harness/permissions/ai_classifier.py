@@ -62,6 +62,7 @@ class AiShellClassifier:
 
         Falls back to moderate/deny on any error.
         """
+        from koder_agent.core.usage_collector import CLASSIFIER
         from koder_agent.utils.client import llm_completion
 
         user_content = f"Classify this shell command: {command}"
@@ -73,7 +74,9 @@ class AiShellClassifier:
                 messages=[
                     {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": user_content},
-                ]
+                ],
+                # Recorded for the session in scope, even inside an agent run.
+                operation_kind=CLASSIFIER,
             )
 
             # Strip code fences

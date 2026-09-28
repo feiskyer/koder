@@ -43,6 +43,16 @@ error instead of silently launching without context; a valid empty parent is
 still allowed. The child uses its own Session and closes it on completion,
 failure or cancellation.
 
+A fork of the built-in `general-purpose` profile, without a model, isolation,
+mode or team override and in the parent's working directory, shares the parent's
+cached request prefix when the route caches history: its first request resends
+the parent's latest request as it was sent, under the parent's cache key, then
+adds the task. Such a fork keeps the parent's tool list, but `agent_tool` and
+`task_delegate` are denied when it calls them; forks never spawn sub-agents.
+Other forks, and resumed forks, use their definition's prompt and tools with a
+copy of the parent's conversation in its original order. `task_delegate`
+children always use their own cache key.
+
 Subagents inherit the active model configuration, including model name, base URL, reasoning effort, and OAuth-style provider routing where supported. That keeps background work on the same provider family as the main session unless you intentionally override it.
 
 Model tools and interactive commands share the CLI run's agent service. Named

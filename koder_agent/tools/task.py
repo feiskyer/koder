@@ -12,6 +12,7 @@ from agents import RunConfig, Runner
 from pydantic import BaseModel, Field
 
 from ..core.constants import get_max_turns
+from ..core.usage_collector import SUBAGENT, usage_operation
 from ..harness.config.task_delegate_limits import (
     DEFAULT_TASK_DELEGATE_BATCH_SIZE,
     HARD_MAX_TASK_DELEGATE_BATCH_SIZE,
@@ -30,6 +31,13 @@ from .tool_search import deferred_tool_scope
 TASK_DELEGATE_CHILD_RESULT_MAX_CHARS = 10_000
 TASK_DELEGATE_AGGREGATE_MAX_CHARS = 30_000
 TASK_DELEGATE_DESCRIPTION_MAX_CHARS = 500
+# Fixed so sibling delegates without an agent_type share one cacheable
+# instructions prefix; each task's description leads its first user message.
+TASK_DELEGATE_CHILD_INSTRUCTIONS = """You are a task agent handling the task given in the first user message.
+
+You have access to tools to help complete this task effectively.
+Be concise and focused on the specific task at hand.
+Return your findings or results directly without unnecessary explanation."""
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +272,12 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                 try:
                     try:
                         from ..agentic import create_dev_agent, get_subagent_display_hooks
+                        from ..agentic.prompt_cache import task_delegate_prompt_cache_key
+                        from ..agentic.request_context import (
+                            build_request_context,
+                            forget_prompt_cache_owner,
+                            request_context_scope,
+                        )
                         from ..core.session import EnhancedSQLiteSession
                         from ..harness.agents.definitions import (
                             build_agent_system_prompt,
@@ -320,11 +334,7 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                             instructions_override=(
                                 build_agent_system_prompt(selected_agent, cwd=get_execution_cwd())
                                 if selected_agent is not None
-                                else f"""You are a task agent handling this task: {task.description}
-
-You have access to tools to help complete this task effectively.
-Be concise and focused on the specific task at hand.
-Return your findings or results directly without unnecessary explanation."""
+                                else TASK_DELEGATE_CHILD_INSTRUCTIONS
                             ),
                             model_override=resolve_agent_model(selected_agent),
                             extra_mcp_server_configs=(
@@ -344,6 +354,14 @@ Return your findings or results directly without unnecessary explanation."""
                         delegated_session = EnhancedSQLiteSession(
                             session_id=f"task-{uuid.uuid4().hex}",
                             db_path=":memory:",
+                        )
+                        # Shares no history with the parent: its own session key
+                        # (design 4.4, D2), never the parent's.
+                        prompt_cache = build_request_context(
+                            owner_id=delegated_session.session_id,
+                            model=getattr(delegated_agent, "model", None),
+                            cache_key=task_delegate_prompt_cache_key(delegated_session.session_id),
+                            model_settings=getattr(delegated_agent, "model_settings", None),
                         )
 
                         # Routed to the main session's approval queue only on
@@ -372,13 +390,21 @@ Return your findings or results directly without unnecessary explanation."""
                                 max_turns = selected_agent.max_turns
                             else:
                                 max_turns = get_max_turns()
+                            # Recorded for the parent session's owner as subagent
+                            # requests, outside the parent's own run.
                             with (
                                 agent_session_scope(delegated_session),
                                 skill_run_scope(display_hooks) as run_hooks,
+                                usage_operation(SUBAGENT, agent_run=True),
+                                request_context_scope(prompt_cache),
                             ):
                                 result = await Runner.run(
                                     delegated_agent,
-                                    task.prompt,
+                                    (
+                                        task.prompt
+                                        if selected_agent is not None
+                                        else f"Task: {task.description}\n\n{task.prompt}"
+                                    ),
                                     session=delegated_session,
                                     max_turns=max_turns,
                                     run_config=RunConfig(),
@@ -392,6 +418,7 @@ Return your findings or results directly without unnecessary explanation."""
                             if permission_token is not None:
                                 reset_tool_permission_context(permission_token)
                                 permission_token = None
+                            forget_prompt_cache_owner(delegated_session.session_id)
 
                         outcome = bounded_outcome(result.final_output)
 

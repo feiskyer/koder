@@ -28,9 +28,9 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 from koder_agent.harness.execution_context import get_execution_cwd
@@ -95,10 +95,16 @@ _ALLOW_ALWAYS_RESULTS = frozenset({"always", "allow_always", "always_allow"})
 
 @dataclass
 class ToolPermissionContext:
-    """Active permission context for the current agent run."""
+    """Active permission context for the current agent run.
 
-    permission_service: "PermissionService"
+    ``denied_tools`` maps tool names this scope never runs to the reason the
+    model is told, such as the spawning tools a fork keeps in its schema
+    (prompt cache design 7.3.1). They are denied with or without a service.
+    """
+
+    permission_service: "PermissionService | None"
     approver: Optional[Approver] = None
+    denied_tools: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -148,15 +154,21 @@ def set_tool_permission_context(
     permission_service: "PermissionService | None",
     *,
     approver: Optional[Approver] = None,
+    denied_tools: Mapping[str, str] | None = None,
 ) -> Token:
     """Publish the active permission context; returns a token for :func:`reset`.
 
     Passing ``permission_service=None`` clears enforcement (a no-op context), which
-    is what subagents / tests without a service want.
+    is what subagents / tests without a service want; ``denied_tools`` still
+    apply then.
     """
     ctx = (
-        ToolPermissionContext(permission_service=permission_service, approver=approver)
-        if permission_service is not None
+        ToolPermissionContext(
+            permission_service=permission_service,
+            approver=approver,
+            denied_tools=dict(denied_tools or {}),
+        )
+        if permission_service is not None or denied_tools
         else None
     )
     return _tool_permission_ctx.set(ctx)
@@ -246,6 +258,7 @@ def subagent_permission_scope(
     requester_label: str | None = None,
     requester_id: str = "",
     background: bool = False,
+    denied_tools: Mapping[str, str] | None = None,
 ) -> Token:
     """Set up the permission scope for a subagent run.
 
@@ -254,8 +267,9 @@ def subagent_permission_scope(
     next renderer's host broker) and the caller names the child
     (``requester_label``), the child gets a :class:`RoutingApprover`; otherwise
     (headless, non-TTY, plain ``-p`` stdin prompts: D4) it keeps ``deny_approver``.
-    Returns a token for :func:`reset_tool_permission_context`, which also
-    retires the routing approver's pending requests.
+    ``denied_tools`` are refused inside the child's scope whatever the service
+    decides. Returns a token for :func:`reset_tool_permission_context`, which
+    also retires the routing approver's pending requests.
     """
     import uuid
 
@@ -282,7 +296,7 @@ def subagent_permission_scope(
                 generation=broker.activation_generation,
             ),
         )
-    return set_tool_permission_context(effective, approver=approver)
+    return set_tool_permission_context(effective, approver=approver, denied_tools=denied_tools)
 
 
 def _enforce_approval_when_unattended() -> bool:
@@ -331,9 +345,10 @@ def _dispatch_permission_hooks(event_name: str, tool_name: str, payload: dict) -
 async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[str]:
     """Return a denial message if the call is blocked, else ``None`` to allow.
 
-    No-op (returns ``None``) when the tool is not guarded, when no permission
-    context is active, or when arguments can't be parsed (the tool's own
-    validation will then handle the malformed input).
+    A tool the active scope denies (``denied_tools``) is refused first, guarded
+    or not. Otherwise this is a no-op (returns ``None``) when the tool is not
+    guarded, when no permission service is active, or when arguments can't be
+    parsed (the tool's own validation will then handle the malformed input).
 
     Dispatches the permission hook events on this path:
 
@@ -343,10 +358,28 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
       arguments are already bound) or ``deny``.
     - ``PermissionDenied`` when the final outcome is a denial.
     """
+    ctx = _tool_permission_ctx.get()
+    scope_denial = ctx.denied_tools.get(tool_name) if ctx is not None else None
+    if scope_denial is not None:
+        try:
+            tool_input = json.loads(input_json) if input_json else {}
+        except (TypeError, ValueError):
+            tool_input = {}
+        _dispatch_permission_hooks(
+            "PermissionDenied",
+            tool_name,
+            {
+                "event": "PermissionDenied",
+                "tool_name": tool_name,
+                "tool_input": tool_input if isinstance(tool_input, dict) else {},
+                "reason": scope_denial,
+            },
+        )
+        return _denial_message(tool_name, scope_denial)
+
     if tool_name not in GUARDED_TOOLS:
         return None
 
-    ctx = _tool_permission_ctx.get()
     if ctx is None or ctx.permission_service is None:
         return None
 

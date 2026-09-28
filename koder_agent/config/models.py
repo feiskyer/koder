@@ -2,7 +2,44 @@
 
 from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
+
+PromptCacheMode = Literal["auto", "passthrough", "prefix_only"]
+PromptCacheEndpointProtocol = Literal[
+    "unknown",
+    "anthropic_blocks",
+    "openai_key_only",
+    "openai_breakpoints",
+    "implicit_prefix",
+]
+
+
+class PromptCacheConfig(BaseModel):
+    """Prompt cache policy; decisions live in koder_agent.agentic.prompt_cache."""
+
+    mode: PromptCacheMode = Field(
+        default="auto",
+        description=(
+            "auto applies confirmed provider cache strategies and passes other endpoints "
+            "through; passthrough adds no Koder cache fields (provider caching may still "
+            "apply); prefix_only caches only the stable prefix and requires explicit cache "
+            "support. Env: KODER_PROMPT_CACHE_MODE"
+        ),
+    )
+    endpoint_protocol: PromptCacheEndpointProtocol = Field(
+        default="unknown",
+        description=(
+            "User-declared cache protocol of the configured base_url (unknown, "
+            "anthropic_blocks, openai_key_only, openai_breakpoints, implicit_prefix). "
+            "Env: KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL"
+        ),
+    )
+
+    @field_validator("mode", "endpoint_protocol", mode="before")
+    @classmethod
+    def _default_when_null(cls, value, info: ValidationInfo):
+        """Treat an explicit null the same as an omitted setting."""
+        return cls.model_fields[info.field_name].default if value is None else value
 
 
 class ModelConfig(BaseModel):
@@ -68,11 +105,22 @@ class ModelConfig(BaseModel):
         ),
     )
 
+    prompt_cache: PromptCacheConfig = Field(
+        default_factory=PromptCacheConfig,
+        description="Prompt cache policy (mode, endpoint_protocol)",
+    )
+
     @field_validator("reasoning_effort", mode="before")
     @classmethod
     def _default_reasoning_effort(cls, value):
         """Treat an explicit null the same as an omitted effort setting."""
         return "medium" if value is None else value
+
+    @field_validator("prompt_cache", mode="before")
+    @classmethod
+    def _default_prompt_cache(cls, value):
+        """Treat an explicit null section the same as an omitted one."""
+        return {} if value is None else value
 
 
 class CLIConfig(BaseModel):

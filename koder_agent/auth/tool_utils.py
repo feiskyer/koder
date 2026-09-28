@@ -4,13 +4,14 @@ Shared utilities for converting, cleaning, and managing tool calls across
 different OAuth providers (Google, Claude, ChatGPT, Antigravity).
 """
 
+import copy
 import json
 import logging
 import threading
 import time
 import uuid
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,27 @@ def merge_optional_params(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """Merge LiteLLM optional_params into kwargs without mutating the result."""
     optional_params = kwargs.pop("optional_params", {})
     return {**kwargs, **optional_params}
+
+
+def system_text_blocks(content: Any) -> List[str]:
+    """Return a system/developer message's text in order, one entry per text block.
+
+    Non-text blocks are skipped rather than stringified.
+    """
+    if not content:
+        return []
+    if isinstance(content, str):
+        return [content]
+    texts: List[str] = []
+    for block in content if isinstance(content, list) else [content]:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+        else:
+            block_type = block.get("type") if isinstance(block, dict) else type(block).__name__
+            logger.debug("Skipping non-text system content block: %s", block_type)
+    return texts
 
 
 # =============================================================================
@@ -442,14 +464,105 @@ UNSUPPORTED_KEYWORDS = [
 # like $ref/$defs (GitHub Copilot, Antigravity, etc.)
 # =============================================================================
 
+# Keywords whose value is a subschema or a list of subschemas.
+_SUBSCHEMA_KEYWORDS = frozenset(
+    {
+        "items",
+        "prefixItems",
+        "additionalItems",
+        "contains",
+        "additionalProperties",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "not",
+        "if",
+        "then",
+        "else",
+    }
+)
+# Keywords whose value maps names (property names, definition names) to subschemas.
+_SUBSCHEMA_MAP_KEYWORDS = frozenset(
+    {"properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions"}
+)
+# Keywords holding definitions, which are only used through $ref.
+_DEFINITION_KEYWORDS = ("$defs", "definitions")
+
+# Definitions that share other definitions at several levels grow exponentially
+# when every use is inlined, so inlined definitions may add at most this many
+# times the input's JSON size (and at least _INLINE_MIN_BYTES).
+_INLINE_GROWTH_LIMIT = 8
+_INLINE_MIN_BYTES = 16_384
+# A recursive group is unrolled along every path through it, which grows
+# factorially when its members refer to each other, so definitions of recursive
+# groups may add at most the input's JSON size (and at least this many bytes).
+_RECURSIVE_INLINE_MIN_BYTES = 4_096
+# Inlining, like every later cleaning phase, recurses a few frames per level of
+# nesting, so no path inlines more definitions than this. It guards Python's
+# stack; it is not a limit on growth.
+_INLINE_MAX_DEPTH = 16
+
+
+def _map_subschemas(schema: Dict[str, Any], transform: Callable[[Any], Any]) -> Dict[str, Any]:
+    """Return a copy of ``schema`` with ``transform`` applied to each direct subschema.
+
+    Only keyword positions that hold subschemas are visited, so property names
+    and literal values (enum, const, default, examples) are never treated as
+    schema keywords.
+    """
+
+    def apply(value: Any) -> Any:
+        return transform(value) if isinstance(value, dict) else value
+
+    result: Dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+            result[key] = {name: apply(sub) for name, sub in value.items()}
+        elif key in _SUBSCHEMA_KEYWORDS:
+            result[key] = [apply(sub) for sub in value] if isinstance(value, list) else apply(value)
+        else:
+            result[key] = value
+    return result
+
+
+def _iter_subschemas(
+    schema: Dict[str, Any], *, definitions: bool = True
+) -> Iterator[Dict[str, Any]]:
+    """Yield the direct subschemas of ``schema``, in the positions _map_subschemas visits."""
+    for key, value in schema.items():
+        if key in _SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+            if definitions or key not in _DEFINITION_KEYWORDS:
+                yield from (sub for sub in value.values() if isinstance(sub, dict))
+        elif key in _SUBSCHEMA_KEYWORDS:
+            subschemas = value if isinstance(value, list) else [value]
+            yield from (sub for sub in subschemas if isinstance(sub, dict))
+
+
+def _schema_refs(schema: Dict[str, Any]) -> List[str]:
+    """Return the $ref values used by ``schema`` itself, outside nested definitions."""
+    refs, pending = [], [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node.get("$ref"), str):
+            refs.append(node["$ref"])
+        pending.extend(_iter_subschemas(node, definitions=False))
+    return refs
+
 
 def _append_description_hint(schema: Dict[str, Any], hint: str) -> Dict[str, Any]:
-    """Append a hint to a schema's description field."""
+    """Append a hint to a schema's description field, at most once."""
     if not schema or not isinstance(schema, dict):
         return schema
 
     existing = schema.get("description", "")
     if isinstance(existing, str) and existing:
+        # A hint is appended as "(hint)", or is the whole description when there
+        # was none; either form means a repeated pass must not append it again.
+        if existing == hint or existing.startswith(f"{hint} (") or f"({hint})" in existing:
+            return schema
         new_description = f"{existing} ({hint})"
     else:
         new_description = hint
@@ -457,31 +570,184 @@ def _append_description_hint(schema: Dict[str, Any], hint: str) -> Dict[str, Any
     return {**schema, "description": new_description}
 
 
-def _convert_refs_to_hints(schema: Any) -> Any:
-    """Phase 1a: Convert $ref to description hints.
+def _resolve_local_ref(root: Dict[str, Any], ref: str) -> Any:
+    """Resolve a same-document JSON pointer such as ``#/$defs/Foo``; None if absent."""
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return None
+    target: Any = root
+    for token in ref[2:].split("/"):
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and token in target:
+            target = target[token]
+        elif isinstance(target, list) and token.isdigit() and int(token) < len(target):
+            target = target[int(token)]
+        else:
+            return None
+    return target
 
-    $ref: "#/$defs/Foo" → { type: "object", description: "See: Foo" }
+
+def _recursive_ref_groups(root: Dict[str, Any]) -> Dict[str, int]:
+    """Map each recursive $ref reachable from ``root`` to its group.
+
+    A reference is recursive when its target refers back to itself, directly or
+    through other definitions. References share a group when their targets
+    refer to each other: one group is one strongly connected component of
+    mutually recursive definitions.
     """
-    if not schema or not isinstance(schema, dict):
-        return schema
+    graph: Dict[str, List[str]] = {}
+    pending = _schema_refs(root)
+    while pending:
+        ref = pending.pop()
+        if ref not in graph:
+            target = _resolve_local_ref(root, ref)
+            graph[ref] = _schema_refs(target) if isinstance(target, dict) else []
+            pending.extend(graph[ref])
 
-    if isinstance(schema, list):
-        return [_convert_refs_to_hints(item) for item in schema]
+    # Tarjan's algorithm, iterative; a component is numbered by its root's index.
+    index: Dict[str, int] = {}
+    lowlink: Dict[str, int] = {}
+    component: Dict[str, int] = {}
+    stack: List[str] = []
+    for start in graph:
+        if start in index:
+            continue
+        index[start] = lowlink[start] = len(index)
+        stack.append(start)
+        work = [(start, iter(graph[start]))]
+        while work:
+            node, successors = work[-1]
+            for successor in successors:
+                if successor not in index:
+                    index[successor] = lowlink[successor] = len(index)
+                    stack.append(successor)
+                    work.append((successor, iter(graph[successor])))
+                    break
+                if successor not in component:  # visited and still on the stack
+                    lowlink[node] = min(lowlink[node], index[successor])
+            else:
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[node])
+                if lowlink[node] == index[node]:
+                    member = None
+                    while member != node:
+                        member = stack.pop()
+                        component[member] = index[node]
 
-    # If this object has $ref, replace it with a hint
-    if isinstance(schema.get("$ref"), str):
-        ref_val = schema["$ref"]
-        def_name = ref_val.split("/")[-1] if "/" in ref_val else ref_val
-        hint = f"See: {def_name}"
-        existing_desc = schema.get("description", "")
-        new_description = f"{existing_desc} ({hint})" if existing_desc else hint
-        return {"type": "object", "description": new_description}
+    # A component is recursive when it has several members or one that refers to itself.
+    members: Dict[int, int] = defaultdict(int)
+    for group in component.values():
+        members[group] += 1
+    return {
+        ref: group for ref, group in component.items() if members[group] > 1 or ref in graph[ref]
+    }
 
-    # Recursively process all properties
-    result = {}
-    for key, value in schema.items():
-        result[key] = _convert_refs_to_hints(value)
-    return result
+
+class _InlineBudgetError(Exception):
+    """Inlining references would grow a schema past its budget."""
+
+
+def _inline_refs(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Phase 1a: Inline local $ref targets and drop $defs/definitions.
+
+    { $ref: "#/$defs/Foo", description: "d" } → { ...Foo, description: "d" }
+
+    Keywords beside a $ref override the referenced definition. A reference that
+    cannot be resolved becomes a hint, and so does a back-reference: one to a
+    definition that the same path is already inlining, so a definition is never
+    inlined inside itself. Every other reference is inlined, including those
+    between members of a mutually recursive group: along A → B → C → A the path
+    inlines A, B and C, and only C's reference back to A becomes a hint:
+    { $ref: "#/$defs/A" } → { type: "object", description: "See: A" }
+
+    Size budgets are the only limit on growth. Shared definitions are copied at
+    every use, so inlined definitions may add at most _INLINE_GROWTH_LIMIT
+    times the input's JSON size (and at least _INLINE_MIN_BYTES). A recursive
+    group is unrolled along every path through it, so definitions of recursive
+    groups may add at most the input's JSON size (and at least
+    _RECURSIVE_INLINE_MIN_BYTES). Over budget, each path inlines only as many
+    members of each recursive group as fit, which cuts no other reference. Only
+    when even one member per group and path is over budget are all references
+    inlined down to the deepest nesting level that fits, with deeper ones
+    becoming hints.
+
+    Separately, no path inlines more than _INLINE_MAX_DEPTH definitions, which
+    keeps this and the later phases within Python's stack.
+    """
+    groups = _recursive_ref_groups(schema)
+    input_bytes = len(json.dumps(schema, default=str))
+    budget = max(_INLINE_MIN_BYTES, _INLINE_GROWTH_LIMIT * input_bytes)
+    recursive_budget = max(_RECURSIVE_INLINE_MIN_BYTES, input_bytes)
+    sizes: Dict[str, int] = {}
+
+    def inline(max_group_depth: int, max_depth: int) -> Dict[str, Any]:
+        inlined_bytes = recursive_bytes = 0
+
+        def visit(node: Dict[str, Any], inlining: Tuple[str, ...]) -> Dict[str, Any]:
+            nonlocal inlined_bytes, recursive_bytes
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                siblings = {key: value for key, value in node.items() if key != "$ref"}
+                target = _resolve_local_ref(schema, ref)
+                group = groups.get(ref)
+                # Members of the reference's recursive group that the path is inlining.
+                group_depth = (
+                    0 if group is None else sum(groups.get(seen) == group for seen in inlining)
+                )
+                if (
+                    isinstance(target, dict)
+                    and ref not in inlining
+                    and len(inlining) < max_depth
+                    and group_depth < max_group_depth
+                ):
+                    if ref not in sizes:
+                        body = {k: v for k, v in target.items() if k not in _DEFINITION_KEYWORDS}
+                        sizes[ref] = len(json.dumps(body, default=str))
+                    inlined_bytes += sizes[ref]
+                    if group is not None:
+                        recursive_bytes += sizes[ref]
+                    if inlined_bytes > budget or recursive_bytes > recursive_budget:
+                        raise _InlineBudgetError
+                    return visit({**target, **siblings}, (*inlining, ref))
+                hinted = _append_description_hint(
+                    {"type": "object", **siblings}, f"See: {ref.split('/')[-1]}"
+                )
+                return visit(hinted, inlining)
+
+            result = {key: value for key, value in node.items() if key not in _DEFINITION_KEYWORDS}
+            return _map_subschemas(result, lambda sub: visit(sub, inlining))
+
+        return visit(schema, ())
+
+    # A path inlines fewer than _INLINE_MAX_DEPTH definitions, so a group depth
+    # limit that deep never cuts.
+    try:
+        return inline(_INLINE_MAX_DEPTH, _INLINE_MAX_DEPTH)
+    except _InlineBudgetError:
+        pass
+    # Over budget. A deeper limit inlines at least as much, so each search below
+    # keeps the last limit that fits.
+    best: Optional[Dict[str, Any]] = None
+    if groups:
+        # Unrolling recursive groups less deeply cuts no other reference.
+        for group_depth in range(1, _INLINE_MAX_DEPTH):
+            try:
+                best = inline(group_depth, _INLINE_MAX_DEPTH)
+            except _InlineBudgetError:
+                break
+        if best is not None:
+            return best
+    # Shared definitions are over budget even so: cut every path at one depth.
+    best = inline(1, 0)  # inlines nothing, so it always fits
+    for depth in range(1, _INLINE_MAX_DEPTH):
+        try:
+            best = inline(1, depth)
+        except _InlineBudgetError:
+            break
+    return best
 
 
 def _convert_const_to_enum(schema: Any) -> Any:
@@ -492,16 +758,13 @@ def _convert_const_to_enum(schema: Any) -> Any:
     if not schema or not isinstance(schema, dict):
         return schema
 
-    if isinstance(schema, list):
-        return [_convert_const_to_enum(item) for item in schema]
-
     result = {}
     for key, value in schema.items():
         if key == "const" and "enum" not in schema:
             result["enum"] = [value]
         else:
-            result[key] = _convert_const_to_enum(value)
-    return result
+            result[key] = value
+    return _map_subschemas(result, _convert_const_to_enum)
 
 
 def _add_enum_hints(schema: Any) -> Any:
@@ -512,24 +775,14 @@ def _add_enum_hints(schema: Any) -> Any:
     if not schema or not isinstance(schema, dict):
         return schema
 
-    if isinstance(schema, list):
-        return [_add_enum_hints(item) for item in schema]
-
-    result = dict(schema)
+    result = schema
 
     # Add enum hint if enum has 2-10 items
     if isinstance(result.get("enum"), list) and 1 < len(result["enum"]) <= 10:
         vals = ", ".join(str(v) for v in result["enum"])
         result = _append_description_hint(result, f"Allowed: {vals}")
 
-    # Recursively process nested objects
-    for key, value in list(result.items()):
-        if key != "enum" and isinstance(value, dict):
-            result[key] = _add_enum_hints(value)
-        elif key != "enum" and isinstance(value, list):
-            result[key] = [_add_enum_hints(item) for item in value]
-
-    return result
+    return _map_subschemas(result, _add_enum_hints)
 
 
 def _add_additional_properties_hints(schema: Any) -> Any:
@@ -540,22 +793,12 @@ def _add_additional_properties_hints(schema: Any) -> Any:
     if not schema or not isinstance(schema, dict):
         return schema
 
-    if isinstance(schema, list):
-        return [_add_additional_properties_hints(item) for item in schema]
-
-    result = dict(schema)
+    result = schema
 
     if result.get("additionalProperties") is False:
         result = _append_description_hint(result, "No extra properties allowed")
 
-    # Recursively process nested objects
-    for key, value in list(result.items()):
-        if key != "additionalProperties" and isinstance(value, dict):
-            result[key] = _add_additional_properties_hints(value)
-        elif key != "additionalProperties" and isinstance(value, list):
-            result[key] = [_add_additional_properties_hints(item) for item in value]
-
-    return result
+    return _map_subschemas(result, _add_additional_properties_hints)
 
 
 def _move_constraints_to_description(schema: Any) -> Any:
@@ -566,33 +809,20 @@ def _move_constraints_to_description(schema: Any) -> Any:
     if not schema or not isinstance(schema, dict):
         return schema
 
-    if isinstance(schema, list):
-        return [_move_constraints_to_description(item) for item in schema]
-
-    result = dict(schema)
+    result = schema
 
     # Move constraint values to description
     for constraint in UNSUPPORTED_CONSTRAINTS:
         if constraint in result and not isinstance(result[constraint], dict):
             result = _append_description_hint(result, f"{constraint}: {result[constraint]}")
 
-    # Recursively process nested objects
-    for key, value in list(result.items()):
-        if isinstance(value, dict):
-            result[key] = _move_constraints_to_description(value)
-        elif isinstance(value, list):
-            result[key] = [_move_constraints_to_description(item) for item in value]
-
-    return result
+    return _map_subschemas(result, _move_constraints_to_description)
 
 
 def _merge_all_of(schema: Any) -> Any:
     """Phase 2a: Merge allOf schemas into a single object."""
     if not schema or not isinstance(schema, dict):
         return schema
-
-    if isinstance(schema, list):
-        return [_merge_all_of(item) for item in schema]
 
     result = dict(schema)
 
@@ -614,38 +844,23 @@ def _merge_all_of(schema: Any) -> Any:
 
         if merged_required:
             existing_req = result.get("required", [])
-            result["required"] = list(set(existing_req + merged_required))
+            # Deduplicate in first-seen order so the output is deterministic.
+            result["required"] = list(dict.fromkeys(existing_req + merged_required))
 
-    # Recursively process nested objects
-    for key, value in list(result.items()):
-        if isinstance(value, dict):
-            result[key] = _merge_all_of(value)
-        elif isinstance(value, list):
-            result[key] = [_merge_all_of(item) for item in value]
-
-    return result
+    return _map_subschemas(result, _merge_all_of)
 
 
 def _remove_unsupported_keywords(schema: Any) -> Any:
-    """Phase 3: Remove unsupported keywords from schema."""
+    """Phase 3: Remove unsupported keywords from schema.
+
+    Names inside ``properties`` are not keywords: a property called ``pattern``
+    or ``format`` is kept.
+    """
     if not schema or not isinstance(schema, dict):
         return schema
 
-    if isinstance(schema, list):
-        return [_remove_unsupported_keywords(item) for item in schema]
-
-    result = {}
-    for key, value in schema.items():
-        if key in UNSUPPORTED_KEYWORDS:
-            continue
-        if isinstance(value, dict):
-            result[key] = _remove_unsupported_keywords(value)
-        elif isinstance(value, list):
-            result[key] = [_remove_unsupported_keywords(item) for item in value]
-        else:
-            result[key] = value
-
-    return result
+    result = {key: value for key, value in schema.items() if key not in UNSUPPORTED_KEYWORDS}
+    return _map_subschemas(result, _remove_unsupported_keywords)
 
 
 def _fix_required_fields(schema: Any) -> Any:
@@ -667,16 +882,7 @@ def _fix_required_fields(schema: Any) -> Any:
         if not result["required"]:
             del result["required"]
 
-    # Recursively fix nested schemas
-    for key, value in list(result.items()):
-        if isinstance(value, dict):
-            result[key] = _fix_required_fields(value)
-        elif isinstance(value, list):
-            result[key] = [
-                _fix_required_fields(item) if isinstance(item, dict) else item for item in value
-            ]
-
-    return result
+    return _map_subschemas(result, _fix_required_fields)
 
 
 def clean_json_schema(schema: Any) -> Dict[str, Any]:
@@ -684,16 +890,22 @@ def clean_json_schema(schema: Any) -> Dict[str, Any]:
 
     Some providers (GitHub Copilot, Antigravity, etc.) don't support $ref/$defs
     or other advanced JSON Schema features. This function cleans the schema
-    by converting unsupported features to description hints.
+    by inlining references and converting unsupported features to description
+    hints.
+
+    Cleaning is pure and idempotent: the input is never modified, the result
+    shares no mutable values with it, and cleaning a cleaned schema returns an
+    equal schema, so callers can cache the result and resend it unchanged.
 
     Applies the following transformations:
-    1a. Convert $ref to description hints
+    1a. Inline local $ref targets within a size budget (recursive, unresolvable
+        or over-budget refs become hints)
     1b. Convert const to enum
     1c. Add enum hints to descriptions
     1d. Add additionalProperties hints
     1e. Move unsupported constraints to description
     2a. Merge allOf schemas
-    3. Remove unsupported keywords ($ref, $defs, additionalProperties, etc.)
+    3. Remove unsupported keywords ($defs, additionalProperties, etc.)
     4. Fix required fields referencing non-existent properties
 
     Args:
@@ -705,8 +917,8 @@ def clean_json_schema(schema: Any) -> Dict[str, Any]:
     if not schema or not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
 
-    # Phase 1: Convert and hint
-    result = _convert_refs_to_hints(schema)
+    # Phase 1: Convert and hint (on a private copy of the caller's schema)
+    result = _inline_refs(copy.deepcopy(schema))
     result = _convert_const_to_enum(result)
     result = _add_enum_hints(result)
     result = _add_additional_properties_hints(result)

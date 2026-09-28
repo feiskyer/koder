@@ -1108,3 +1108,225 @@ def test_session_wires_status_line_to_live_permission_service(monkeypatch, tmp_p
     service.mode = PermissionMode.PLAN  # e.g. /plan at runtime
     assert "plan mode" in _render(status, columns=160)
     assert "bypass mode" not in _render(status, columns=160)
+
+
+# --- Prompt-cache hit rate: sum(cache_read) / sum(input_total) (design 6.3) ---
+
+
+def _record_chat(tracker, total, read, *, write=0, output=10, kind="main", model="gpt-4.1"):
+    """Record one request-level chat usage; ``write=None`` leaves writes unreported."""
+    from dataclasses import replace
+
+    from koder_agent.core.usage_accounting import normalize_chat_usage
+
+    details = {"cached_tokens": read}
+    if write is not None:
+        details["cache_write_tokens"] = write
+    usage = normalize_chat_usage(
+        {"prompt_tokens": total, "completion_tokens": output, "prompt_tokens_details": details}
+    )
+    return tracker.record_request(
+        replace(usage, public_model=model, transport_kind="litellm_chat", operation_kind=kind)
+    )
+
+
+def test_cache_hit_rate_follows_the_context_field_in_a_neutral_style(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    repo = _git_repo(home / "work" / "repo")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PWD", str(repo))
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(model="litellm/openai/koder-fixture", request_count=2)
+    tracker.session_usage.current_context_tokens = 12_000
+    # A cold request, then one reading a warm 1024-token prefix: 1024 / 2468.
+    _record_chat(tracker, 1234, 0, model="openai/koder-fixture")
+    _record_chat(tracker, 1234, 1024, model="openai/koder-fixture")
+    status = StatusLine(tracker, "s")
+    status.permission_mode_getter = lambda: "default"
+
+    assert _render(status) == (
+        " koder-fixture · ~/work/repo (main) · 12% context · cache 41% · default mode"
+    )
+    assert ("class:status-label", "cache 41%") in status.get_formatted_text(columns=120)
+
+
+@pytest.mark.parametrize(
+    "case", ["no requests", "unreported writes", "legacy cache tokens", "zero input", "stub"]
+)
+def test_cache_hit_rate_is_hidden_until_known_details_cover_some_input(monkeypatch, tmp_path, case):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(request_count=1, current_context_tokens=1_000)
+    if case == "unreported writes":
+        # A gateway that reports reads but no write counter: details stay unknown.
+        _record_chat(tracker, 1234, 1_000, write=None)
+    elif case == "legacy cache tokens":
+        tracker.record_usage(1234, 10, context_tokens=1_000, cache_read_tokens=1_000, model="m")
+    elif case == "zero input":
+        _record_chat(tracker, 0, 0, output=0)
+    elif case == "stub":
+        tracker = _UsageTracker()
+
+    fields = _fields(StatusLine(tracker, "s"), columns=200)
+    assert any(field.endswith(" context") for field in fields)
+    assert not any(field.startswith("cache ") for field in fields)
+
+
+@pytest.mark.parametrize(
+    ("read", "label"),
+    [
+        (0, "0%"),
+        (4, "<1%"),
+        (9, "<1%"),
+        (10, "1%"),
+        (125, "13%"),
+        (994, "99%"),
+        (995, "100%"),
+        (1_000, "100%"),
+    ],
+)
+def test_cache_hit_rate_rounds_like_the_context_field(monkeypatch, tmp_path, read, label):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch, window=1_000)
+    tracker = _make_tracker(model="openai/koder-fixture", request_count=1)
+    tracker.session_usage.current_context_tokens = read
+    _record_chat(tracker, 1_000, read, model="openai/koder-fixture")
+
+    fields = _fields(StatusLine(tracker, "s"), columns=200)
+    # The same share of the context window renders the same whole percent.
+    assert f"{label} context" in fields
+    assert f"cache {label}" in fields
+
+
+def test_narrow_status_line_drops_cost_then_cache_then_the_existing_order(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    repo = _git_repo(home / "a-rather-long-directory-name" / "another-long-segment" / "repo")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PWD", str(repo))
+    _fixed_window(monkeypatch)
+    tracker = _make_tracker(model="openai/koder-fixture", request_count=1)
+    tracker.session_usage.current_context_tokens = 12_000
+    _record_chat(tracker, 100_000, 41_000, output=1_000)  # A priced gpt-4.1 request.
+    status = StatusLine(tracker, "s")
+    status.permission_mode_getter = lambda: "plan"
+
+    layouts = set()
+    for columns in range(200, 29, -1):
+        rendered = _render(status, columns=columns)
+        assert StatusLine._display_width(rendered) <= columns
+        assert "12% context" in rendered
+        present = (
+            "~$" in rendered,
+            "cache 41%" in rendered,
+            "(main)" in rendered,
+            "plan mode" in rendered,
+        )
+        cost, cache, branch, mode = present
+        assert not cost or cache, "the cache rate outlives the cost"
+        assert not cache or (branch and mode), "branch and mode outlive the cache rate"
+        layouts.add(present)
+    assert {
+        (True, True, True, True),
+        (False, True, True, True),
+        (False, False, True, True),
+    } <= layouts
+
+
+def test_partial_cost_is_marked_as_a_known_subtotal(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    tracker = _make_tracker(model="gpt-4.1")
+    _record_chat(tracker, 100_000, 41_000, output=1_000)
+    status = StatusLine(tracker, "s")
+    assert tracker.summary().cost_completeness == "complete"
+    assert status._format_cost_segment() == f"~${tracker.summary().total_cost:.2f}"
+
+    _record_chat(tracker, 100_000, 41_000, output=1_000, write=None)
+    summary = tracker.summary()
+    assert (summary.cost_completeness, summary.cost_unavailable) == ("partial", False)
+    assert status._format_cost_segment() == f"~${summary.total_cost:.2f}+"
+
+
+def test_status_command_payload_reports_the_cache_split_and_rates(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch, window=128_000)
+    tracker = _make_tracker(model="openai/koder-fixture")
+    _record_chat(tracker, 1234, 0, model="openai/koder-fixture")
+    _record_chat(tracker, 2_000, 1_024, write=200, output=50, model="openai/koder-fixture")
+    # A later auxiliary request is not the conversation's current usage.
+    _record_chat(tracker, 11, 0, output=7, kind="title", write=None, model="openai/koder-fixture")
+
+    payload = StatusLine(tracker, "s")._build_statusline_payload()
+    window = payload["context_window"]
+    assert tracker.session_usage.last_input_tokens == 2_000
+    # Split like the vendor schema: the three input fields sum to the request total.
+    assert window["current_usage"] == {
+        "input_tokens": 776,
+        "output_tokens": 50,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 1_024,
+    }
+    assert (window["total_cache_read_tokens"], window["total_cache_write_tokens"]) == (1_024, 200)
+    assert window["cache_hit_rate"] == round(1_024 / 3_234, 4)
+    assert window["cache_coverage"] == round(2 / 3, 4)
+    # The corrected current_usage basis is marked with a version (design 6.4).
+    assert window["usage_schema_version"] == 2
+    assert payload["cost"]["cost_unavailable"] is True
+    assert payload["cost"]["cost_completeness"] == "unknown"
+    assert json.loads(json.dumps(payload)) == payload
+
+
+def test_status_command_payload_keeps_the_total_while_the_split_is_unknown(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch, window=128_000)
+    tracker = _make_tracker(model="gpt-4.1")
+    fresh = StatusLine(tracker, "s")._build_statusline_payload()
+    assert (
+        fresh["context_window"]["cache_hit_rate"],
+        fresh["context_window"]["cache_coverage"],
+    ) == (
+        None,
+        None,
+    )
+    assert fresh["cost"]["cost_completeness"] == "complete"
+
+    _record_chat(tracker, 1234, 1_000, write=None)
+    window = StatusLine(tracker, "s")._build_statusline_payload()["context_window"]
+    assert window["current_usage"] == {
+        "input_tokens": 1234,
+        "output_tokens": 10,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+    }
+    # Reads without a write counter are not a known split and never a known miss.
+    assert (window["cache_hit_rate"], window["cache_coverage"]) == (None, 0.0)
+
+    stub = StatusLine(_UsageTracker(), "s")._build_statusline_payload()["context_window"]
+    assert stub["current_usage"]["input_tokens"] == 12
+    assert stub["current_usage"]["cache_read_input_tokens"] == 0
+    assert stub["cache_hit_rate"] is None
+
+
+def test_status_command_payload_reports_unexpected_prefix_changes(monkeypatch, tmp_path):
+    from koder_agent.agentic.prefix_diagnostics import fingerprint_request
+    from koder_agent.agentic.request_context import forget_prompt_cache_owner, prompt_cache_state
+
+    monkeypatch.chdir(tmp_path)
+    _fixed_window(monkeypatch, window=128_000)
+    owner = "prefix-status-session"
+    turn = [{"role": "user", "content": "Read the notes."}]
+    try:
+        # A changed system prompt with no declared event breaks the prefix unexpectedly.
+        for instructions in ("You are Koder.", "You are Koder, rebuilt."):
+            prompt_cache_state().record_prefix(
+                fingerprint_request(instructions=instructions, input_items=turn),
+                owner_id=owner,
+                lane="main",
+            )
+        payload = StatusLine(_make_tracker(model="gpt-4.1"), owner)._build_statusline_payload()
+        assert payload["context_window"]["prefix_unexpected"] == 1
+    finally:
+        forget_prompt_cache_owner(owner)
+    retired = StatusLine(_make_tracker(model="gpt-4.1"), owner)._build_statusline_payload()
+    assert retired["context_window"]["prefix_unexpected"] == 0

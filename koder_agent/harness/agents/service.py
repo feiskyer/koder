@@ -24,6 +24,12 @@ from agents import RunConfig, Runner
 from filelock import FileLock, Timeout
 
 from koder_agent.agentic import create_dev_agent, get_display_hooks, get_subagent_display_hooks
+from koder_agent.agentic.prompt_cache import session_prompt_cache_key
+from koder_agent.agentic.request_context import (
+    build_request_context,
+    forget_prompt_cache_owner,
+    request_context_scope,
+)
 from koder_agent.core.constants import get_max_turns
 from koder_agent.core.display_context import (
     SubagentDisplayIdentity,
@@ -32,6 +38,7 @@ from koder_agent.core.display_context import (
     has_subagent_display_sink,
 )
 from koder_agent.core.session import EnhancedSQLiteSession
+from koder_agent.core.usage_collector import SUBAGENT, usage_operation
 from koder_agent.harness.agents.hooks import SubagentLifecycleHooks
 from koder_agent.harness.execution_context import (
     get_execution_cwd,
@@ -40,8 +47,16 @@ from koder_agent.harness.execution_context import (
 )
 from koder_agent.harness.paths import worktrees_dir
 from koder_agent.harness.plan.mode import PlanModeService
+from koder_agent.harness.prompt_context import PromptLayout, confirmed_layout, first_user_item
 from koder_agent.harness.worktree.service import WorktreeService
 from koder_agent.tools import get_all_tools
+from koder_agent.tools.fork_agent import (
+    FORK_DENIED_TOOLS,
+    FORK_TOOLS_UNAVAILABLE,
+    SPAWNING_TOOLS,
+    ForkPrefix,
+    record_fork_fallback,
+)
 from koder_agent.tools.permission_context import (
     get_tool_permission_context,
     reset_tool_permission_context,
@@ -309,6 +324,45 @@ def _sync_display_identity(
     )
 
 
+async def _seed_session(
+    session: EnhancedSQLiteSession,
+    seed_items: list[dict[str, Any]],
+    seed_layout: PromptLayout | None,
+) -> None:
+    """Copy parent items into an empty child, with the parent's first-turn layout.
+
+    The layout is copied only when the seed starts with exactly the first user
+    item it describes; the child owns the copy independently of its parent.
+    """
+    await session.add_items(seed_items)
+    if seed_layout is not None and seed_layout.describes(first_user_item(seed_items)):
+        await session.stage_prompt_layout(seed_layout)
+
+
+async def _shared_prefix_agent(
+    fork_prefix: ForkPrefix, agent_definition: AgentDefinition, tools: list
+) -> Any | None:
+    """The fork's agent on its parent's frozen prefix; ``None`` when its tools do not match.
+
+    Built like the existing construction but with the spawning tools, so the
+    fork's own tool implementations and MCP connections serve the parent's
+    tool schemas (prompt cache design 7.3.1).
+    """
+    agent = await create_dev_agent(
+        tools,
+        name=agent_definition.agent_type,
+        instructions_override=fork_prefix.instructions or "",
+        model_override=resolve_agent_model(agent_definition),
+        extra_mcp_server_configs=resolve_agent_mcp_server_configs(agent_definition),
+        tool_filter=partial(filter_tools_for_agent_definition, agent_definition),
+    )
+    if fork_prefix.bind(agent):
+        return agent
+    record_fork_fallback(FORK_TOOLS_UNAVAILABLE, "the fork's own tools differ from the parent's")
+    await _cleanup_agent_mcp_servers(agent)
+    return None
+
+
 async def _execute_agent_run(
     *,
     agent_definition: AgentDefinition,
@@ -321,7 +375,17 @@ async def _execute_agent_run(
     todo_store: TodoStore | None = None,
     display_identity: SubagentDisplayIdentity | None = None,
     direct_display: bool = False,
+    seed_layout: PromptLayout | None = None,
+    fork_prefix: ForkPrefix | None = None,
 ) -> str:
+    """Run one child agent turn in its own session.
+
+    ``seed_items`` start an empty session: the parent items a fork copies, on
+    the child's first run only. With ``fork_prefix`` (every run of a fork that
+    may share its parent's prefix) the child sends the frozen prefix when its
+    own tools reproduce it, and its first run seeds the snapshot's input and
+    sends the fork directive; otherwise it keeps the existing construction.
+    """
     if todo_store is None:
         todo_store = TodoStore(
             TodoRuntimeIdentity(
@@ -332,9 +396,8 @@ async def _execute_agent_run(
         )
 
     tools = filter_tools_for_agent_definition(agent_definition, get_all_tools())
-    # Subagents cannot spawn other subagents
-    tools = [tool for tool in tools if tool.name not in {"task_delegate", "agent_tool"}]
     agent = None
+    shared: ForkPrefix | None = None
     session = None
     perm_token = None
     todo_token = None
@@ -355,21 +418,49 @@ async def _execute_agent_run(
     primary_error: BaseException | None = None
     directory_token = set_execution_cwd(cwd)
     try:
-        agent = await create_dev_agent(
-            tools,
-            name=agent_definition.agent_type,
-            instructions_override=build_agent_system_prompt(
-                agent_definition, cwd=get_execution_cwd()
-            ),
-            model_override=resolve_agent_model(agent_definition),
-            extra_mcp_server_configs=resolve_agent_mcp_server_configs(agent_definition),
-            tool_filter=partial(filter_tools_for_agent_definition, agent_definition),
-        )
+        if fork_prefix is not None:
+            agent = await _shared_prefix_agent(fork_prefix, agent_definition, tools)
+            shared = fork_prefix if agent is not None else None
+        if agent is None:
+            agent = await create_dev_agent(
+                # Subagents cannot spawn other subagents
+                [tool for tool in tools if tool.name not in SPAWNING_TOOLS],
+                name=agent_definition.agent_type,
+                instructions_override=build_agent_system_prompt(
+                    agent_definition, cwd=get_execution_cwd()
+                ),
+                model_override=resolve_agent_model(agent_definition),
+                extra_mcp_server_configs=resolve_agent_mcp_server_configs(agent_definition),
+                tool_filter=partial(filter_tools_for_agent_definition, agent_definition),
+            )
         session = EnhancedSQLiteSession(session_id=session_id)
-        if seed_items:
+        # The child session owns its requests' prompt-cache context (design
+        # 4.5, D2): its own session key, and no parent layout. A fork sharing
+        # its parent's prefix keeps the inherited key and the layout it copied,
+        # and its first request continues the parent's snapshot.
+        prompt_cache = build_request_context(
+            owner_id=session_id,
+            model=getattr(agent, "model", None),
+            cache_key=(
+                shared.cache_key if shared is not None else session_prompt_cache_key(session_id)
+            ),
+            model_settings=getattr(agent, "model_settings", None),
+        )
+        if prompt_cache is not None:
+            # Its saves, the seed included, follow its own route (design
+            # 7.2.2): a sharing fork's seed stays byte for byte its parent's.
+            session.history_caching = prompt_cache.history_caching_effective()
+        run_input = prompt
+        seeded = False
+        seed = shared.seed() if shared is not None and seed_items is not None else seed_items
+        if seed:
             existing_items = await session.get_items()
             if not existing_items:
-                await session.add_items(seed_items)
+                await _seed_session(session, seed, seed_layout)
+                seeded = True
+        if shared is not None and seeded:
+            # The first request continues the parent's: its input, then the task.
+            run_input = shared.directive(prompt)
 
         if todo_store.identity.session_id != session_id:
             raise ValueError("todo store session identity does not match subagent session")
@@ -382,11 +473,23 @@ async def _execute_agent_run(
             requester_label=requester_label,
             requester_id=requester_id,
             background=background,
+            denied_tools=FORK_DENIED_TOOLS if shared is not None else None,
         )
         todo_token = set_todo_context(todo_store)
         perm_ctx = get_tool_permission_context()
         effective_service = perm_ctx.permission_service if perm_ctx else None
-        with team_tool_context(team_context), agent_session_scope(session):
+        if prompt_cache is not None and shared is not None:
+            prompt_cache = replace(prompt_cache, layout=await confirmed_layout(session))
+            if seeded:
+                prompt_cache.state.snapshots.save(session_id, shared.snapshot)
+        # Child requests record into the owner that spawned the child, never
+        # into the parent's run, so the parent's own flush cannot add them again.
+        with (
+            team_tool_context(team_context),
+            agent_session_scope(session),
+            usage_operation(SUBAGENT, agent_run=True),
+            request_context_scope(prompt_cache),
+        ):
             lifecycle_hooks = SubagentLifecycleHooks(
                 agent_definition=agent_definition,
                 cwd=get_execution_cwd(),
@@ -396,7 +499,7 @@ async def _execute_agent_run(
             with skill_run_scope(lifecycle_hooks) as run_hooks:
                 result = await Runner.run(
                     agent,
-                    prompt,
+                    run_input,
                     session=session,
                     run_config=RunConfig(),
                     hooks=run_hooks,
@@ -436,6 +539,8 @@ async def _execute_agent_run(
                 exc_info=True,
             )
         finally:
+            # The child's snapshots and prefix baselines end with its run.
+            forget_prompt_cache_owner(session_id)
             reset_execution_cwd(directory_token)
             finish_display = getattr(display_hooks, "finish", None)
             if callable(finish_display):
@@ -764,6 +869,8 @@ class AgentService:
         permission_mode: str | None = None,
         team_context_builder: Callable[[AgentRecord], TeamToolContext | None] | None = None,
         executor: AgentRunExecutor | None = None,
+        seed_layout: PromptLayout | None = None,
+        fork_prefix: ForkPrefix | None = None,
     ) -> AgentRecord:
         self._ensure_open()
         agent_id = f"agent-{uuid.uuid4().hex}"
@@ -776,10 +883,12 @@ class AgentService:
                 prompt=prompt,
                 description=description,
                 seed_items=seed_items,
+                seed_layout=seed_layout,
                 cwd=cwd,
                 permission_mode=permission_mode,
                 team_context_builder=team_context_builder,
                 executor=executor,
+                fork_prefix=fork_prefix,
             )
 
     async def _launch_background_reserved(
@@ -794,6 +903,8 @@ class AgentService:
         permission_mode: str | None,
         team_context_builder: Callable[[AgentRecord], TeamToolContext | None] | None,
         executor: AgentRunExecutor | None,
+        seed_layout: PromptLayout | None = None,
+        fork_prefix: ForkPrefix | None = None,
     ) -> AgentRecord:
         session_id = f"subagent-{agent_id}"
         output_path = self.output_root / f"{agent_id}.output"
@@ -845,10 +956,12 @@ class AgentService:
                 prompt=prompt,
                 session_id=session_id,
                 seed_items=seed_items,
+                seed_layout=seed_layout,
                 cwd=effective_cwd,
                 team_context=team_context,
                 executor=executor,
                 todo_store=self._get_or_create_todo_store(agent_id, session_id),
+                fork_prefix=fork_prefix,
             ),
         )
         return record
@@ -862,6 +975,8 @@ class AgentService:
         cwd: str | Path | None = None,
         permission_mode: str | None = None,
         display_label: str | None = None,
+        seed_layout: PromptLayout | None = None,
+        fork_prefix: ForkPrefix | None = None,
     ) -> str:
         self._ensure_open()
         with agent_session_scope(None):
@@ -870,9 +985,11 @@ class AgentService:
                     agent_definition=agent_definition,
                     prompt=prompt,
                     seed_items=seed_items,
+                    seed_layout=seed_layout,
                     cwd=cwd,
                     permission_mode=permission_mode,
                     display_label=display_label,
+                    fork_prefix=fork_prefix,
                 )
             )
         self._sync_tasks.add(task)
@@ -897,6 +1014,8 @@ class AgentService:
         cwd: str | Path | None,
         permission_mode: str | None,
         display_label: str | None,
+        seed_layout: PromptLayout | None = None,
+        fork_prefix: ForkPrefix | None = None,
     ) -> str:
         effective_cwd = str(cwd) if cwd is not None else None
         worktree_service: WorktreeService | None = None
@@ -933,6 +1052,8 @@ class AgentService:
                     permission_service=self._permission_service,
                     display_identity=display_identity,
                     direct_display=display_identity is None,
+                    seed_layout=seed_layout,
+                    fork_prefix=fork_prefix,
                     todo_store=TodoStore(
                         TodoRuntimeIdentity(
                             session_id=session_id,
@@ -1029,6 +1150,9 @@ class AgentService:
             )
             self._save_record(self._agents[agent_id])
         self._owned_agents.add(agent_id)
+        # A resumed fork keeps the existing construction: the prefix it shared
+        # at spawn was never persisted, so resuming is a declared prefix change
+        # (prompt cache design 7.3.1).
         self._track_background(
             agent_id,
             self._run_background(
@@ -1112,6 +1236,8 @@ class AgentService:
         team_context: TeamToolContext | None = None,
         executor: AgentRunExecutor | None = None,
         todo_store: TodoStore,
+        seed_layout: PromptLayout | None = None,
+        fork_prefix: ForkPrefix | None = None,
     ) -> None:
         record = self.get(agent_id)
         output_path = Path(record.output_path) if record.output_path else None
@@ -1146,6 +1272,12 @@ class AgentService:
                     }
                     if team_context is not None:
                         execute_kwargs["team_context"] = team_context
+                    if seed_layout is not None and initial_prompt is not None:
+                        execute_kwargs["seed_layout"] = seed_layout
+                    if fork_prefix is not None:
+                        # Every run keeps the prefix frozen at spawn, whatever
+                        # the parent's model or settings have become since.
+                        execute_kwargs["fork_prefix"] = fork_prefix
                     todo_token = set_todo_context(todo_store)
                     label = agent_definition.agent_type
                     if record.description and record.description != label:

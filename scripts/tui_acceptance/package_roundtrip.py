@@ -933,6 +933,8 @@ def reference_history(events: list[dict], reference, repo: Path, issued: dict) -
     if events[0]["text"] not in (
         reference.MAIN_PROMPT,
         f"Context:\nWorking directory: {repo}\n\nUser request: {reference.MAIN_PROMPT}",
+        # A structured first turn joins its Context block and task blocks.
+        f"Context:\nWorking directory: {repo}\n\n{reference.MAIN_PROMPT}",
     ):
         raise RoundtripError("initial user body differs from the exact submitted prompt")
     if events[1]["text"] != "".join(reference.FIRST_CHUNKS) or events[4]["text"] != "".join(

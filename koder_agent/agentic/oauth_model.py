@@ -1,14 +1,22 @@
 """Agents SDK chat conversion with a Koder-owned OAuth transport boundary.
 
 The request contract follows the installed LitellmModel._fetch_response.
-Run the parity tests against the actual application runtime on upgrades. OAuth dispatch and
-stream ownership are replaced; SDK response/event conversion and retry advice
-stay inherited.
+Run the parity tests against the actual application runtime on upgrades. OAuth
+requests, and every request of a prompt-cache owner on any route, go through
+Koder's own copy of the SDK conversion, so the owner's cache fields are
+rendered after the conversion and before the send (design 4.5); OAuth routes
+dispatch to their own handlers, the others to LiteLLM. An unbound non-OAuth
+request has nothing to render and keeps the SDK's own fetch. OAuth stream
+ownership is replaced; SDK response/event conversion and retry advice stay
+inherited. While a wrapper observes the request, each provider call also hands
+its usage to that observation: OAuth handlers through a per-request observer,
+other routes as raw LiteLLM usage before SDK conversion.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from collections.abc import AsyncIterator
@@ -37,6 +45,8 @@ from openai.types.chat import ChatCompletionChunk
 from openai.types.responses import Response
 
 from koder_agent.utils.async_tasks import await_owned_task
+
+from .request_context import ChatRequest, RequestBinding, current_request_binding
 
 
 class _AsyncCloseable(Protocol):
@@ -76,6 +86,82 @@ class _OwnedOAuthStream:
         await self.aclose()
 
 
+class _ChatUsageTap:
+    """Forward one provider chat stream, handing each reported usage to an observation.
+
+    The SDK fills counters the provider left out when it converts the stream,
+    so only this raw usage keeps unknown cache details unknown.
+    """
+
+    def __init__(self, stream: Any, observation: Any) -> None:
+        self._stream = stream
+        self._iterator = stream.__aiter__()
+        self._observation = observation
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        chunk = await anext(self._iterator)
+        usage = getattr(chunk, "usage", None)
+        if usage is not None:
+            self._observation.observe_chat_usage(usage)
+        return chunk
+
+    async def aclose(self) -> None:
+        close = getattr(self._stream, "aclose", None) or getattr(self._stream, "close", None)
+        if close is not None:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+
+class _SentOnFirstChunk:
+    """Forward a lazy OAuth stream, recording its request once the first chunk arrives.
+
+    An OAuth handler sends the request only when its stream is first read, so
+    the request is recorded as sent on the first chunk (or a clean end), and a
+    send that raises before it records nothing but its rejection.
+    """
+
+    def __init__(self, stream: Any, request: ChatRequest, settings: dict[str, Any]) -> None:
+        self._stream = stream
+        self._iterator = stream.__aiter__()
+        self._request: ChatRequest | None = request
+        self._settings = settings
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        request, self._request = self._request, None
+        if request is None:
+            return await anext(self._iterator)
+        try:
+            chunk = await anext(self._iterator)
+        except StopAsyncIteration:
+            request.record_sent(self._settings)
+            raise
+        except BaseException as error:
+            request.record_rejected(error)
+            raise
+        request.record_sent(self._settings)
+        return chunk
+
+    async def aclose(self) -> None:
+        close = getattr(self._stream, "aclose", None) or getattr(self._stream, "close", None)
+        if close is not None:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+
+
 async def _owned_events(
     events: AsyncIterator[TResponseStreamEvent], owner: _OwnedOAuthStream
 ) -> AsyncIterator[TResponseStreamEvent]:
@@ -108,7 +194,14 @@ class OAuthAwareLitellmModel(LitellmModel):
         previous_response_id: str | None = None,
         conversation_id: str | None = None,
         prompt: Any | None = None,
+        *,
+        koder_observation: Any | None = None,
+        koder_binding: RequestBinding | None = None,
     ) -> AsyncIterator[TResponseStreamEvent]:
+        """Stream one request; ``koder_observation`` receives its provider usage.
+
+        ``koder_binding`` renders the request for its prompt-cache owner.
+        """
         from koder_agent.auth.oauth_routing import is_oauth_model
 
         kwargs = dict(
@@ -124,15 +217,91 @@ class OAuthAwareLitellmModel(LitellmModel):
             prompt=prompt,
         )
         if not is_oauth_model(self.model):
-            return super().stream_response(**kwargs)
+            if koder_observation is None and koder_binding is None:
+                return super().stream_response(**kwargs)
+            request_model = copy(self)
+            request_model._koder_observation = koder_observation
+            request_model._koder_binding = koder_binding
+            return LitellmModel.stream_response(request_model, **kwargs)
 
         # Concurrent streams share configuration, not lifecycle state. Do not use
         # a ContextVar token across yields: aclose may run in a different task.
         request_model = copy(self)
         owner = _OwnedOAuthStream()
         request_model._oauth_stream_owner = owner
+        request_model._koder_observation = koder_observation
+        request_model._koder_binding = koder_binding
         events = LitellmModel.stream_response(request_model, **kwargs)
         return _owned_events(events, owner)
+
+    def _usage_observation(self) -> Any | None:
+        """The observation of this provider request: the stream's own, else the awaiting call's."""
+        from koder_agent.core.usage_collector import current_request_observation
+
+        observation = getattr(self, "_koder_observation", None)
+        if observation is None or not observation.active:
+            observation = current_request_observation()
+        return observation
+
+    def _request_binding(self) -> RequestBinding | None:
+        """The request's prompt-cache binding: the stream's own, else the awaiting call's."""
+        binding = getattr(self, "_koder_binding", None)
+        return binding if binding is not None else current_request_binding(self)
+
+    def _chat_request(
+        self,
+        system_instructions: str | None,
+        input: str | list,
+        model_settings: ModelSettings,
+        tools: list,
+        handoffs: list,
+        *,
+        binding: RequestBinding | None = None,
+    ) -> ChatRequest:
+        """The messages and tools one request sends, shared by the send and its preflight.
+
+        The SDK conversion, rendered for ``binding``'s owner when there is one.
+        """
+        messages, converted_tools = self._converted_chat_request(
+            system_instructions, input, model_settings, tools, handoffs
+        )
+        if binding is None:
+            return ChatRequest(messages, converted_tools)
+        return binding.render_chat(
+            input,
+            messages,
+            converted_tools,
+            model_settings,
+            instructions=system_instructions,
+            responses_bridge=lambda: self._litellm_responses_bridge(
+                converted_tools, model_settings
+            ),
+        )
+
+    def _litellm_responses_bridge(self, tools: list, model_settings: ModelSettings) -> bool:
+        """Whether LiteLLM sends this chat call through its Responses API bridge.
+
+        Asks ``litellm.main.responses_api_bridge_check`` with the arguments
+        ``litellm.completion`` gives it, since the bridge drops cache markers.
+        """
+        try:
+            from litellm.main import responses_api_bridge_check
+
+            model, provider, _key, api_base = litellm.get_llm_provider(
+                model=str(self.model), api_base=self.base_url
+            )
+            if provider not in ("openai", "azure"):
+                return False
+            info, _model = responses_api_bridge_check(
+                model=model,
+                custom_llm_provider=provider,
+                tools=tools,
+                reasoning_effort=self._get_reasoning_effort(model_settings),
+                api_base=api_base or self.base_url,
+            )
+        except Exception:
+            return False
+        return info.get("mode") == "responses"
 
     def _converted_chat_request(
         self,
@@ -191,8 +360,12 @@ class OAuthAwareLitellmModel(LitellmModel):
         # Import at the request boundary, not during package/model discovery.
         from koder_agent.auth.oauth_routing import acompletion, is_oauth_model
 
-        if not is_oauth_model(self.model):
-            return await super()._fetch_response(
+        oauth = is_oauth_model(self.model)
+        observation = self._usage_observation()
+        binding = self._request_binding()
+        if not oauth and binding is None:
+            # Nothing to render for an unbound request: the SDK's own, unchanged.
+            result = await super()._fetch_response(
                 system_instructions,
                 input,
                 model_settings,
@@ -204,10 +377,18 @@ class OAuthAwareLitellmModel(LitellmModel):
                 stream=stream,
                 prompt=prompt,
             )
+            if observation is None:
+                return result
+            if isinstance(result, tuple):
+                response, chat_stream = result
+                return response, _ChatUsageTap(chat_stream, observation)
+            observation.observe_chat_usage(getattr(result, "usage", None))
+            return result
 
-        converted_messages, converted_tools = self._converted_chat_request(
-            system_instructions, input, model_settings, tools, handoffs
+        request = self._chat_request(
+            system_instructions, input, model_settings, tools, handoffs, binding=binding
         )
+        converted_messages, converted_tools = request.messages, request.tools
         if tracing.include_data():
             span.span_data.input = converted_messages
 
@@ -259,7 +440,7 @@ class OAuthAwareLitellmModel(LitellmModel):
         if model_settings.top_logprobs is not None:
             extra_kwargs.setdefault("logprobs", True)
 
-        result = await acompletion(
+        request_kwargs: dict[str, Any] = dict(
             model=self.model,
             messages=converted_messages,
             tools=converted_tools or None,
@@ -278,8 +459,35 @@ class OAuthAwareLitellmModel(LitellmModel):
             extra_headers=self._merge_headers(model_settings),
             api_key=self.api_key,
             base_url=self.base_url,
-            **extra_kwargs,
         )
+        # The request's other arguments, as its snapshot keeps them.
+        settings = {**request_kwargs, **extra_kwargs}
+        for name, value in request.body_fields.items():
+            # Top-level body fields of the owner's cache policy; a caller's own win.
+            extra_kwargs.setdefault(name, value)
+        if oauth and observation is not None:
+            # One observer per provider request; routing hands it to the handler only.
+            extra_kwargs["koder_usage_observer"] = observation.oauth_observer()
+
+        dispatch = acompletion if oauth else litellm.acompletion
+        try:
+            result = await dispatch(**request_kwargs, **extra_kwargs)
+        except Exception as error:
+            request.record_rejected(error)
+            raise
+        lazy = oauth and stream and not isinstance(result, litellm.types.utils.ModelResponse)
+        if lazy and request.binding is not None:
+            # A lazy stream: its handler sends the request on the first read.
+            # Unbound, nothing is recorded and the caller keeps the stream itself.
+            result = _SentOnFirstChunk(result, request, settings)
+        else:
+            request.record_sent(settings)
+        if not oauth and observation is not None:
+            # OAuth handlers report usage themselves; other routes keep LiteLLM's raw usage.
+            if isinstance(result, litellm.types.utils.ModelResponse):
+                observation.observe_chat_usage(getattr(result, "usage", None))
+            else:
+                result = _ChatUsageTap(result, observation)
         if isinstance(result, litellm.types.utils.ModelResponse):
             return result
 

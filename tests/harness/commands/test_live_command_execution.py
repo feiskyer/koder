@@ -386,6 +386,75 @@ def test_live_rewind_lists_trim_counts_and_reports_removed_items(tmp_path, sessi
     ]
 
 
+def test_live_rewind_declares_a_rewind_for_the_next_request(tmp_path, session_factory):
+    session = session_factory("rewind-event-session", db_path=str(tmp_path / "koder.db"))
+    asyncio.run(
+        session.add_items(
+            [
+                {"role": "user", "content": "first prompt"},
+                {"role": "assistant", "content": "first reply"},
+                {"role": "user", "content": "second prompt"},
+                {"role": "assistant", "content": "second reply"},
+            ]
+        )
+    )
+    events = []
+
+    async def replace_session_items(items, *, prefix_event="compaction"):
+        events.append(prefix_event)
+        await session.replace_items(items)
+
+    scheduler = SimpleNamespace(session=session, _replace_session_items=replace_session_items)
+    handler = HarnessInteractiveCommandHandler(emit_console=False)
+
+    result = _run_with_scheduler("/rewind 1", handler=handler, scheduler=scheduler)
+
+    assert "Rewound conversation to prompt 1." in result
+    # The prefix diagnostics classify the next request's history change as a rewind.
+    assert events == ["rewind"]
+
+
+def test_live_rewind_and_history_show_only_the_task_of_a_structured_first_turn(
+    tmp_path, session_factory
+):
+    from koder_agent.harness.prompt_context import (
+        InitialContext,
+        assemble_user_turn,
+        prepare_user_turn,
+    )
+
+    turn = prepare_user_turn(
+        "first task",
+        initial_context=InitialContext("Working directory: /work\n\nAGENTS.md content:\nSECRET"),
+    ).with_recalled_memory("RECALLED")
+    first, layout = assemble_user_turn(turn)
+    db_path = str(tmp_path / "koder.db")
+    session = session_factory("rewind-structured-session", db_path=db_path)
+    history = [
+        first,
+        {"role": "assistant", "content": "first reply"},
+        {"role": "user", "content": "second prompt"},
+        {"role": "assistant", "content": "second reply"},
+    ]
+    asyncio.run(session.add_items(history))
+    asyncio.run(session.stage_prompt_layout(layout))
+    scheduler = SimpleNamespace(session=session)
+    handler = HarnessInteractiveCommandHandler(emit_console=False)
+
+    recent = _run_with_scheduler("/session history", handler=handler, scheduler=scheduler)
+    listing = _run_with_scheduler("/rewind", handler=handler, scheduler=scheduler)
+    assert "1. first task" in recent and "2. second prompt" in recent
+    assert "2. first task (removes 4 newer transcript items)" in listing
+    assert "SECRET" not in recent + listing and "RECALLED" not in recent + listing
+
+    result = _run_with_scheduler("/rewind 2", handler=handler, scheduler=scheduler)
+    assert "Restored input: first task" in result
+    assert asyncio.run(session.get_items()) == []
+    # The replacement dropped the layout together with the input it described.
+    asyncio.run(session.add_items(history))
+    assert asyncio.run(session.get_prompt_layout()) is None
+
+
 def test_live_magic_docs_command_lists_and_refreshes_marker_docs(tmp_path, monkeypatch):
     project = tmp_path / "project"
     docs = project / "docs"
@@ -1309,26 +1378,30 @@ def test_model_and_effort_commands_update_runtime_config_and_reset_agent(tmp_pat
         assert "provider: anthropic" in config_output
         assert scheduler.reset_count == 1
 
+        # Anthropic routes through LiteLLM without reasoning parameters, so the
+        # settings persist but the agent is kept (see test_effort_rebuild.py).
         effort_output = _run_with_scheduler("/effort high", handler=handler, scheduler=scheduler)
         effort_status = _run_with_scheduler("/effort", handler=handler, scheduler=scheduler)
         config_output = _run_with_scheduler("/config", handler=handler, scheduler=scheduler)
 
         assert "Set effort level to high" in effort_output
-        assert "agent_reloaded: True" in effort_output
+        assert "agent_reloaded: False" in effort_output
+        assert "current provider does not send reasoning parameters" in effort_output
         assert os.environ["KODER_REASONING_EFFORT"] == "high"
         assert "Current effort level: high" == effort_status
         assert "reasoning_effort: high" in config_output
-        assert scheduler.reset_count == 2
+        assert scheduler.reset_count == 1
 
         auto_output = _run_with_scheduler("/effort auto", handler=handler, scheduler=scheduler)
         effort_status = _run_with_scheduler("/effort", handler=handler, scheduler=scheduler)
         config_output = _run_with_scheduler("/config", handler=handler, scheduler=scheduler)
 
         assert "Effort level reset to default: medium" in auto_output
+        assert "agent_reloaded: False" in auto_output
         assert "KODER_REASONING_EFFORT" not in os.environ
         assert "Current effort level: medium" == effort_status
         assert "reasoning_effort: medium" in config_output
-        assert scheduler.reset_count == 3
+        assert scheduler.reset_count == 1
 
         reasoning_output = _run_with_scheduler(
             "/reasoning summary", handler=handler, scheduler=scheduler
@@ -1337,18 +1410,18 @@ def test_model_and_effort_commands_update_runtime_config_and_reset_agent(tmp_pat
         config_output = _run_with_scheduler("/config", handler=handler, scheduler=scheduler)
 
         assert "Reasoning display set to summary" in reasoning_output
-        assert "agent_reloaded: True" in reasoning_output
+        assert "agent_reloaded: False" in reasoning_output
         assert os.environ["KODER_REASONING_DISPLAY"] == "summary"
         assert reasoning_status == "Reasoning display: summary"
         assert "reasoning_display: summary" in config_output
-        assert scheduler.reset_count == 4
+        assert scheduler.reset_count == 1
 
         invalid_output = _run_with_scheduler(
             "/reasoning impossible", handler=handler, scheduler=scheduler
         )
 
         assert "Invalid argument: impossible" in invalid_output
-        assert scheduler.reset_count == 4
+        assert scheduler.reset_count == 1
     finally:
         reset_config_manager()
 

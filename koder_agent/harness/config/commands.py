@@ -31,6 +31,8 @@ _EFFECTIVE_ENV_KEYS: dict[str, str] = {
     "model.small_model": "KODER_SMALL_MODEL",
     "model.small_model_context_window": "KODER_SMALL_MODEL_CONTEXT_WINDOW",
     "model.reasoning_effort": "KODER_REASONING_EFFORT",
+    "model.prompt_cache.mode": "KODER_PROMPT_CACHE_MODE",
+    "model.prompt_cache.endpoint_protocol": "KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL",
     "harness.task_delegate_max_batch_size": "KODER_TASK_DELEGATE_MAX_BATCH_SIZE",
     "harness.task_delegate_max_concurrency": "KODER_TASK_DELEGATE_MAX_CONCURRENCY",
 }

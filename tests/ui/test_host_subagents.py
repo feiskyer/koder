@@ -205,12 +205,9 @@ class Fixture:
         return {label: (lambda _c, _i, label=label: blocked(label)) for label in self.labels}
 
     async def create_dev_agent(self, _tools, *, name, instructions_override, **_kwargs):
+        # Siblings share fixed instructions; the agent name carries the label.
         # Longest first so "Summarize docs" never matches a longer label's text.
-        label = next(
-            label
-            for label in sorted(self.labels, key=len, reverse=True)
-            if label in instructions_override
-        )
+        label = next(label for label in sorted(self.labels, key=len, reverse=True) if label in name)
         model = ChildModel(self.steps[label])
         self.models[label] = model
         return Agent(

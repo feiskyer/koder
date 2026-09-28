@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from koder_agent.harness import session_flow
+from koder_agent.harness.prompt_context import InitialContext
 from koder_agent.tools.todo import TodoRuntimeIdentity, TodoStore
 from tests.harness.test_session_flow_stdin import _FakeInteractivePrompt
 
@@ -74,7 +75,7 @@ def _patch_runtime(monkeypatch, *, interactive=False):
 
     monkeypatch.setattr(session_flow, "get_config", lambda: fake_config)
     monkeypatch.setattr(session_flow, "get_config_manager", lambda: fake_manager)
-    monkeypatch.setattr(session_flow, "load_context", _async_value(""))
+    monkeypatch.setattr(session_flow, "load_initial_context", _async_value(InitialContext("")))
     monkeypatch.setattr("koder_agent.utils.setup_openai_client", lambda: None)
     monkeypatch.setattr("koder_agent.core.scheduler.AgentScheduler", _FakeScheduler)
     monkeypatch.setattr("koder_agent.harness.session_flow._read_piped_stdin", lambda: None)
@@ -644,7 +645,7 @@ def test_main_session_agent_initial_prompt_is_prepended(monkeypatch, tmp_path):
 
     class _PromptScheduler(_FakeScheduler):
         async def handle(
-            self, prompt: str, render_output: bool = True, multimodal_input=None
+            self, prompt: str, render_output: bool = True, multimodal_input=None, prepared_turn=None
         ) -> str:
             captured_prompts.append(prompt)
             return "ok"
@@ -654,7 +655,7 @@ def test_main_session_agent_initial_prompt_is_prepended(monkeypatch, tmp_path):
         fake_manager = SimpleNamespace(get_effective_value=lambda _value, _default: None)
         monkeypatch.setattr(session_flow, "get_config", lambda: fake_config)
         monkeypatch.setattr(session_flow, "get_config_manager", lambda: fake_manager)
-        monkeypatch.setattr(session_flow, "load_context", _async_value(""))
+        monkeypatch.setattr(session_flow, "load_initial_context", _async_value(InitialContext("")))
         monkeypatch.setattr("koder_agent.utils.setup_openai_client", lambda: None)
         monkeypatch.setattr("koder_agent.core.scheduler.AgentScheduler", _PromptScheduler)
         monkeypatch.setattr("koder_agent.harness.session_flow._read_piped_stdin", lambda: None)

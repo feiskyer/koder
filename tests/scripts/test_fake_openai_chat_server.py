@@ -1115,6 +1115,40 @@ def test_retry_main_identity_accepts_only_its_exact_koder_context(tmp_path, inst
     assert [event["marker"] for event in events] == ["retry-tool-issued"]
 
 
+@pytest.mark.parametrize("instructions", [False, True])
+def test_retry_main_identity_accepts_koders_structured_first_turn(tmp_path, instructions):
+    handler, _output, events = _retry_replay(tmp_path)
+    agents = "# Test project\n\nUse deterministic local outputs.\n"
+    (tmp_path / "AGENTS.md").write_text(agents)
+    context = f"Context:\nWorking directory: {tmp_path.resolve()}"
+    if instructions:
+        context += f"\n\nAGENTS.md content:\n{agents}"
+    body = _retry_request()
+    body["messages"][0]["content"] = [
+        {"type": "text", "text": f"{context}\n\n"},
+        {"type": "text", "text": fixture._RETRY_PROMPT},
+    ]
+    handler._handle_retry_scenario(body)
+    assert [event["marker"] for event in events] == ["retry-tool-issued"]
+
+
+@pytest.mark.parametrize("change", ["wrong-cwd", "suffix", "image"])
+def test_structured_first_turn_identity_stays_exact(tmp_path, change):
+    context = f"Context:\nWorking directory: {tmp_path.resolve()}\n\n"
+    task = {"type": "text", "text": fixture._RETRY_PROMPT}
+    if change == "wrong-cwd":
+        context = "Context:\nWorking directory: /not-the-owned-repo\n\n"
+    elif change == "suffix":
+        task = {"type": "text", "text": fixture._RETRY_PROMPT + " and more"}
+    else:
+        task = {"type": "image_url", "image_url": {"url": "synthetic"}}
+    content = [{"type": "text", "text": context}, task]
+    handler = object.__new__(fixture._Handler)
+    handler.retry_workspace = tmp_path
+    assert handler._retry_user_intent(content) is None
+    assert not fixture._approval_user_intent(content, tmp_path)
+
+
 @pytest.mark.parametrize("mode", ["streaming_tool_retry_429", "streaming_tool_disconnect"])
 @pytest.mark.parametrize("phase", ["await_result", "injected"])
 @pytest.mark.parametrize(
@@ -1529,9 +1563,17 @@ def _approval_observe(tmp_path, mode, *, completed=True):
     ]
 
 
+@pytest.mark.parametrize("structured", [False, True], ids=["plain", "structured"])
 @pytest.mark.parametrize("mode", fixture._APPROVAL_SCENARIOS)
-def test_approval_fixture_issues_exact_calls_with_independent_pending_proof(tmp_path, mode):
+def test_approval_fixture_issues_exact_calls_with_independent_pending_proof(
+    tmp_path, mode, structured
+):
     handler, body, output, _events = _approval_replay(tmp_path, mode)
+    if structured:
+        body["messages"][0]["content"] = [
+            {"type": "text", "text": f"Context:\nWorking directory: {tmp_path.resolve()}\n\n"},
+            {"type": "text", "text": fixture._APPROVAL_PROMPT},
+        ]
     handler._handle_approval_scenario(body)
     assert output == [("calls", fixture._approval_calls(mode))]
     _approval_observe(tmp_path, mode, completed=False)
@@ -1736,3 +1778,184 @@ def test_approval_request_and_file_bounds_fail_closed(tmp_path):
     alias.symlink_to(path)
     with pytest.raises(OSError):
         fixture._approval_read(alias)
+
+
+def _serve_ux_script(tmp_path):
+    class Handler(_Handler):
+        response_text = "unused"
+        log_file = tmp_path / "ux-cache.jsonl"
+        scenario = fixture._UX_SCENARIO
+        stream_delay = 0.0
+
+    server = _ReusableHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    return server, worker, Handler.log_file
+
+
+def _stop_ux_script(server, worker):
+    server.shutdown()
+    server.server_close()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+
+
+def test_ux_cache_script_reports_a_cold_then_a_warm_prompt_cache_over_the_wire(tmp_path):
+    from openai import DefaultHttpxClient, OpenAI
+
+    server, worker, log = _serve_ux_script(tmp_path)
+
+    def stream(client, text):
+        chunks = list(
+            client.chat.completions.create(
+                model="fixture",
+                messages=[{"role": "user", "content": f"User request: {text}"}],
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        )
+        reply = "".join(c.choices[0].delta.content or "" for c in chunks if c.choices)
+        return reply, chunks[-1].usage
+
+    try:
+        with OpenAI(
+            api_key="synthetic",
+            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            max_retries=0,
+            timeout=10,
+            http_client=DefaultHttpxClient(trust_env=False),
+        ) as client:
+            cold_reply, cold = stream(client, "first UX_CACHE")
+            # A non-stream auxiliary call (e.g. a title) never advances the cache state.
+            title = client.chat.completions.create(
+                model="fixture", messages=[{"role": "user", "content": "UX_CACHE"}]
+            )
+            warm_reply, warm = stream(client, "second UX_CACHE")
+            _plain_reply, plain = stream(client, "no script")
+    finally:
+        _stop_ux_script(server, worker)
+
+    assert cold_reply == warm_reply == "UX_CACHE_FINAL prompt cache usage reported."
+    assert title.choices[0].message.content == "UX walkthrough session"
+    assert title.usage.prompt_tokens_details is None
+    for usage, cached in ((cold, 0), (warm, fixture._UX_CACHE_READ_TOKENS)):
+        assert (usage.prompt_tokens, usage.completion_tokens) == (1234, 321)
+        details = usage.prompt_tokens_details.model_dump()
+        assert details["cached_tokens"] == cached
+        # The explicit write counter is what keeps cache details known downstream.
+        assert details["cache_write_tokens"] == 0
+    # Other scripts keep their usage without cache details (unknown, not zero).
+    assert plain.prompt_tokens == 1234 and plain.prompt_tokens_details is None
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    ux = [event for event in events if event.get("marker") == "ux-request"]
+    assert [(event["script"], event.get("cached_tokens")) for event in ux] == [
+        ("CACHE", 0),
+        ("CACHE", fixture._UX_CACHE_READ_TOKENS),
+        ("DEFAULT", None),
+    ]
+
+
+@pytest.mark.asyncio
+# LiteLLM's stream chunk check reads Pydantic's deprecated instance attributes
+# (litellm_core_utils/model_response_utils.py; third-party, can't fix).
+@pytest.mark.filterwarnings(
+    "ignore:Accessing the 'model_(computed_)?fields' attribute on the instance"
+    ":DeprecationWarning:litellm"
+)
+async def test_ux_cache_usage_keeps_known_cache_details_through_litellm(tmp_path):
+    from dataclasses import replace
+
+    from koder_agent.core.usage_accounting import normalize_chat_usage
+    from koder_agent.core.usage_tracker import UsageTracker, format_percent
+    from koder_agent.litellm_cost_map import get_litellm
+
+    litellm = get_litellm()
+    server, worker, _log = _serve_ux_script(tmp_path)
+    tracker = UsageTracker()
+    try:
+        for text in ("first UX_CACHE", "second UX_CACHE"):
+            stream = await litellm.acompletion(
+                model="openai/koder-fixture",
+                api_base=f"http://127.0.0.1:{server.server_port}/v1",
+                api_key="synthetic",
+                messages=[{"role": "user", "content": text}],
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+            usages = [chunk.usage async for chunk in stream if getattr(chunk, "usage", None)]
+            record = normalize_chat_usage(usages[-1])
+            assert record.cache_details_known and record.usage_quality == "reported"
+            tracker.record_request(
+                replace(record, public_model="openai/koder-fixture", operation_kind="main")
+            )
+    finally:
+        _stop_ux_script(server, worker)
+
+    summary = tracker.summary()
+    assert (summary.input_total, summary.cache_read_tokens, summary.input_uncached) == (
+        2468,
+        1024,
+        1444,
+    )
+    assert summary.cache_coverage == 1.0
+    assert format_percent(summary.cache_hit_rate) == "41%"
+
+
+def test_cache_scenario_expectations_follow_the_fixture_usage():
+    import re
+
+    from koder_agent.core.usage_tracker import format_percent
+
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[1] / "e2e" / "tui_feature_scenarios.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    scenario = manifest["features"]["usage-cache-hit-rate"]
+    assert scenario["fake_openai"]["scenario"] == fixture._UX_SCENARIO
+    prompt = fixture._UX_USAGE["prompt_tokens"]
+    cold, warm = (
+        fixture._ux_usage("CACHE", count)["prompt_tokens_details"]["cached_tokens"]
+        for count in (1, 2)
+    )
+    after_one = format_percent(cold / prompt)
+    after_two = format_percent((cold + warm) / (2 * prompt))
+    assert (after_one, after_two) == ("0%", "41%")
+
+    first, second, cost, exit_turn = scenario["turns"]
+    assert "UX_CACHE" in first["send"] and "UX_CACHE" in second["send"]
+    status = " koder-fixture · ~/repo (main) · 1% context · cache {} · default mode"
+    for turn, label, other in ((first, after_one, after_two), (second, after_two, after_one)):
+        # Each turn anchors the whole status line, with the rate right after context.
+        (pattern,) = turn["expect_regex"]
+        assert re.search(pattern, f"reply\n{status.format(label)}\n")
+        assert not re.search(pattern, f"reply\n{status.format(other)}\n")
+    assert second["expect_not"] == [f"cache {after_one}"]
+    assert cost["send"] == "/cost"
+    # The title request's non-streaming usage reports input without a cache split.
+    title = fixture._Handler._chat_completion(SimpleNamespace(response_text=""), {}, "")
+    unsplit = title["usage"]["prompt_tokens"]
+    assert "prompt_tokens_details" not in title["usage"]
+    reads, uncached = cold + warm, 2 * prompt - cold - warm
+    for expected in (
+        f"cache_hit_rate: {after_two} (cache details known for 2 of 3 requests)",
+        f"cache_read_tokens: {reads}",
+        "cost: unavailable",
+        f"input_uncached_tokens: {uncached} (partial: {unsplit} input tokens unclassified)",
+    ):
+        assert expected in cost["expect_all"]
+    # The per-model split adds up to its input total instead of dropping the title input.
+    assert any(
+        item.startswith(
+            f"openai/koder-fixture: 3 requests · input {2 * prompt + unsplit} (uncached "
+            f"{uncached}, cache read {reads}, cache write 0, unclassified {unsplit}) · "
+        )
+        for item in cost["expect_all"]
+    )
+    assert exit_turn["keys"] == ["C-d"]
+    assert any(f"· {after_two} cached" in pattern for pattern in exit_turn["expect_regex"])
+    assert scenario["post_assertions"][0]["file_occurrences"][1] == {
+        '"script": "CACHE"': 2,
+        f'"cached_tokens": {cold}': 1,
+        f'"cached_tokens": {warm}': 1,
+    }

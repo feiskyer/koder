@@ -3,6 +3,10 @@
 These verify the wiring point described in the scheduler NOTE: tool outputs are
 persisted through ``add_items``, so that override is where oversized single tool
 results get truncated before hitting disk (and being re-read into future turns).
+
+Storage truncates only where the configured route does not cache its session
+history (prompt cache design 7.2.2), so every test here pins such a route;
+tests/harness/memory/test_hybrid_truncation.py covers the caching routes.
 """
 
 import os
@@ -10,8 +14,26 @@ from contextlib import ExitStack, closing
 
 import pytest
 
+import koder_agent.config.manager as config_manager
 from koder_agent.core.session import EnhancedSQLiteSession
-from koder_agent.harness.memory.micro_compact import DEFAULT_MAX_RESULT_CHARS, ENABLED_ENV
+from koder_agent.harness.memory.micro_compact import (
+    DEFAULT_MAX_RESULT_CHARS,
+    ENABLED_ENV,
+    TRUNCATION_MARKER,
+)
+
+
+@pytest.fixture(autouse=True)
+def non_caching_route(monkeypatch, tmp_path):
+    """An undeclared loopback endpoint: history caching is not effective."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(config_manager, "_config_manager", None)
+    monkeypatch.setenv("KODER_MODEL", "openai/koder-micro-fixture")
+    monkeypatch.setenv("KODER_BASE_URL", "http://127.0.0.1:9/v1")
+    for name in ("KODER_PROMPT_CACHE_MODE", "KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -161,6 +183,37 @@ async def test_custom_threshold_via_env(session_factory, monkeypatch):
     assert "output truncated" in fco["output"]
     # Head kept ~1000 chars + marker.
     assert len(fco["output"]) < 1300
+
+
+@pytest.mark.asyncio
+async def test_rewriting_stored_truncated_items_keeps_their_bytes(
+    session_factory, monkeypatch, tmp_path
+):
+    """Fork/teammate seeds re-write stored items; truncation must not run twice."""
+    monkeypatch.delenv(ENABLED_ENV, raising=False)
+    monkeypatch.delenv("KODER_MICRO_COMPACT_MAX_CHARS", raising=False)
+    parent = session_factory("s-parent")
+    await parent.add_items(
+        [
+            {"type": "function_call", "call_id": "a", "name": "grep", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": "A" * 30_000},
+            {"role": "tool", "content": "T" * 30_000, "tool_call_id": "t"},
+        ]
+    )
+    stored = await parent.get_items()
+    marker = TRUNCATION_MARKER.format(original=30_000, truncated=DEFAULT_MAX_RESULT_CHARS)
+    assert stored[1]["output"].endswith(marker)
+    assert stored[2]["content"].endswith(marker)
+
+    child = session_factory("s-child")
+    seen = tmp_path / "seen.txt"
+    seen.write_text("read before the seed\n", encoding="utf-8")
+    child.file_read_state.record_read(str(seen))
+    await child.add_items(stored)
+
+    assert await child.get_items() == stored
+    # Nothing was re-truncated, so the child's read evidence stays valid.
+    assert child.file_read_state.has_been_read(str(seen))
 
 
 @pytest.mark.asyncio

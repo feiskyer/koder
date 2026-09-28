@@ -417,7 +417,9 @@ def test_direct_skill_invocation_runs_forked_skill_via_agent_service(tmp_path, m
     from koder_agent.harness.agents.service import AgentService
 
     class _AgentService(AgentService):
-        async def run_sync(self, *, agent_definition, prompt, seed_items=None, cwd=None):
+        async def run_sync(
+            self, *, agent_definition, prompt, seed_items=None, seed_layout=None, cwd=None
+        ):
             return f"{agent_definition.agent_type}: {prompt}"
 
     service = _AgentService(output_root=tmp_path / "agents")

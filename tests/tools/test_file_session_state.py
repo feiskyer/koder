@@ -10,6 +10,7 @@ import pytest_asyncio
 from koder_agent.core.session import EnhancedSQLiteSession
 from koder_agent.harness.agents.runtime_context import agent_session_scope
 from koder_agent.tools import file as file_tools
+from koder_agent.tools.compat import DEFAULT_MAX_TOOL_OUTPUT_CHARS
 from koder_agent.tools.file_state import ReadFileState
 
 
@@ -35,6 +36,14 @@ async def conversations(tmp_path, monkeypatch):
 
 async def invoke(tool, **arguments):
     return await tool.on_invoke_tool(None, json.dumps(arguments))
+
+
+def write_lines(path, count):
+    """Write ``count`` lines that read_file renders as 97 characters each."""
+    path.write_text(
+        "".join(f"line {index:04d} " + "x" * 80 + "\n" for index in range(count)),
+        encoding="utf-8",
+    )
 
 
 @pytest.mark.parametrize(
@@ -234,6 +243,11 @@ async def test_history_changes_invalidate_only_the_owning_sessions_state(
         elif operation == "pop":
             assert await first.pop_item() == original[-1]
         else:
+            # Only a route that does not cache session history truncates on save
+            # (prompt cache design 7.2.2); an undeclared loopback endpoint is one.
+            monkeypatch.setenv("KODER_MODEL", "openai/koder-fixture")
+            monkeypatch.setenv("KODER_BASE_URL", "http://127.0.0.1:9/v1")
+            monkeypatch.delenv("KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL", raising=False)
             monkeypatch.setenv("KODER_MICRO_COMPACT", "1")
             monkeypatch.setenv("KODER_MICRO_COMPACT_MAX_CHARS", "5")
             await first.add_items(original[1:])
@@ -284,6 +298,73 @@ async def test_close_releases_only_its_own_file_evidence(conversations):
     first.close()
     assert not first_state.has_been_read(str(conversations.path))
     assert second_state.has_been_read(str(conversations.path))
+
+
+@pytest.mark.asyncio
+async def test_read_within_the_tool_output_cap_stays_a_full_read(conversations, monkeypatch):
+    monkeypatch.delenv("KODER_MAX_TOOL_OUTPUT_CHARS", raising=False)
+    path = conversations.root / "medium.txt"
+    write_lines(path, 255)
+    session = conversations.create("medium")
+    with agent_session_scope(session):
+        output = await invoke(file_tools.read_file, path=str(path))
+        # About 25k characters: above the storage micro-compaction threshold,
+        # within the tool-output cap, so the model saw the whole file.
+        assert 20_000 < len(output) <= DEFAULT_MAX_TOOL_OUTPUT_CHARS
+        assert "truncated" not in output
+        assert not file_tools.get_file_state().is_partial_view(str(path))
+        result = await invoke(
+            file_tools.edit_file, path=str(path), old_string="line 0000 ", new_string="LINE 0000 "
+        )
+    assert result.startswith(f"Successfully edited {path}")
+
+
+@pytest.mark.asyncio
+async def test_read_cut_by_the_tool_output_cap_is_partial_and_blocks_edits(
+    conversations, monkeypatch
+):
+    # Save-time micro-truncation would invalidate the evidence and so mask a
+    # wrongly recorded full read; keep it out of the picture.
+    monkeypatch.setenv("KODER_MICRO_COMPACT", "0")
+    monkeypatch.delenv("KODER_MAX_TOOL_OUTPUT_CHARS", raising=False)
+    token_cap_cuts = []
+    truncate_by_tokens = file_tools.truncate_text_by_tokens
+
+    def recording_truncate(text):
+        displayed = truncate_by_tokens(text)
+        token_cap_cuts.append(displayed != text)
+        return displayed
+
+    monkeypatch.setattr(file_tools, "truncate_text_by_tokens", recording_truncate)
+    path = conversations.root / "large.txt"
+    write_lines(path, 510)
+    session = conversations.create("large")
+    with agent_session_scope(session):
+        output = await invoke(file_tools.read_file, path=str(path))
+        state = file_tools.get_file_state()
+    # About 50k rendered characters: under read_file's token cap, over the
+    # tool-output character cap that the function_tool wrapper applies.
+    assert token_cap_cuts == [False]
+    assert len(output) <= DEFAULT_MAX_TOOL_OUTPUT_CHARS
+    assert "...[truncated" in output
+
+    await session.add_items(
+        [
+            {"type": "function_call", "call_id": "read", "name": "read_file", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "read", "output": output},
+        ]
+    )
+    assert state.has_been_read(str(path))
+    assert state.is_partial_view(str(path))
+    with agent_session_scope(session):
+        result = await invoke(
+            file_tools.edit_file, path=str(path), old_string="line 0000 ", new_string="LINE 0000 "
+        )
+        # Nor may a re-read claim the whole file is already in context.
+        reread = await invoke(file_tools.read_file, path=str(path))
+    assert result == "File was only partially read. Read the full file before editing."
+    assert path.read_text(encoding="utf-8").startswith("line 0000 ")
+    assert reread == output
 
 
 @pytest.mark.asyncio

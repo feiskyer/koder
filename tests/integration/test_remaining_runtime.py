@@ -119,13 +119,15 @@ async def test_memory_injection_into_prompt(tmp_path):
                 # First turn - should inject memory
                 await scheduler.handle("Tell me about testing", render_output=False)
 
-                # Verify Runner.run was called with modified input containing memory
+                # The memories are their own block, ahead of the unchanged task.
                 mock_run.assert_called_once()
                 call_args = mock_run.call_args[0]
-                user_input = call_args[1]  # Second positional arg is the user_input
-                assert "[Relevant memories from previous sessions]" in user_input
-                assert "Test Memory" in user_input
-                assert "This is test memory content." in user_input
+                [message] = call_args[1]  # Second positional arg is the run input
+                memory, task = message["content"]
+                assert memory["text"].startswith("[Relevant memories from previous sessions]")
+                assert "Test Memory" in memory["text"]
+                assert "This is test memory content." in memory["text"]
+                assert task == {"type": "input_text", "text": "Tell me about testing"}
 
 
 @pytest.mark.asyncio

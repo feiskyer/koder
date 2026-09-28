@@ -44,6 +44,7 @@ from tenacity import (
 
 from ..auth.tool_utils import clean_json_schema
 from ..config import get_config
+from ..core.usage_collector import current_request_observation, observe_request, observing
 from ..core.working_indicator import working_indicator
 from ..harness.agents.definitions import get_agent_definitions
 from ..harness.execution_context import get_execution_cwd
@@ -59,11 +60,21 @@ from ..utils.client import (
     LITELLM_RETRYABLE_ERRORS,
     get_configured_context_window,
     get_model_client_snapshot,
+    replay_vetoed,
 )
 from ..utils.model_info import get_maximum_output_tokens, should_use_reasoning_param
 from ..utils.prompts import KODER_SYSTEM_PROMPT
 from .call_ids import CallIdDisambiguator, seen_call_ids
 from .oauth_model import OAuthAwareLitellmModel
+from .request_context import (
+    PromptCacheEndpoint,
+    RequestBinding,
+    current_request_binding,
+    litellm_endpoint,
+    native_responses_endpoint,
+    request_binding_scope,
+    resolve_request_binding,
+)
 from .responses_compat import (
     check_responses_request_budget,
     close_provider_stream,
@@ -102,14 +113,38 @@ class PreflightOpenAIResponsesModel(OpenAIResponsesModel):
     Hooking the SDK request builder keeps native auth, tracing, streaming,
     request IDs, and response parsing intact. The returned kwargs are the same
     object the SDK passes to ``client.responses.create`` immediately afterward.
+    A request of a bound owner carries its prompt-cache fields (design 4.5):
+    the budget gate checks the rendered kwargs, and the request snapshot and
+    prefix diagnostic are recorded once the request was sent.
     """
 
     def __init__(self, *args, context_window: int, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.context_window = max(1, int(context_window))
 
+    def prompt_cache_endpoint(self) -> PromptCacheEndpoint:
+        """This model's endpoint for prompt-cache capability matching (design 4.1)."""
+        return native_responses_endpoint(str(self.model), getattr(self, "_client", None))
+
+    def _request_binding(self) -> RequestBinding | None:
+        """The request's prompt-cache binding: a stream copy's own, else the awaiting call's."""
+        binding = getattr(self, "_koder_binding", None)
+        return binding if binding is not None else current_request_binding(self)
+
+    def _bound_copy(self, binding: RequestBinding) -> "PreflightOpenAIResponsesModel":
+        """A per-request copy carrying ``binding``; a stream holds no ContextVar across yields."""
+        from copy import copy
+
+        request_model = copy(self)
+        request_model._koder_binding = binding
+        return request_model
+
     def _build_response_create_kwargs(self, *args, **kwargs) -> dict[str, Any]:
         create_kwargs = super()._build_response_create_kwargs(*args, **kwargs)
+        binding = self._request_binding()
+        if binding is not None:
+            model_settings = kwargs["model_settings"] if "model_settings" in kwargs else args[2]
+            create_kwargs = binding.render_responses(create_kwargs, model_settings)
         check_responses_request_budget(
             create_kwargs,
             context_window=self.context_window,
@@ -117,17 +152,112 @@ class PreflightOpenAIResponsesModel(OpenAIResponsesModel):
         )
         return create_kwargs
 
+    def _observe_request(self):
+        from agents.models._retry_runtime import should_disable_provider_managed_retries
+        from agents.models.openai_client_utils import is_official_openai_client
+
+        client = getattr(self, "_client", None)
+        return observe_request(
+            model=str(self.model),
+            transport_kind="native_responses",
+            # The official API reports cache writes wherever it bills them.
+            absent_write_is_zero=client is not None and is_official_openai_client(client),
+            # AsyncOpenAI retries failed attempts itself, out of this wrapper's
+            # sight, unless the Runner's retry policy turned that off.
+            attempts_known=should_disable_provider_managed_retries()
+            or getattr(client, "max_retries", None) == 0,
+        )
+
+    async def _fetch_response(self, *args, **kwargs):
+        binding = self._request_binding()
+        try:
+            response = await super()._fetch_response(*args, **kwargs)
+        except Exception as error:
+            if binding is not None:
+                binding.responses_rejected(error)
+            raise
+        if binding is not None:
+            binding.responses_sent()
+        observation = current_request_observation()
+        if observation is not None:
+            # The SDK returns a failed or incomplete response like a completed one.
+            observation.note_response_status(response)
+        return response
+
+    async def get_response(
+        self,
+        system_instructions,
+        input,
+        model_settings,
+        tools,
+        output_schema,
+        handoffs,
+        tracing,
+        previous_response_id=None,
+        conversation_id=None,
+        prompt=None,
+    ):
+        observation = self._observe_request()
+        binding = resolve_request_binding(self, observation)
+        request_settings = model_settings
+        if (
+            observation.active
+            and dataclasses.is_dataclass(model_settings)
+            and not isinstance(model_settings, type)
+            and "preserve_raw_usage" in {item.name for item in dataclasses.fields(model_settings)}
+            and model_settings.preserve_raw_usage is not True
+        ):
+            # Only the raw snapshot tells a reported zero from an absent counter.
+            request_settings = dataclasses.replace(model_settings, preserve_raw_usage=True)
+        error = None
+        try:
+            with observing(observation), request_binding_scope(binding):
+                response = await super().get_response(
+                    system_instructions,
+                    input,
+                    request_settings,
+                    tools,
+                    output_schema,
+                    handoffs,
+                    tracing,
+                    previous_response_id=previous_response_id,
+                    conversation_id=conversation_id,
+                    prompt=prompt,
+                )
+            observation.observe_model_response(response)
+            if request_settings is not model_settings:
+                response.raw_usage = None  # The caller did not ask for raw usage.
+            return response
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            observation.close(error)
+
     async def stream_response(self, *args, **kwargs):
-        # Keep native generators with task-local scopes in this consuming task.
-        # Do not use the background close helper for an SDK generator.
-        async with aclosing(super().stream_response(*args, **kwargs)) as stream:
-            async for event in stream:
-                if failure := native_terminal_response_error(event):
-                    # Preserve the SDK's error and prior deltas. The already
-                    # terminal failure becomes an exception here, before the
-                    # SDK runner can abandon its model_run_owner generator.
-                    raise failure
-                yield event
+        observation = self._observe_request()
+        binding = resolve_request_binding(self, observation)
+        model = self if binding is None else self._bound_copy(binding)
+        error = None
+        try:
+            # Keep native generators with task-local scopes in this consuming task.
+            # Do not use the background close helper for an SDK generator.
+            async with aclosing(
+                super(PreflightOpenAIResponsesModel, model).stream_response(*args, **kwargs)
+            ) as stream:
+                async for event in stream:
+                    observation.note_event(event)
+                    if failure := native_terminal_response_error(event):
+                        # Preserve the SDK's error and prior deltas. The already
+                        # terminal failure becomes an exception here, before the
+                        # SDK runner can abandon its model_run_owner generator.
+                        raise failure
+                    yield event
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            observation.close(error)
 
 
 def _safe_mcp_name_part(value: str) -> str:
@@ -556,7 +686,7 @@ def _log_api_error_on_retry(details):
 
 def _nonstream_retry_allowed(state: RetryCallState) -> bool:
     exc = state.outcome.exception() if state.outcome is not None else None
-    if not isinstance(exc, LITELLM_RETRYABLE_ERRORS):
+    if not isinstance(exc, LITELLM_RETRYABLE_ERRORS) or replay_vetoed(exc):
         return False
     hint = retry_after_seconds(exc)
     return hint is None or hint <= MAX_RETRY_AFTER_SECONDS
@@ -615,6 +745,10 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         converted_tools = ResponsesConverter.convert_tools(tools, handoffs)
         return list_input, _to_dump_compatible(converted_tools.tools)
 
+    def prompt_cache_endpoint(self) -> PromptCacheEndpoint:
+        """This model's endpoint for prompt-cache capability matching (design 4.1)."""
+        return litellm_endpoint(str(self.model), self.base_url, transport=self._usage_transport())
+
     def _preflight_request(
         self,
         system_instructions: str | None,
@@ -623,20 +757,26 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         tools: list,
         output_schema,
         handoffs: list,
+        binding: RequestBinding | None = None,
     ) -> None:
-        """Reject each actual provider request before any provider I/O."""
+        """Reject each actual provider request before any provider I/O.
+
+        A chat request is estimated as rendered for its owner, as it is sent.
+        """
         if self._should_use_responses_api():
             input_items, converted_tools = self._converted_responses_request(input, tools, handoffs)
             instructions = system_instructions
             response_format = ResponsesConverter.get_response_format(output_schema)
         else:
-            input_items, converted_tools = self._converted_chat_request(
+            request = self._chat_request(
                 system_instructions,
                 input,
                 model_settings,
                 tools,
                 handoffs,
+                binding=binding if binding is not None else self._request_binding(),
             )
+            input_items, converted_tools = request.messages, request.tools
             instructions = None  # Included in converted chat messages above.
             response_format = ChatCompletionsConverter.convert_response_format(output_schema)
         estimate = estimate_model_request_preflight(
@@ -656,30 +796,49 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         return str(self.model).lower().removeprefix("litellm/").startswith("github_copilot/")
 
     def _clean_tools_for_github_copilot(self, tools: list) -> list:
-        """Clean tool schemas for GitHub Copilot compatibility.
+        """Return copies of the tools with Copilot-compatible schemas.
 
-        GitHub Copilot doesn't support $ref/$defs in JSON schemas.
+        GitHub Copilot doesn't support $ref/$defs in JSON schemas. Tools are
+        process-wide singletons, so they are copied rather than modified, and
+        each copy is cached per tool so every request and retry sends the same
+        schema bytes.
         """
         if not tools or not self._is_github_copilot():
             return tools
 
+        # Keyed by id(): each entry keeps its tool alive, so an id is never reused.
+        cache = getattr(self, "_copilot_tool_cache", None)
+        if cache is None:
+            cache = self._copilot_tool_cache = {}
+        cleaned_tools = []
         for tool in tools:
-            if not hasattr(tool, "params_json_schema"):
-                continue
+            entry = cache.get(id(tool))
+            if entry is None:
+                entry = (tool, self._copilot_tool_copy(tool))
+                cache[id(tool)] = entry
+            cleaned_tools.append(entry[1])
+        return cleaned_tools
 
-            try:
-                tool.params_json_schema = clean_json_schema(tool.params_json_schema)
-                if hasattr(tool, "strict_json_schema"):
-                    tool.strict_json_schema = False
+    @staticmethod
+    def _copilot_tool_copy(tool: Any) -> Any:
+        """Copy one tool with a cleaned schema; a tool without a schema is returned as is."""
+        import copy
 
-            except Exception as exc:
-                logger.debug(
-                    "Failed to clean tool schema for %s: %s",
-                    getattr(tool, "name", "unknown"),
-                    exc,
-                )
-
-        return tools
+        if not hasattr(tool, "params_json_schema"):
+            return tool
+        try:
+            cleaned = copy.copy(tool)
+            cleaned.params_json_schema = clean_json_schema(tool.params_json_schema)
+            if hasattr(cleaned, "strict_json_schema"):
+                cleaned.strict_json_schema = False
+        except Exception as exc:
+            logger.debug(
+                "Failed to clean tool schema for %s: %s",
+                getattr(tool, "name", "unknown"),
+                exc,
+            )
+            return tool
+        return cleaned
 
     def _should_use_responses_api(self) -> bool:
         """
@@ -701,6 +860,7 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         previous_response_id: str | None,
         stream: bool,
         prompt: Any | None,
+        binding: RequestBinding | None = None,
     ):
         if not hasattr(litellm, "aresponses"):
             raise RuntimeError(
@@ -804,7 +964,12 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
             context_window=self._effective_context_window(),
             model=str(self.model),
         )
-        return await litellm.aresponses(**aresponses_kwargs)
+        result = await litellm.aresponses(**aresponses_kwargs)
+        binding = binding if binding is not None else self._request_binding()
+        if binding is not None:
+            # This path keeps passthrough; its requests are still snapshotted and diagnosed.
+            binding.passthrough_sent(aresponses_kwargs, model_settings)
+        return result
 
     async def get_response(
         self,
@@ -819,28 +984,70 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         conversation_id: str | None = None,  # unused for LiteLLM responses
         prompt: Any | None = None,
     ) -> ModelResponse:
+        model_settings = _without_provider_retries(model_settings)
         owner = object()
         token = _RETRY_OWNER.set(owner)
+        # One observation per call; retries below are attempts of this call.
+        transport = self._usage_transport()
+        observation = observe_request(
+            model=str(self.model),
+            transport_kind=transport,
+            attempts_known=self._attempts_known(transport, model_settings),
+        )
+        binding = resolve_request_binding(self, observation)
+        error = None
         try:
-            response = await self._get_response_with_retries(
-                system_instructions,
-                input,
-                _without_provider_retries(model_settings),
-                tools,
-                output_schema,
-                handoffs,
-                tracing,
-                previous_response_id=previous_response_id,
-                conversation_id=conversation_id,
-                prompt=prompt,
-            )
+            with observing(observation), request_binding_scope(binding):
+                response = await self._get_response_with_retries(
+                    system_instructions,
+                    input,
+                    model_settings,
+                    tools,
+                    output_schema,
+                    handoffs,
+                    tracing,
+                    previous_response_id=previous_response_id,
+                    conversation_id=conversation_id,
+                    prompt=prompt,
+                )
+            observation.observe_model_response(response)
             output = getattr(response, "output", None)
             if isinstance(output, list):
                 response.output = CallIdDisambiguator(seen_call_ids(input)).rewrite_output(output)
             return response
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
             _RETRY_OWNER.reset(token)
             working_indicator.clear_retry(key=owner)
+            observation.close(error)
+
+    def _usage_transport(self) -> str:
+        """Transport kind recorded with this model's requests."""
+        from ..auth.oauth_routing import is_oauth_model
+
+        if self._should_use_responses_api():
+            return "litellm_responses"
+        try:
+            return "oauth" if is_oauth_model(str(self.model)) else "litellm_chat"
+        except ValueError:
+            return "litellm_chat"  # A malformed OAuth name fails at the request itself.
+
+    @staticmethod
+    def _attempts_known(transport: str, model_settings: ModelSettings) -> bool:
+        """Whether Koder's retry loop owns every provider attempt of a request.
+
+        ``_without_provider_retries`` turns LiteLLM's and the OpenAI SDK's own
+        retries off unless the caller kept them; OAuth adapters retry inside
+        their handlers.
+        """
+        extra_args = getattr(model_settings, "extra_args", None) or {}
+        return (
+            transport != "oauth"
+            and extra_args.get("num_retries") == 0
+            and extra_args.get("max_retries") == 0
+        )
 
     @retry(
         retry=_nonstream_retry_allowed,
@@ -905,6 +1112,13 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                 prompt=prompt,
             )
 
+            observation = current_request_observation()
+            if observation is not None:
+                # Before the terminal check: a failed response's usage is billed
+                # too. Raw usage keeps the zeros it reports, which the SDK usage
+                # below cannot tell from counters the provider left out.
+                observation.observe_responses_usage(getattr(response, "usage", None))
+                observation.note_response_status(response)
             failure = terminal_response_error(response)
             if failure is not None:
                 span_generation.set_error({"message": str(failure), "data": {}})
@@ -939,6 +1153,7 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         *,
         previous_response_id: str | None,
         prompt: Any | None,
+        binding: RequestBinding | None = None,
     ):
         """Stream via the custom LiteLLM Responses API path.
 
@@ -961,6 +1176,7 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                 previous_response_id=previous_response_id,
                 stream=True,
                 prompt=prompt,
+                binding=binding,
             )
 
             yielded_terminal = False
@@ -1042,6 +1258,9 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         """
         # Clean tools for GitHub Copilot compatibility
         cleaned_tools = self._clean_tools_for_github_copilot(tools)
+        # Resolved once at call entry and passed on explicitly: a generator
+        # never holds a ContextVar across its yields.
+        binding = resolve_request_binding(self)
         if not self._should_use_responses_api():
             self._preflight_request(
                 system_instructions,
@@ -1050,6 +1269,7 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                 cleaned_tools,
                 output_schema,
                 handoffs,
+                binding=binding,
             )
 
         model_settings = _without_provider_retries(model_settings)
@@ -1058,11 +1278,25 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
         # Scopes the spinner's retry notice to this stream: a concurrent
         # subagent's stream cannot clear it, and it never outlives the call.
         owner = object()
+        # One observation per call, resolved when the stream starts; retries
+        # below are attempts of this call.
+        transport = self._usage_transport()
+        observation = observe_request(
+            model=str(self.model),
+            transport_kind=transport,
+            attempts_known=self._attempts_known(transport, model_settings),
+        )
+        observed = {"koder_observation": observation} if observation.active else {}
+        if binding is not None:
+            binding.observation = observation
+            observed["koder_binding"] = binding
+        error = None
 
         try:
             while True:
                 attempt += 1
                 yielded_any = False
+                observation.begin_attempt()
                 try:
                     if self._should_use_responses_api():
                         source = self._stream_via_responses_api(
@@ -1075,6 +1309,7 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                             tracing,
                             previous_response_id=previous_response_id,
                             prompt=prompt,
+                            binding=binding,
                         )
                     else:
                         source = super().stream_response(
@@ -1088,6 +1323,7 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                             previous_response_id=previous_response_id,
                             conversation_id=conversation_id,
                             prompt=prompt,
+                            **observed,
                         )
 
                     # SDK generators own task-local tracing scopes. Closing them in
@@ -1095,6 +1331,7 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                     call_ids = CallIdDisambiguator(seen_call_ids(input))
                     async with aclosing(source):
                         async for chunk in source:
+                            observation.note_event(chunk)
                             if not yielded_any:
                                 # The retried attempt is answering: drop the notice.
                                 working_indicator.clear_retry(key=owner)
@@ -1103,8 +1340,10 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                     return
                 except LITELLM_RETRYABLE_ERRORS as exc:
                     # Once any chunk has been emitted downstream, a retry would
-                    # replay partial output. Propagate instead.
-                    if yielded_any or attempt >= max_tries:
+                    # replay partial output, and a vetoed response (a terminal
+                    # provider failure, even before any output) was already
+                    # processed. Propagate instead.
+                    if yielded_any or attempt >= max_tries or replay_vetoed(exc):
                         raise
                     # Honors Retry-After / "try again in Ns"; None = hint too long.
                     wait = _retry_wait_seconds(exc, attempt)
@@ -1121,8 +1360,12 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
                     )
                     await asyncio.sleep(wait)
                     continue
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
             working_indicator.clear_retry(key=owner)
+            observation.close(error)
 
 
 def _get_skills_metadata(config) -> str:
@@ -1226,12 +1469,11 @@ async def create_dev_agent(
     config = get_config()
     mcp_servers = _mcp_servers
 
-    # Populate ToolSearch deferred tools registry with all available tools.
-    # KODER_ENABLE_TOOL_SEARCH controls deferred loading behaviour:
-    #   unset/true  — MCP tools deferred (names only), discovered via ToolSearch
-    #   false       — all MCP tools loaded upfront, no deferral
-    #   auto        — threshold mode: upfront if ≤10% of context, deferred otherwise
-    #   auto:N      — threshold mode with custom % (e.g. auto:5)
+    # Populate the ToolSearch index with every tool the agent sends. No schema
+    # is deferred: all tools, MCP tools included, are sent in full on every
+    # request, and ToolSearch only searches that registered set by name.
+    # KODER_ENABLE_TOOL_SEARCH=false leaves the index empty; any other value
+    # (unset, true, auto, auto:N) indexes the full tool list.
     from koder_agent.tools.tool_search import _set_deferred_tools
 
     tool_search_mode = (
@@ -1264,6 +1506,14 @@ async def create_dev_agent(
         # Enforce the definition on the assembled set, including MCP tools,
         # before anything is published to deferred discovery.
         tools = tool_filter(tools)
+    # MCP servers may list their tools in any order. Keep the fixed built-in
+    # order, then MCP tools by public name, so the same discovered set always
+    # sends the same tools prefix (design 7.3, C06).
+    mcp_ids = {id(tool) for tool in mcp_tools}
+    tools = [tool for tool in tools if id(tool) not in mcp_ids] + sorted(
+        (tool for tool in tools if id(tool) in mcp_ids),
+        key=lambda tool: getattr(tool, "name", ""),
+    )
 
     all_deferred = list(tools)  # Regular tools + prefixed MCP tools
     _set_deferred_tools(all_deferred if tool_search_mode != "false" else None)

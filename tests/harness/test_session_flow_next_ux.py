@@ -110,6 +110,37 @@ def test_exit_summary_hides_unknown_cost_and_shows_cache():
     assert "$" not in lines[0]
 
 
+@pytest.mark.parametrize(
+    ("cache_hit_rate", "expected"),
+    [(1024 / 2468, "41% cached"), (0.0, "0% cached"), (0.004, "<1% cached")],
+)
+def test_exit_summary_reports_the_cache_hit_rate_when_known(cache_hit_rate, expected):
+    summary = UsageSummary(
+        request_count=2,
+        input_tokens=2_468,
+        output_tokens=642,
+        cache_read_tokens=1_024,
+        cache_hit_rate=cache_hit_rate,
+        cost_unavailable=True,
+    )
+    lines = session_flow._exit_summary_lines(summary, "sid")
+    # The share replaces the raw cached count; an unknown cost is never shown.
+    assert lines[0] == f"Tokens: 2.5k in · 642 out · {expected}"
+
+
+def test_exit_summary_marks_a_partial_cost_as_a_known_subtotal():
+    summary = UsageSummary(
+        request_count=1,
+        input_tokens=1_000,
+        output_tokens=10,
+        total_cost=0.123,
+        cost_completeness="partial",
+    )
+    assert session_flow._exit_summary_lines(summary, "sid")[0] == (
+        "Tokens: 1k in · 10 out · $0.12+"
+    )
+
+
 def test_exit_summary_without_requests_only_offers_resume():
     lines = session_flow._exit_summary_lines(UsageSummary(), "sid")
     assert lines == ["Resume: koder --resume sid"]

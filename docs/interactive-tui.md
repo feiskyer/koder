@@ -144,6 +144,16 @@ model does not reprice earlier tokens. Unknown pricing is shown as unavailable
 (`$?`), including sessions that mix known and unknown prices. Known amounts remain
 a subtotal, not a complete vendor bill.
 
+The `cache N%` field is the session's cached share of prompt input: tokens the
+provider reported as cache reads, divided by the total input of the requests that
+reported cache details. It stays hidden until some request reports them, and it
+is the first field dropped after cost when the line is too narrow. Requests
+without cache details (some gateways, failed or cancelled requests) are not
+counted as misses; they lower the cache coverage instead, which `/usage` shows as
+"cache details known for N of M requests". Custom status commands receive the
+same values as `cache_hit_rate` and `cache_coverage` (fractions, `null` while
+unknown) in the `context_window` payload, marked with `usage_schema_version: 2`.
+
 An explicit context-window override is used by both the default status line and
 custom status commands, including for custom model names.
 

@@ -8,7 +8,7 @@ from .compat import (
     DuplicateJSONKeyError,
     InvalidJSONConstantError,
     StructuredOutputTooLargeError,
-    _get_max_tool_output_chars,
+    _get_max_json_tool_output_chars,
     function_tool,
     parse_json_with_limits,
     serialize_bounded_json,
@@ -33,7 +33,8 @@ def structured_output(data: str) -> str:
     if not data:
         return json.dumps({"result": None})
 
-    max_chars = _get_max_tool_output_chars()
+    # JSON is never cut, so it keeps the tool-output cap, not a smaller text limit.
+    max_chars = _get_max_json_tool_output_chars()
     if len(data) > max_chars:
         return tool_output_too_large_json(max_chars, original_chars=len(data))
 

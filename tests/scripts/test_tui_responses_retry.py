@@ -374,6 +374,21 @@ class ResponsesMocks(unittest.TestCase):
             }
         ]
         self.assertEqual(self.post(handler, body)[0], [200])
+        # Koder's structured first turn: the exact Context block, then the task.
+        handler = self.handler()
+        body = _request()
+        agents = handler.retry_workspace.joinpath("AGENTS.md").read_text()
+        body["input"][0]["content"] = [
+            {
+                "type": "input_text",
+                "text": (
+                    f"Context:\nWorking directory: {handler.retry_workspace}"
+                    f"\n\nAGENTS.md content:\n{agents}\n\n"
+                ),
+            },
+            {"type": "input_text", "text": fixture._RETRY_PROMPT},
+        ]
+        self.assertEqual(self.post(handler, body)[0], [200])
 
     def test_read_schema_rejects_nonstrict_or_chat_or_unchecked_constraints(self):
         for kind in (

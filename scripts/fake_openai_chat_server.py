@@ -170,6 +170,7 @@ _UX_SLOW = (
 )
 _UX_FINALS = {
     "AGENT": "UX_AGENT_FINAL both children finished: **sample.txt is fine**.",
+    "CACHE": "UX_CACHE_FINAL prompt cache usage reported.",
     "READ": "UX_READ_FINAL `sample.txt` has 12 lines and **2** Python files.",
     "FAIL": "UX_FAIL_FINAL the file is missing and the command failed.",
     "SHELL": "UX_SHELL_FINAL approval handled.",
@@ -188,6 +189,7 @@ _UX_FINALS = {
 _UX_SCRIPTS = (
     "ALWAYS429",
     "AGENT",
+    "CACHE",
     "EDIT2",
     "EDIT",
     "FAIL",
@@ -203,6 +205,11 @@ _UX_SCRIPTS = (
     "SUBCANCEL",
     "TODO",
 )
+# Final usage chunk of every streaming script.
+_UX_USAGE = {"prompt_tokens": 1234, "completion_tokens": 321, "total_tokens": 1555}
+# UX_CACHE reports prompt-cache usage: the first UX_CACHE request is cold, later
+# ones read a warm prefix, so two turns give a 1024 / 2468 = 41% hit rate.
+_UX_CACHE_READ_TOKENS = 1024
 # §13.1 steer: slow tool calls give the user time to type a steer message.
 _UX_STEER_SECONDS = 6
 _UX_STEER_MCP_TOOL = "mcp__steerfix__startup_echo"
@@ -230,12 +237,38 @@ def _ux_user_text(messages: Any) -> str:
             continue
         content = message.get("content")
         if isinstance(content, list):
-            content = " ".join(
-                str(block.get("text", "")) for block in content if isinstance(block, dict)
-            )
+            texts = [str(block.get("text", "")) for block in content if isinstance(block, dict)]
+            # A structured first turn leads with Koder's context and memory blocks.
+            while texts and texts[0].startswith(_KODER_CONTEXT_BLOCK_PREFIXES):
+                texts.pop(0)
+            content = " ".join(texts)
         text = content if isinstance(content, str) else ""
         return text.rsplit("User request: ", 1)[-1]
     return ""
+
+
+# Leading text of the implicit blocks of Koder's structured first turn.
+_KODER_CONTEXT_BLOCK_PREFIXES = ("Context:\n", "[Relevant memories from previous sessions]")
+
+
+def _structured_first_turn(content: Any, contexts: list[str]) -> str | None:
+    """Return the task of a structured first turn whose Context block is one of ``contexts``.
+
+    Koder sends the first user message as two exact text blocks: the Context
+    block (a ``contexts`` entry plus a blank line), then the task.
+    """
+    if not isinstance(content, list) or len(content) != 2:
+        return None
+    if not all(
+        isinstance(block, dict)
+        and set(block) == {"type", "text"}
+        and block["type"] in {"text", "input_text"}
+        and isinstance(block["text"], str)
+        for block in content
+    ):
+        return None
+    context, task = (block["text"] for block in content)
+    return task if context in {f"{framed}\n\n" for framed in contexts} else None
 
 
 def _ux_script(text: str) -> str | None:
@@ -443,6 +476,21 @@ def _ux_plan(script: str | None, rounds: int, retry_count: int) -> dict[str, Any
     return {"text": final, "piece": 6, "delay": 0.02}
 
 
+def _ux_usage(script: str | None, cache_requests: int = 0) -> dict[str, Any]:
+    """Final usage of one streaming request; ``cache_requests`` counts UX_CACHE so far.
+
+    Only UX_CACHE reports cache details. Its explicit write counter keeps them
+    known on a generic OpenAI-compatible route, which never assumes zero writes.
+    """
+    usage: dict[str, Any] = dict(_UX_USAGE)
+    if script == "CACHE":
+        usage["prompt_tokens_details"] = {
+            "cached_tokens": _UX_CACHE_READ_TOKENS if cache_requests > 1 else 0,
+            "cache_write_tokens": 0,
+        }
+    return usage
+
+
 def _approval_calls(mode: str) -> list[dict[str, Any]]:
     """Only these disposable append targets can be issued by this opt-in fixture."""
     return [
@@ -480,6 +528,16 @@ def _approval_read(path: Path, limit: int = _APPROVAL_MAX_PROOF) -> bytes:
 
 
 def _approval_user_intent(content: Any, workspace: Path | None) -> bool:
+    contexts = []
+    if workspace is not None:
+        prefix = f"Context:\nWorking directory: {workspace.resolve()}"
+        contexts.append(prefix)
+        instructions = workspace / "AGENTS.md"
+        if instructions.is_file() and not instructions.is_symlink():
+            text = _approval_read(instructions, 4096).decode("utf-8")
+            contexts.append(f"{prefix}\n\nAGENTS.md content:\n{text}")
+    if _structured_first_turn(content, contexts) == _APPROVAL_PROMPT:
+        return True
     if isinstance(content, list) and len(content) == 1:
         block = content[0]
         content = (
@@ -488,15 +546,7 @@ def _approval_user_intent(content: Any, workspace: Path | None) -> bool:
             else None
         )
     accepted = {_APPROVAL_PROMPT}
-    if workspace is not None:
-        prefix = f"Context:\nWorking directory: {workspace.resolve()}"
-        accepted.add(f"{prefix}\n\nUser request: {_APPROVAL_PROMPT}")
-        instructions = workspace / "AGENTS.md"
-        if instructions.is_file() and not instructions.is_symlink():
-            text = _approval_read(instructions, 4096).decode("utf-8")
-            accepted.add(
-                f"{prefix}\n\nAGENTS.md content:\n{text}\n\nUser request: {_APPROVAL_PROMPT}"
-            )
+    accepted.update(f"{framed}\n\nUser request: {_APPROVAL_PROMPT}" for framed in contexts)
     return isinstance(content, str) and content in accepted
 
 
@@ -687,7 +737,10 @@ def _responses_private_text(value: Any) -> bool:
 
 
 def _responses_user_intent(content: Any, workspace: Path) -> str | None:
-    if isinstance(content, list):
+    # Reuse only the exact owned-cwd/AGENTS envelope, never substring matching.
+    handler = object.__new__(_Handler)
+    handler.retry_workspace = workspace
+    if isinstance(content, list) and len(content) != 2:
         if (
             len(content) != 1
             or not isinstance(content[0], dict)
@@ -696,9 +749,6 @@ def _responses_user_intent(content: Any, workspace: Path) -> str | None:
         ):
             return None
         content = content[0]["text"]
-    # Reuse only the exact owned-cwd/AGENTS envelope, never substring matching.
-    handler = object.__new__(_Handler)
-    handler.retry_workspace = workspace
     return handler._retry_user_intent(content)
 
 
@@ -1310,6 +1360,7 @@ class _ReusableHTTPServer(ThreadingHTTPServer):
         self.approval = _ApprovalJourney()
         self.ux_lock = threading.Lock()
         self.ux_retry_count = 0
+        self.ux_cache_requests = 0
         self._requests_lock = threading.Lock()
         self._requests: set[socket.socket] = set()
         self._handlers: list[threading.Thread] = []
@@ -1627,12 +1678,19 @@ class _Handler(BaseHTTPRequestHandler):
             with self.server.ux_lock:
                 self.server.ux_retry_count += 1
                 retry_count = self.server.ux_retry_count
+        cache_requests = 0
+        if script == "CACHE":
+            with self.server.ux_lock:
+                self.server.ux_cache_requests += 1
+                cache_requests = self.server.ux_cache_requests
+        usage = _ux_usage(script, cache_requests)
         plan = _ux_plan(script, rounds, retry_count)
         tool_tail = _ux_tool_tail(messages)
         if script in {"STEER", "STEERMCP"} and "text" in plan:
             # Echo what the model actually saw in the tool result (§13.1).
             seen = "[Queued user input]" in tool_tail
             plan = {**plan, "text": plan["text"] + (" steer seen" if seen else " no steer")}
+        cache_details = usage.get("prompt_tokens_details")
         self._write_ux_event(
             "ux-request",
             script=script or "DEFAULT",
@@ -1640,6 +1698,8 @@ class _Handler(BaseHTTPRequestHandler):
             user=text[-200:],
             # Tool results since the request, only when there are any.
             **({"tool_tail": tool_tail} if tool_tail else {}),
+            # The cache reads this request reports, only when it reports any details.
+            **({"cached_tokens": cache_details["cached_tokens"]} if cache_details else {}),
             outcome="error" if "error" in plan else "tools" if "tools" in plan else "text",
         )
         if "error" in plan:
@@ -1700,7 +1760,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "created": int(time.time()),
                 "model": body.get("model") or "gpt-4.1",
                 "choices": [],
-                "usage": {"prompt_tokens": 1234, "completion_tokens": 321, "total_tokens": 1555},
+                "usage": usage,
             }
         )
         self._send_sse(chunks, delay=delay)
@@ -1963,15 +2023,9 @@ class _Handler(BaseHTTPRequestHandler):
             handle.write(json.dumps({"marker": marker, **evidence}, sort_keys=True) + "\n")
 
     def _retry_user_intent(self, content: Any) -> str | None:
-        if isinstance(content, list) and len(content) == 1:
-            block = content[0]
-            content = (
-                block.get("text")
-                if isinstance(block, dict) and block.get("type") == "text"
-                else None
-            )
         intents = (_RETRY_PROMPT, _RETRY_CONTINUE_PROMPT)
         accepted = {intent: intent for intent in intents}
+        prefixes = []
         if self.retry_workspace is not None:
             prefix = f"Context:\nWorking directory: {self.retry_workspace.resolve()}"
             prefixes = [prefix]
@@ -1988,6 +2042,16 @@ class _Handler(BaseHTTPRequestHandler):
                 (f"{framed}\n\nUser request: {intent}", intent)
                 for framed in prefixes
                 for intent in intents
+            )
+        task = _structured_first_turn(content, prefixes)
+        if task in intents:
+            return task
+        if isinstance(content, list) and len(content) == 1:
+            block = content[0]
+            content = (
+                block.get("text")
+                if isinstance(block, dict) and block.get("type") == "text"
+                else None
             )
         return accepted.get(content) if isinstance(content, str) else None
 

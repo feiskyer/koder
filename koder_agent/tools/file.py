@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from ..core.security import SecurityGuard
 from ..harness.checkpoint import record_pre_edit
 from ..harness.execution_context import execution_path
-from .compat import function_tool
+from .compat import _get_max_tool_output_chars, function_tool
 from .file_state import ReadFileState
 
 logger = logging.getLogger(__name__)
@@ -462,12 +462,15 @@ def read_file(path: str, offset: Optional[int] = None, limit: Optional[int] = No
                 logger.debug("Failed to register magic doc", exc_info=True)
 
         # Apply token truncation if needed. If the display content is actually
-        # truncated, the model never saw the whole file even for a full read, so
-        # the recorded read MUST be marked partial — otherwise edit_file's
-        # is_partial_view guard would wrongly allow a diff/string edit against a
-        # file the model only partially saw.
+        # truncated, here or afterwards by the function_tool wrapper's
+        # tool-output character cap, the model never saw the whole file even for
+        # a full read, so the recorded read MUST be marked partial — otherwise
+        # edit_file's is_partial_view guard would wrongly allow a diff/string edit
+        # against a file the model only partially saw.
         display_content = truncate_text_by_tokens(content)
-        was_truncated = display_content != content
+        was_truncated = (
+            display_content != content or len(display_content) > _get_max_tool_output_chars()
+        )
 
         # Track the read for staleness detection
         is_partial = offset is not None or limit is not None or was_truncated

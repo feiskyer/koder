@@ -478,7 +478,8 @@
         "recent user and assistant transcript entries are included in the LLM request",
         "the visible command output shows the provider answer without leaking provider credentials",
         "the fake provider request log proves the side question and context prompt were sent",
-        "the TUI remains usable after the side-question response"
+        "the TUI remains usable after the side-question response",
+        "/cost records the side question's provider-reported usage for the session under its own side_question operation"
       ],
       "acceptance_artifacts": [
         "usage capture",
@@ -487,7 +488,8 @@
         "provider-backed /btw answer capture",
         "fake provider request log",
         "post-answer /status capture",
-        "btw seed marker file"
+        "btw seed marker file",
+        "post-answer /cost capture"
       ],
       "turns": [
         {
@@ -528,6 +530,13 @@
           "expect_regex": [
             "(?m)^Status\\s*$",
             "(?m)^\\s*Commands\\s+\\d+\\s*$"
+          ]
+        },
+        {
+          "send": "/cost",
+          "expect_all": [
+            "model_requests: 1",
+            "side_question: 1 request · input 11 · output 7 · cache unknown"
           ]
         }
       ],
@@ -836,7 +845,8 @@
         "unexpected /compact arguments return usage guidance",
         "manual /compact reports a compacting notice and concise context-size reduction",
         "the session database is replaced with a summary plus kept tail messages",
-        "the TUI remains usable after compaction"
+        "the TUI remains usable after compaction",
+        "/cost records the summary request's provider-reported usage for the session under the compaction operation"
       ],
       "acceptance_artifacts": [
         "session seed shell capture",
@@ -844,7 +854,8 @@
         "compact command capture",
         "database proof shell capture",
         "summary command capture",
-        "compact-db-proof.txt"
+        "compact-db-proof.txt",
+        "post-compaction /cost capture"
       ],
       "turns": [
         {
@@ -879,6 +890,13 @@
           "send": "/summary",
           "expect_all": [
             "Session Summary:"
+          ]
+        },
+        {
+          "send": "/cost",
+          "expect_all": [
+            "model_requests: 1",
+            "compaction: 1 request · input 11 · output 7 · cache unknown"
           ]
         }
       ],
@@ -1423,8 +1441,8 @@
       "purpose": "Inspect, set, persist, reject invalid, and disable reasoning display through the TUI.",
       "acceptance_criteria": [
         "default reasoning display is off",
-        "summary mode persists to config and reloads the active agent",
-        "full mode persists to config and reloads the active agent",
+        "summary mode persists to config and reports agent_reloaded; the agent is kept unless the reasoning request settings change",
+        "full mode persists to config and reports agent_reloaded; the agent is kept unless the reasoning request settings change",
         "invalid values are rejected without changing state",
         "off mode persists as the final config value"
       ],
@@ -15817,7 +15835,7 @@
         "a deterministic usage snapshot can be seeded through the real usage tracker and vendored model cost map",
         "/cost reports exact requests, token totals, context tokens, and nonzero known-model cost",
         "/usage agrees with the seeded cost and token totals",
-        "an unknown-model usage snapshot reports token usage with zero cost instead of stale known-model pricing"
+        "an unknown-model usage snapshot reports its token usage with the cost unavailable and the reason (no price for the model), never a free zero cost or stale known-model pricing, and flags the history as legacy_unverified"
       ],
       "acceptance_artifacts": [
         "fresh /cost capture",
@@ -15878,7 +15896,14 @@
             "input_tokens: 100",
             "output_tokens: 50",
             "context_tokens: 150",
-            "cost: 0.0000"
+            "totally-unknown-model-xyz-99999: 1 legacy run · input 100 · output 50 · cache read 0 · cache write 0 · cost unavailable"
+          ],
+          "expect_order": [
+            "unknown-usage-fixture",
+            "requests: 1",
+            "cost: unavailable",
+            "cost_completeness: unknown (no price for totally-unknown-model-xyz-99999)",
+            "legacy_unverified: usage recorded before request-level accounting"
           ]
         }
       ],
@@ -16819,6 +16844,132 @@
         },
         {
           "path_not_exists": "$REPO/review-status-after.txt"
+        }
+      ]
+    },
+    "usage-cache-hit-rate": {
+      "remain_on_exit": true,
+      "validation_level": "acceptance",
+      "purpose": "Show the prompt-cache hit rate from provider-reported usage: the status line, /cost and the exit summary report sum(cache_read) / sum(input_total) over requests with known cache details, with coverage, and never show an unknown cost as free.",
+      "cli_args": [
+        "--session",
+        "usage-cache-hit-rate"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_SMALL_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-cache-usage-key",
+        "KODER_NO_UPDATE_CHECK": "1",
+        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "NO_PROXY": "*",
+        "KODER_UI_THEME": "dark"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "UX_FIXTURE_UNUSED",
+        "log_file": "$HOME/cache-usage-provider.jsonl",
+        "ready_file": "$HOME/cache-usage-provider.ready",
+        "scenario": "ux_script"
+      },
+      "acceptance_criteria": [
+        "after a first turn whose provider reports 0 of 1234 input tokens cached, the status line shows cache 0% right after the context field",
+        "after a second turn that reads 1024 of 1234 input tokens from cache, the status line shows cache 41% (1024 / 2468)",
+        "/cost reports cache reads and writes, uncached input, the hit rate with its request coverage, per-model and per-operation rows, and an unknown cost with its reason instead of a free $0",
+        "the title request's 11 input tokens, reported without a cache split, show as unclassified so the per-model split adds up to its input total instead of counting them as zero",
+        "the exit summary reports 41% cached and no dollar amount for the unpriced fixture model",
+        "the provider log records exactly one cold and one warm UX_CACHE request, and the v2 usage snapshot keeps their request-level cache reads"
+      ],
+      "acceptance_artifacts": [
+        "status line captures after the cold and the warm turn",
+        "/cost capture",
+        "exit summary capture (dead pane retained)",
+        "provider ux-request log",
+        "usage snapshot JSON"
+      ],
+      "turns": [
+        {
+          "send": "Report prompt cache usage UX_CACHE",
+          "capture": "visible",
+          "timeout": 30,
+          "expect_all": [
+            "UX_CACHE_FINAL prompt cache usage reported."
+          ],
+          "expect_regex": [
+            "(?m)^ koder-fixture · .+ · \\d+% context · cache 0% · default mode[ \\t]*$"
+          ]
+        },
+        {
+          "send": "Report prompt cache usage again UX_CACHE",
+          "capture": "visible",
+          "timeout": 30,
+          "expect_regex": [
+            "(?m)^ koder-fixture · .+ · \\d+% context · cache 41% · default mode[ \\t]*$"
+          ],
+          "expect_not": [
+            "cache 0%"
+          ]
+        },
+        {
+          "send": "/cost",
+          "capture": "visible",
+          "expect_all": [
+            "cache_read_tokens: 1024",
+            "cache_write_tokens: 0",
+            "cost: unavailable",
+            "input_uncached_tokens: 1444 (partial: 11 input tokens unclassified)",
+            "cache_hit_rate: 41% (cache details known for 2 of 3 requests)",
+            "cost_completeness: unknown (no price for openai/koder-fixture",
+            "per_model:",
+            "openai/koder-fixture: 3 requests · input 2479 (uncached 1444, cache read 1024, cache write 0, unclassified 11) · output 649 · cache 41% · cost unavailable",
+            "per_operation:",
+            "main: 2 requests · input 2468 (uncached 1444, cache read 1024, cache write 0) · output 642 · cache 41% · cost unavailable",
+            "title: 1 request · input 11 · output 7 · cache unknown · cost unavailable"
+          ],
+          "expect_not": [
+            "cost: 0.0000"
+          ]
+        },
+        {
+          "keys": [
+            "C-d"
+          ],
+          "capture": "history",
+          "timeout": 20,
+          "expect_all": [
+            "Resume: koder --resume ",
+            "Pane is dead (status 0"
+          ],
+          "expect_regex": [
+            "(?m)^Tokens: [^$\\n]* · 41% cached[^$\\n]*$"
+          ],
+          "expect_not": [
+            "Traceback"
+          ]
+        }
+      ],
+      "post_assertions": [
+        {
+          "file_occurrences": [
+            "$HOME/cache-usage-provider.jsonl",
+            {
+              "\"script\": \"CACHE\"": 2,
+              "\"cached_tokens\": 0": 1,
+              "\"cached_tokens\": 1024": 1
+            }
+          ]
+        },
+        {
+          "file_glob_contains": [
+            "$HOME/.koder/usage/*.json",
+            [
+              "\"schema_version\": 2",
+              "\"cache_read\": 1024",
+              "\"known_requests\": 2"
+            ]
+          ]
         }
       ]
     }

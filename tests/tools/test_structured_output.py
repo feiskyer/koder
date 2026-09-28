@@ -106,3 +106,23 @@ def test_duplicate_object_keys_are_rejected_explicitly():
     result = invoke_tool(structured_output, {"data": data})
 
     assert json.loads(result) == {"error": "duplicate_json_key", "key": "role"}
+
+
+def test_json_keeps_the_tool_output_cap_under_a_smaller_creation_limit(monkeypatch):
+    """A micro limit that applies at creation (design 7.2.2) cuts text, never JSON."""
+    from koder_agent.harness.memory.storage_policy import history_caching_effective
+
+    monkeypatch.setenv("KODER_MODEL", "openai/koder-structured-fixture")
+    monkeypatch.setenv("KODER_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL", "implicit_prefix")
+    monkeypatch.setenv("KODER_MICRO_COMPACT", "1")
+    monkeypatch.setenv("KODER_MICRO_COMPACT_MAX_CHARS", "10000")
+    monkeypatch.delenv("KODER_MAX_TOOL_OUTPUT_CHARS", raising=False)
+    assert history_caching_effective()
+    data = json.dumps({"answer": "a" * 15000})
+    oversized = json.dumps({"answer": "a" * 40000})
+
+    assert invoke_tool(structured_output, {"data": data}) == data
+    rejected = json.loads(invoke_tool(structured_output, {"data": oversized}))
+    assert rejected["error"] == "tool_output_too_large"
+    assert rejected["max_chars"] == 30000

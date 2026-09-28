@@ -7,18 +7,19 @@ from koder_agent.tools.fork_agent import (
 )
 
 
-def test_build_fork_context_from_messages():
-    """Should extract conversation messages for forking."""
+def test_build_fork_context_copies_items_in_order_with_system_items_in_place():
+    """System items are copied where they are, never extracted or moved to the front."""
     messages = [
         {"role": "system", "content": "You are a helper."},
         {"role": "user", "content": "Fix the bug in auth.py"},
         {"role": "assistant", "content": "I'll look at auth.py"},
+        {"role": "system", "content": "Files re-read after compaction: auth.py"},
         {"role": "user", "content": "Also check the tests"},
     ]
     ctx = build_fork_context(messages)
-    assert ctx.system_prompt == "You are a helper."
-    assert len(ctx.conversation_messages) == 3  # Excludes system
-    assert ctx.conversation_messages[0]["role"] == "user"
+    assert ctx.system_prompt is None
+    assert ctx.to_messages() == messages
+    assert all(copied is not item for copied, item in zip(ctx.to_messages(), messages))
 
 
 def test_build_fork_context_empty():

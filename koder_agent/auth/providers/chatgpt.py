@@ -37,6 +37,7 @@ from koder_agent.auth.constants import (
     OPENAI_TOKEN_URL,
 )
 from koder_agent.auth.tool_utils import merge_optional_params
+from koder_agent.core.usage_accounting import normalize_responses_usage
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +211,123 @@ class ChatGPTOAuthProvider(OAuthProvider):
             ]
 
         return models, status
+
+
+# Metered Responses usage fields, including the nested detail objects.
+_USAGE_FIELDS = ("input_tokens", "output_tokens")
+_USAGE_DETAIL_FIELDS = {
+    "input_tokens_details": ("cached_tokens", "cache_write_tokens"),
+    "output_tokens_details": ("reasoning_tokens",),
+}
+# Terminal events without a completed answer still carry the response's usage.
+_UNFINISHED_EVENTS = ("response.incomplete", "response.failed")
+_TERMINAL_EVENTS = ("response.completed", "response.done", *_UNFINISHED_EVENTS)
+# A final response in one of these statuses did not complete either.
+_UNFINISHED_STATUSES = ("failed", "incomplete", "cancelled")
+# Stream error events, which carry no usage.
+_ERROR_EVENTS = ("error", "response.error")
+# A body that ends before any terminal event was cut off, not completed.
+_ENDED_EARLY = "stream ended before a terminal response event"
+
+
+def _code(value: Any) -> Optional[str]:
+    """Return ``value`` if it is a short machine-readable code, else None.
+
+    Failure messages name the provider's code but never its payload text.
+    """
+    return value if isinstance(value, str) and value.isidentifier() and len(value) <= 64 else None
+
+
+def _stream_failure(what: str, code: Optional[str]) -> Exception:
+    """Return the error for a ChatGPT response that did not complete.
+
+    Like the terminal events of Koder's other Responses routes it is unsafe to
+    replay: the backend already processed, and billed, this response.
+    """
+    from agents.exceptions import ModelBehaviorError
+
+    failure = ModelBehaviorError(f"ChatGPT OAuth {what}" + (f": {code}." if code else "."))
+    failure.unsafe_to_replay = True
+    return failure
+
+
+def _unfinished_failure(event_type: str, response: Any) -> Optional[Exception]:
+    """Return the error of a terminal event whose response did not complete, if any."""
+    response = response if isinstance(response, dict) else {}
+    status = response.get("status")
+    if event_type in _UNFINISHED_EVENTS:
+        what = f"response ended with terminal event '{event_type}'"
+    elif status in _UNFINISHED_STATUSES:
+        what = f"response ended with status '{status}'"
+    else:
+        return None
+    error, incomplete = response.get("error"), response.get("incomplete_details")
+    code = (_code(error.get("code")) if isinstance(error, dict) else None) or (
+        _code(incomplete.get("reason")) if isinstance(incomplete, dict) else None
+    )
+    return _stream_failure(what, code)
+
+
+def _error_event_failure(event_type: str, event: Dict[str, Any]) -> Exception:
+    """Return the error of a stream error event."""
+    error = event.get("error")
+    code = _code(event.get("code")) or (
+        _code(error.get("code")) if isinstance(error, dict) else None
+    )
+    return _stream_failure(f"stream returned error event '{event_type}'", code)
+
+
+def _response_usage(response: Any) -> Dict[str, Any]:
+    """Return the metered usage fields of one final Responses object."""
+    usage = response.get("usage") if isinstance(response, dict) else None
+    if not isinstance(usage, dict):
+        return {}
+    raw = {name: usage[name] for name in _USAGE_FIELDS if usage.get(name) is not None}
+    for name, fields in _USAGE_DETAIL_FIELDS.items():
+        details = usage.get(name)
+        if isinstance(details, dict):
+            kept = {field: details[field] for field in fields if details.get(field) is not None}
+            if kept:
+                raw[name] = kept
+    return raw
+
+
+def _report_usage(observer: Any, raw_usage: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Report one response's final raw usage and return it as LiteLLM usage.
+
+    Responses ``input_tokens`` already includes cached input, and reasoning
+    tokens are part of ``output_tokens``. Without reported usage nothing is
+    reported and None is returned.
+    """
+    if not raw_usage:
+        return None
+    if observer is not None:
+        try:
+            observer.report("responses", raw_usage)
+        except Exception:
+            logger.debug("Usage observer failed for a ChatGPT response", exc_info=True)
+    record = normalize_responses_usage(raw_usage)
+    if record.input_total is None and record.output_total is None:
+        return None
+    prompt, completion = record.input_total or 0, record.output_total or 0
+    usage: Dict[str, Any] = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
+    details = {
+        name: tokens
+        for name, tokens in (
+            ("cached_tokens", record.cache_read),
+            ("cache_write_tokens", record.cache_write),
+        )
+        if tokens is not None
+    }
+    if details:
+        usage["prompt_tokens_details"] = details
+    if record.reasoning_output is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": record.reasoning_output}
+    return usage
 
 
 class ChatGPTOAuthLLM(CustomLLM):
@@ -775,6 +893,7 @@ class ChatGPTOAuthLLM(CustomLLM):
         self,
         response_lines: List[str],
         model: str,
+        observer: Any = None,
     ) -> ModelResponse:
         """Parse Codex SSE response into LiteLLM ModelResponse format.
 
@@ -785,9 +904,11 @@ class ChatGPTOAuthLLM(CustomLLM):
 
         full_content = ""
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
-        usage_data = {}
+        raw_usage: Dict[str, Any] = {}
         tool_calls: List[Dict[str, Any]] = []
         final_response_obj: Optional[Dict[str, Any]] = None
+        failure: Optional[Exception] = None
+        finished = False
 
         for line in response_lines:
             if not line.startswith("data:"):
@@ -810,11 +931,15 @@ class ChatGPTOAuthLLM(CustomLLM):
                     delta = data.get("delta", "")
                     if delta:
                         full_content += delta
-                elif event_type in ("response.completed", "response.done"):
+                elif event_type in _TERMINAL_EVENTS:
                     # Extract usage and final response object
                     response_obj = data.get("response", {})
+                    raw_usage = _response_usage(response_obj)
+                    failure = _unfinished_failure(event_type, response_obj)
+                    if failure is not None:
+                        break
+                    finished = True
                     final_response_obj = response_obj
-                    usage_data = response_obj.get("usage", {})
                     # Extract output content and tool calls
                     output = response_obj.get("output", [])
                     for item in output:
@@ -822,8 +947,14 @@ class ChatGPTOAuthLLM(CustomLLM):
                             for content_block in item.get("content", []):
                                 if content_block.get("type") == "output_text":
                                     full_content = content_block.get("text", full_content)
+                elif event_type in _ERROR_EVENTS:
+                    failure = _error_event_failure(event_type, data)
+                    break
             except json.JSONDecodeError:
                 continue
+
+        if failure is None and not finished:
+            failure = _stream_failure(_ENDED_EARLY, None)
 
         # Extract tool calls from final response
         if final_response_obj:
@@ -831,11 +962,10 @@ class ChatGPTOAuthLLM(CustomLLM):
             if extracted_calls:
                 tool_calls = extracted_calls
 
-        usage = Usage(
-            prompt_tokens=usage_data.get("input_tokens", 0),
-            completion_tokens=usage_data.get("output_tokens", 0),
-            total_tokens=(usage_data.get("input_tokens", 0) + usage_data.get("output_tokens", 0)),
-        )
+        usage = Usage(**(_report_usage(observer, raw_usage) or {}))
+        if failure is not None:
+            # Billed usage is reported above; the response itself failed.
+            raise failure
 
         # Build message based on whether we have tool calls
         if tool_calls:
@@ -888,6 +1018,7 @@ class ChatGPTOAuthLLM(CustomLLM):
         """Async completion using ChatGPT Codex Backend API with OAuth."""
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         # Extract account ID from JWT
         account_id = self._extract_account_id_from_jwt(access_token)
@@ -920,7 +1051,7 @@ class ChatGPTOAuthLLM(CustomLLM):
                     if line_str:
                         response_lines.append(line_str)
 
-                return self._parse_codex_response(response_lines, model)
+                return self._parse_codex_response(response_lines, model, observer)
 
     def streaming(
         self,
@@ -946,6 +1077,7 @@ class ChatGPTOAuthLLM(CustomLLM):
 
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         # Extract account ID from JWT
         account_id = self._extract_account_id_from_jwt(access_token)
@@ -974,72 +1106,90 @@ class ChatGPTOAuthLLM(CustomLLM):
                 chunk_index = 0
                 has_tool_calls = False
                 final_response_obj: Optional[Dict[str, Any]] = None
+                raw_usage: Dict[str, Any] = {}
+                # Set by a completed terminal event; [DONE] alone carries no
+                # final response, so it does not complete one.
+                finished = False
 
-                async for line in self._iter_sse_lines(response.content):
-                    line_str = line.strip()
-                    if not line_str or not line_str.startswith("data:"):
-                        continue
+                try:
+                    async for line in self._iter_sse_lines(response.content):
+                        line_str = line.strip()
+                        if not line_str or not line_str.startswith("data:"):
+                            continue
 
-                    data_str = line_str[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-
-                    try:
-                        data = json.loads(data_str)
-                        event_type = data.get("type", "")
-
-                        # Handle output_text delta events
-                        if event_type == "response.output_text.delta":
-                            delta = data.get("delta", "")
-                            if delta:
-                                yield GenericStreamingChunk(
-                                    text=delta,
-                                    is_finished=False,
-                                    finish_reason=None,
-                                    usage=None,
-                                    index=chunk_index,
-                                )
-                                chunk_index += 1
-                        # Handle function call events
-                        elif event_type == "response.function_call_arguments.delta":
-                            # Tool call argument streaming - track but don't yield text yet
-                            has_tool_calls = True
-                        elif event_type in ("response.completed", "response.done"):
-                            final_response_obj = data.get("response", {})
-                            # Extract and yield tool calls from final response
-                            if final_response_obj:
-                                extracted = extract_tool_calls_from_codex_response(
-                                    final_response_obj
-                                )
-                                if extracted:
-                                    has_tool_calls = True
-                                    # Yield each tool call as a separate chunk
-                                    for tool_call in extracted:
-                                        yield GenericStreamingChunk(
-                                            text="",
-                                            is_finished=False,
-                                            finish_reason=None,
-                                            usage=None,
-                                            index=chunk_index,
-                                            tool_use={
-                                                "id": tool_call.get(
-                                                    "id", f"call_{uuid.uuid4().hex[:8]}"
-                                                ),
-                                                "type": "function",
-                                                "function": tool_call.get("function", {}),
-                                            },
-                                        )
-                                        chunk_index += 1
+                        data_str = line_str[5:].strip()
+                        if data_str == "[DONE]":
                             break
-                    except json.JSONDecodeError:
-                        continue
 
-                # Final chunk with appropriate finish reason
+                        try:
+                            data = json.loads(data_str)
+                            event_type = data.get("type", "")
+
+                            # Handle output_text delta events
+                            if event_type == "response.output_text.delta":
+                                delta = data.get("delta", "")
+                                if delta:
+                                    yield GenericStreamingChunk(
+                                        text=delta,
+                                        is_finished=False,
+                                        finish_reason=None,
+                                        usage=None,
+                                        index=chunk_index,
+                                    )
+                                    chunk_index += 1
+                            # Handle function call events
+                            elif event_type == "response.function_call_arguments.delta":
+                                # Tool call argument streaming - track but don't yield text yet
+                                has_tool_calls = True
+                            elif event_type in _TERMINAL_EVENTS:
+                                final_response_obj = data.get("response", {})
+                                raw_usage = _response_usage(final_response_obj)
+                                failure = _unfinished_failure(event_type, final_response_obj)
+                                if failure is not None:
+                                    raise failure
+                                finished = True
+                                # Extract and yield tool calls from final response
+                                if final_response_obj:
+                                    extracted = extract_tool_calls_from_codex_response(
+                                        final_response_obj
+                                    )
+                                    if extracted:
+                                        has_tool_calls = True
+                                        # Yield each tool call as a separate chunk
+                                        for tool_call in extracted:
+                                            yield GenericStreamingChunk(
+                                                text="",
+                                                is_finished=False,
+                                                finish_reason=None,
+                                                usage=None,
+                                                index=chunk_index,
+                                                tool_use={
+                                                    "id": tool_call.get(
+                                                        "id", f"call_{uuid.uuid4().hex[:8]}"
+                                                    ),
+                                                    "type": "function",
+                                                    "function": tool_call.get("function", {}),
+                                                },
+                                            )
+                                            chunk_index += 1
+                                break
+                            elif event_type in _ERROR_EVENTS:
+                                raise _error_event_failure(event_type, data)
+                        except json.JSONDecodeError:
+                            continue
+                    if not finished:
+                        raise _stream_failure(_ENDED_EARLY, None)
+                except BaseException:
+                    # Failed or cut off: report this response's usage so far, then re-raise.
+                    _report_usage(observer, raw_usage)
+                    raise
+
+                # Final chunk with appropriate finish reason and provider-reported usage
                 finish_reason = "tool_calls" if has_tool_calls else "stop"
                 yield GenericStreamingChunk(
                     text="",
                     is_finished=True,
                     finish_reason=finish_reason,
-                    usage=None,
+                    usage=_report_usage(observer, raw_usage),
                     index=chunk_index,
                 )

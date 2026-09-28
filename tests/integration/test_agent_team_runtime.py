@@ -52,15 +52,16 @@ class TestForkContext:
     """Test fork context integration."""
 
     def test_build_fork_context_with_messages(self):
-        """Test that fork context is built from parent messages."""
+        """Parent items are copied in order; a system item is never extracted (design 7.1)."""
         messages = [
             {"role": "system", "content": "You are a helpful assistant"},
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "Hi there!"},
         ]
         fork_ctx = build_fork_context(messages)
-        assert fork_ctx.system_prompt == "You are a helpful assistant"
-        assert len(fork_ctx.conversation_messages) == 2
+        assert fork_ctx.system_prompt is None
+        assert fork_ctx.conversation_messages == messages
+        assert fork_ctx.to_messages() == messages
 
     def test_build_fork_context_empty(self):
         """Test fork context with no messages."""

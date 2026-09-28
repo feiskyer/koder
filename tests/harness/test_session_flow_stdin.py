@@ -8,6 +8,7 @@ import pytest
 
 from koder_agent.harness import session_flow
 from koder_agent.harness.onboarding import OnboardingState
+from koder_agent.harness.prompt_context import InitialContext
 from koder_agent.tools.todo import TodoRuntimeIdentity, TodoStore
 
 
@@ -94,7 +95,9 @@ class _FakeScheduler:
         self.queued_input = None
         self.instances.append(self)
 
-    async def handle(self, prompt: str, render_output: bool = True, multimodal_input=None) -> str:
+    async def handle(
+        self, prompt: str, render_output: bool = True, multimodal_input=None, prepared_turn=None
+    ) -> str:
         self.prompts.append((prompt, render_output))
         return prompt
 
@@ -207,7 +210,7 @@ def _patch_session_flow(monkeypatch, stdin_text: str, *, stdin_is_tty: bool = Fa
 
     monkeypatch.setattr(session_flow, "get_config", lambda: fake_config)
     monkeypatch.setattr(session_flow, "get_config_manager", lambda: fake_manager)
-    monkeypatch.setattr(session_flow, "load_context", _async_value(""))
+    monkeypatch.setattr(session_flow, "load_initial_context", _async_value(InitialContext("")))
     monkeypatch.setattr(session_flow, "HarnessInteractiveCommandHandler", _FakeCommandHandler)
     monkeypatch.setattr(session_flow.sys, "stdin", _FakeStdin(stdin_text, is_tty=stdin_is_tty))
     monkeypatch.setattr(session_flow.sys.stdout, "isatty", lambda: stdin_is_tty)
@@ -278,6 +281,135 @@ def test_run_harness_session_flow_combines_prompt_with_piped_stdin(monkeypatch):
             True,
         )
     ]
+
+
+def test_print_first_turn_sends_expanded_mentions_and_images_but_keeps_the_typed_task(
+    monkeypatch, tmp_path
+):
+    import base64
+
+    _patch_session_flow(monkeypatch, "")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("NOTE_BODY\n")
+    image = tmp_path / "pixel.png"
+    image.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+        )
+    )
+    context = InitialContext("Working directory: /synthetic")
+    monkeypatch.setattr(session_flow, "load_initial_context", _async_value(context))
+    calls = []
+
+    async def handle(self, prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        return "done"
+
+    monkeypatch.setattr(_FakeScheduler, "handle", handle)
+    argv = ["-p", "explain @notes.txt", "-i", str(image)]
+    assert asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=argv)) == 0
+
+    [(prompt, kwargs)] = calls
+    turn = kwargs["prepared_turn"]
+    # One form of the task: images fold into the structured turn.
+    assert "multimodal_input" not in kwargs and turn.initial_context is context
+    assert turn.task_text == "explain @notes.txt"
+    image_block, text_block = turn.task_content
+    assert image_block["type"] == "input_image" and image_block["detail"] == "auto"
+    assert text_block == {"type": "input_text", "text": prompt}
+    assert "NOTE_BODY" in prompt and prompt.endswith("User request: explain @notes.txt")
+
+
+def test_tui_first_turn_sends_expanded_mentions_but_keeps_the_typed_task(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+
+    _patch_session_flow(monkeypatch, "", stdin_is_tty=True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes.txt").write_text("NOTE_BODY\n")
+    context = InitialContext("Working directory: /synthetic")
+    monkeypatch.setattr(session_flow, "load_initial_context", _async_value(context))
+    calls = []
+
+    async def handle(self, prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        return "done"
+
+    class _StreamingHost(_FakeTerminalHost):
+        @asynccontextmanager
+        async def capture_stream(self, _queue):
+            yield SimpleNamespace()
+
+    class _TypingPrompt(_FakeInteractivePrompt):
+        def __init__(self, *_args, **_kwargs):
+            self.inputs = iter(["explain @notes.txt", "exit"])
+
+        @property
+        def _terminal_host(self):
+            return self.__dict__.setdefault("_fake_host", _StreamingHost())
+
+        async def get_input(self) -> str:
+            return next(self.inputs)
+
+        def mark_response_start(self) -> None:
+            return None
+
+        def mark_response_complete(self) -> None:
+            return None
+
+    monkeypatch.setattr(_FakeScheduler, "handle", handle)
+    monkeypatch.setattr("koder_agent.core.interactive.InteractivePrompt", _TypingPrompt)
+    assert asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=[])) == 0
+
+    [(prompt, kwargs)] = calls
+    turn = kwargs["prepared_turn"]
+    # Title and recall use the typed request; the model gets the expansion.
+    assert turn.task_text == "explain @notes.txt" and turn.initial_context is context
+    assert turn.task_content == ({"type": "input_text", "text": prompt},)
+    assert "NOTE_BODY" in prompt and prompt.endswith("User request: explain @notes.txt")
+
+
+def test_tui_history_restores_a_structured_first_turn_as_its_task(monkeypatch):
+    from koder_agent.harness.prompt_context import assemble_user_turn, prepare_user_turn
+
+    _patch_session_flow(monkeypatch, "", stdin_is_tty=True)
+    context = InitialContext("Working directory: /w\n\nAGENTS.md content:\nSECRET_GUIDE")
+    turn = prepare_user_turn("stored task", initial_context=context)
+    message, layout = assemble_user_turn(turn.with_recalled_memory("SECRET_MEMORY"))
+    stored = [message, {"role": "assistant", "content": "stored answer"}]
+
+    async def get_items(_self, limit=None):
+        return list(stored)
+
+    async def get_prompt_layout(_self):
+        return layout
+
+    monkeypatch.setattr(_FakeSchedulerSession, "get_items", get_items)
+    monkeypatch.setattr(
+        _FakeSchedulerSession, "get_prompt_layout", get_prompt_layout, raising=False
+    )
+    restored = []
+
+    class _HistoryHost(_FakeTerminalHost):
+        history_loaded = False
+
+        def __init__(self):
+            super().__init__()
+            self.state = SimpleNamespace(owner=SimpleNamespace(session_id="test-session"))
+
+        def restore_history(self, items):
+            restored.append(items)
+            self.history_loaded = True
+
+    monkeypatch.setattr(
+        _FakeInteractivePrompt,
+        "_terminal_host",
+        property(lambda self: self.__dict__.setdefault("_fake_host", _HistoryHost())),
+    )
+    assert asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=[])) == 0
+
+    [[first, answer]] = restored
+    assert first == {"role": "user", "content": [{"type": "input_text", "text": "stored task"}]}
+    assert answer == stored[1]
 
 
 def test_startup_onboarding_uses_persisted_session_env_without_mutating_process(monkeypatch):
@@ -517,6 +649,58 @@ def test_eof_exit_allows_auto_dream_consolidation(monkeypatch):
     assert calls == ["record_session", "run_auto_dream"]
     assert provenance["origin_project_root"] == Path.cwd()
     assert provenance["origin_session_id"] == "test-session"
+
+
+def test_auto_dream_extraction_records_into_the_closing_session(monkeypatch):
+    from koder_agent.core.usage_collector import (
+        MEMORY_EXTRACTION,
+        UsageOwner,
+        current_usage_scope,
+        usage_scope,
+    )
+    from koder_agent.harness.memory import auto_dream
+
+    _patch_session_flow(monkeypatch, "", stdin_is_tty=True)
+    seen = []
+
+    def bind_usage(scheduler, operation_kind, *, agent_run=False):
+        owner = UsageOwner(tracker=scheduler, session_id=scheduler.session.session_id)
+        return usage_scope(owner, operation_kind, agent_run=agent_run)
+
+    class _EofPrompt(_FakeInteractivePrompt):
+        async def get_input(self) -> str:
+            raise EOFError
+
+    class _DreamManager:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def record_session(self) -> None:
+            pass
+
+        def should_dream(self) -> bool:
+            return True
+
+        def save(self) -> None:
+            pass
+
+    async def _run_auto_dream_from_messages(*_args, **_kwargs):
+        # Its extraction calls resolve this scope when they start.
+        scope = current_usage_scope()
+        seen.append((scope.operation_kind, scope.owner.tracker, scope.owner.session_id))
+        return SimpleNamespace(memories_written=0, saved_path=None, errors=[])
+
+    monkeypatch.setattr(_FakeScheduler, "usage_scope", bind_usage, raising=False)
+    monkeypatch.setattr("koder_agent.core.interactive.InteractivePrompt", _EofPrompt)
+    monkeypatch.setattr(auto_dream, "AutoDreamManager", _DreamManager)
+    monkeypatch.setattr(auto_dream, "run_auto_dream_from_messages", _run_auto_dream_from_messages)
+    monkeypatch.setattr(auto_dream, "default_auto_dream_task_storage", lambda: object())
+
+    exit_code = asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=[]))
+
+    assert exit_code == 0
+    (scheduler,) = _FakeScheduler.instances
+    assert seen == [(MEMORY_EXTRACTION, scheduler, "test-session")]
 
 
 def test_blocked_channel_session_start_uses_unified_resource_cleanup(monkeypatch, tmp_path):

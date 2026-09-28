@@ -150,6 +150,37 @@ def test_config_validate_rejects_invalid_effective_task_delegate_env(
     assert "koder config validate" in out
 
 
+@pytest.mark.parametrize(
+    ("dotted_key", "env_name", "env_value"),
+    [
+        ("model.prompt_cache.mode", "KODER_PROMPT_CACHE_MODE", "always"),
+        (
+            "model.prompt_cache.endpoint_protocol",
+            "KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL",
+            "anthropic",
+        ),
+    ],
+)
+def test_config_validate_rejects_invalid_effective_prompt_cache_env(
+    monkeypatch,
+    tmp_path,
+    capsys,
+    dotted_key,
+    env_name,
+    env_value,
+):
+    config_path = tmp_path / "missing.yaml"
+    _patch_validate_service(monkeypatch, config_path)
+    monkeypatch.setenv(env_name, env_value)
+
+    exit_code = commands._handle_config_validate()
+    out = capsys.readouterr().out
+
+    assert exit_code == 1
+    assert "Config invalid: effective configuration" in out
+    assert f"- {dotted_key} ({env_name}={env_value!r}): Input should be" in out
+
+
 def test_config_validate_rejects_effective_concurrency_above_batch(
     monkeypatch,
     tmp_path,
@@ -269,6 +300,27 @@ async def test_config_show_effective_overlays_env(monkeypatch, tmp_path, capsys)
     assert exit_code == 0
     dumped = yaml.safe_load(out)
     assert dumped["model"]["name"] == "env-model"
+
+
+@pytest.mark.asyncio
+async def test_config_show_effective_overlays_prompt_cache_env(monkeypatch, tmp_path, capsys):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump({"model": {"prompt_cache": {"mode": "prefix_only"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(commands, "get_config_manager", lambda: ConfigManager(config_path))
+    monkeypatch.setenv("KODER_PROMPT_CACHE_MODE", "passthrough")
+    monkeypatch.setenv("KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL", "openai_key_only")
+
+    args = argparse.Namespace(config_action="show", effective=True)
+    exit_code = await commands.handle_config_subcommand(args)
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert yaml.safe_load(out)["model"]["prompt_cache"] == {
+        "mode": "passthrough",
+        "endpoint_protocol": "openai_key_only",
+    }
 
 
 @pytest.mark.asyncio

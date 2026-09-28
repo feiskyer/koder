@@ -137,3 +137,23 @@ def test_actual_retry_owner_reports_its_attempt_without_classifier_promise(caplo
 
     assert "API error (will retry):" in caplog.text
     assert "[attempt 2/5]" in caplog.text
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+def test_a_refused_cache_declaration_is_never_a_context_overflow(wrapped):
+    # A 400 whose text would otherwise read as an overflow (design X10).
+    refusal = Exception("Unknown parameter: 'prompt_cache_key' in this context (token cache).")
+    refusal.koder_prompt_cache_hint = "set model.prompt_cache.endpoint_protocol back to unknown"
+    error = refusal
+    if wrapped:
+        try:
+            raise RuntimeError("model request failed") from refusal
+        except RuntimeError as outer:
+            error = outer
+
+    assert classify_api_error(refusal, status_code=400).category == ApiErrorCategory.UNKNOWN
+    assert classify_api_error(error, status_code=400).category == ApiErrorCategory.UNKNOWN
+    unhinted = Exception(str(refusal))
+    assert classify_api_error(unhinted, status_code=400).category == (
+        ApiErrorCategory.CONTEXT_OVERFLOW
+    )

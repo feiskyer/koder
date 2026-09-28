@@ -104,12 +104,16 @@ def extract_memories_from_messages(messages: list[dict]) -> ExtractionResult:
     return ExtractionResult(memories=memories, errors=errors)
 
 
-async def llm_extract_memories(messages: list[dict], *, max_turns: int = 5) -> ExtractionResult:
+async def llm_extract_memories(
+    messages: list[dict], *, max_turns: int = 5, use_small: bool = False
+) -> ExtractionResult:
     """Extract typed memories from conversation using LLM.
 
     Args:
         messages: Conversation messages to extract from
         max_turns: Maximum number of recent turns to include (default 5)
+        use_small: Use a configured small model; only session memory
+            extraction does (design 7.4), AutoDream keeps its model
 
     Returns:
         ExtractionResult with typed memories and any errors
@@ -145,6 +149,7 @@ async def llm_extract_memories(messages: list[dict], *, max_turns: int = 5) -> E
         llm_messages = [{"role": "user", "content": user_prompt}]
         response = await llm_completion(
             llm_messages,
+            use_small=use_small,
             response_reserve=4_096,
         )
 

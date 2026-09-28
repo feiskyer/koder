@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+from dataclasses import replace
 from pathlib import Path
 
+from koder_agent.core.usage_accounting import TTL_PROVIDER_DEFAULT, normalize_responses_usage
 from koder_agent.core.usage_tracker import UsageTracker, usage_snapshot_path
 
 
@@ -33,6 +35,28 @@ def main() -> None:
         model = "totally-unknown-model-xyz-99999"
         tracker._model = model
         tracker.record_usage(100, 50, context_tokens=150, model=model)
+    elif mode == "cache":
+        # Request-level records with known cache details: 9,000 of 16,000
+        # input tokens were cache reads (56% hit rate, full coverage).
+        for total, read, output in ((10_000, 8_000, 100), (6_000, 1_000, 60)):
+            usage = normalize_responses_usage(
+                {
+                    "input_tokens": total,
+                    "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": 0},
+                    "output_tokens": output,
+                },
+                default_write_ttl=TTL_PROVIDER_DEFAULT,
+            )
+            tracker.record_request(
+                replace(
+                    usage,
+                    public_model="gpt-4.1",
+                    transport_kind="native_responses",
+                    operation_kind="main",
+                )
+            )
+        tracker.record_run()
+        tracker.session_usage.current_context_tokens = 6_060
     else:
         raise SystemExit(f"unknown usage fixture mode: {mode}")
 

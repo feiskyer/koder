@@ -10,6 +10,7 @@ Koder supports flexible configuration through three mechanisms (in order of prio
 
 - [Config File](#config-file)
 - [Environment Variables](#environment-variables)
+- [Prompt Cache](#prompt-cache)
 - [Settings Files](#settings-files)
 - [Settings Bundles](#settings-bundles)
 - [Managed Settings](#managed-settings)
@@ -52,6 +53,11 @@ model:
 
   # Reasoning effort for OpenAI reasoning models (o1, o3, gpt-5.1, etc.)
   reasoning_effort: medium     # none, minimal, low, medium, high, xhigh, or max (default: medium)
+
+  # Prompt cache policy (see Prompt Cache below)
+  prompt_cache:
+    mode: auto                 # auto, passthrough, or prefix_only (default: auto)
+    endpoint_protocol: unknown # declared cache protocol of base_url (default: unknown)
 
 # CLI defaults
 cli:
@@ -107,6 +113,10 @@ These `KODER_*` variables work with any provider and override provider-specific 
 | `KODER_MODEL` | Model selection | `gpt-4o`, `claude-opus-4-20250514` |
 | `KODER_REASONING_EFFORT` | Reasoning effort for reasoning models | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `KODER_REASONING_DISPLAY` | Reasoning display mode | `off`, `summary`, `full` |
+| `KODER_PROMPT_CACHE_MODE` | Overrides `model.prompt_cache.mode` | `auto`, `passthrough`, `prefix_only` |
+| `KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL` | Overrides `model.prompt_cache.endpoint_protocol` | `unknown`, `anthropic_blocks`, `openai_key_only`, `openai_breakpoints`, `implicit_prefix` |
+| `KODER_MICRO_COMPACT` | Save-time truncation of large tool outputs; on unless `0`/`false`/`no`/`off` | `off` |
+| `KODER_MICRO_COMPACT_MAX_CHARS` | Per-output character limit of that truncation (default 20000) | `12000` |
 | `EDITOR` | Editor for `koder config edit` | `vim`, `code` |
 
 **Priority:** `KODER_API_KEY` and `KODER_BASE_URL` override provider-specific variables (like `OPENAI_API_KEY`) and config file settings.
@@ -129,6 +139,53 @@ Use these if you need different keys for different providers:
 | Mistral | `MISTRAL_API_KEY` | - |
 | Cohere | `COHERE_API_KEY` | - |
 | Bedrock | `AWS_ACCESS_KEY_ID` | `AWS_SECRET_ACCESS_KEY` |
+
+## Prompt Cache
+
+Koder adds provider prompt-cache fields at the request boundary, after deciding
+what the resolved endpoint supports. The fields never enter session history, and
+Koder never sends a paid probe request to test an endpoint.
+
+`KODER_PROMPT_CACHE_MODE` and `KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL` override
+`model.prompt_cache.mode` and `model.prompt_cache.endpoint_protocol`; otherwise
+the config file applies, then the defaults (`auto`, `unknown`). A set variable
+wins even when empty. An effective value outside the listed choices fails before
+any request is sent, with an error that names the variable or setting.
+
+| `mode` | Behavior |
+|---|---|
+| `auto` | Applies the cache strategy Koder has confirmed for the endpoint: a session-level `prompt_cache_key` on OpenAI and Azure OpenAI v1, GPT-5.6+ cache breakpoints on the OpenAI API, and Anthropic `cache_control` blocks for Claude on the Anthropic API, Bedrock, Vertex AI, Microsoft Foundry and OpenRouter. Other endpoints, subscription (OAuth) routes and GitHub Copilot pass through. |
+| `passthrough` | Adds no Koder cache fields. A provider's own automatic caching may still apply. |
+| `prefix_only` | Caches only the stable prefix (instructions, tools and the first turn's project Context), not the growing history. Needs explicit breakpoints (Anthropic blocks or the GPT-5.6+ protocol); on any other route Koder refuses the request before sending it and names the setting to change. |
+
+`endpoint_protocol` declares what a configured `base_url` (for example a gateway
+or proxy) accepts. It applies only to requests to that explicit base URL, never
+to a provider's default endpoint or a subscription route:
+
+| `endpoint_protocol` | Effect |
+|---|---|
+| `unknown` | Use Koder's built-in endpoint table; an unrecognized endpoint gets no cache fields. |
+| `anthropic_blocks` | Anthropic block-level `cache_control` on LiteLLM chat routes. |
+| `openai_key_only` | A session-level `prompt_cache_key` only. |
+| `openai_breakpoints` | `prompt_cache_key` plus `prompt_cache_options` and per-part breakpoints (GPT-5.6+ protocol). |
+| `implicit_prefix` | No fields; the endpoint caches repeated prefixes by itself. |
+
+A wrong declaration is not retried: when the endpoint answers a request carrying
+the declared fields with 400 or 422, Koder does not resend it, and the error
+names `model.prompt_cache.endpoint_protocol` / `KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL`
+to reset to `unknown` (or the mode to `passthrough`).
+
+Gemini models and non-Claude models on Vertex AI never receive `cache_control`,
+not even with `endpoint_protocol: anthropic_blocks`: LiteLLM turns it into paid
+explicit cached-content objects there. Gemini's own implicit caching still
+applies. Non-Claude models on Bedrock and OpenRouter get no markers either.
+
+Where the route reads session history at the cached price, stored tool outputs
+keep the bytes that were sent, and an explicit smaller
+`KODER_MICRO_COMPACT_MAX_CHARS` is applied when a tool creates its output
+instead of on save. On other routes, save-time truncation works as before.
+Use `/usage` and the status line's `cache N%` field to see what the provider
+reported; see [Commands](commands.md#usage-and-cost).
 
 ## Settings Files
 

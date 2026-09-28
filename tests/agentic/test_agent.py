@@ -1,5 +1,4 @@
 import asyncio
-import copy
 
 import litellm.exceptions
 import pytest
@@ -81,11 +80,12 @@ def test_clean_tools_no_copilot_returns_unchanged():
     assert tool.strict_json_schema is True
 
 
-def test_clean_tools_for_copilot_cleans_schema_and_strict():
+def test_clean_tools_for_copilot_returns_cleaned_copies():
     model = _make_model("github_copilot/anthropic/claude-3")
+    schema = _schema_with_refs()
     tool_with_schema = DummyTool(
         name="tool",
-        schema=copy.deepcopy(_schema_with_refs()),
+        schema=schema,
         strict_json_schema=True,
     )
     tool_without_schema = DummyTool(
@@ -95,16 +95,63 @@ def test_clean_tools_for_copilot_cleans_schema_and_strict():
     )
     tools = [tool_with_schema, tool_without_schema]
 
-    result = model._clean_tools_for_github_copilot(tools)
+    cleaned, passed_through = model._clean_tools_for_github_copilot(tools)
 
-    assert result is tools
-    cleaned_schema = tool_with_schema.params_json_schema
-    assert "$defs" not in cleaned_schema
-    assert "$ref" not in cleaned_schema.get("properties", {}).get("foo", {})
-    assert tool_with_schema.strict_json_schema is False
+    assert cleaned is not tool_with_schema
+    assert cleaned.name == "tool"
+    assert "$defs" not in cleaned.params_json_schema
+    assert cleaned.params_json_schema["properties"]["foo"] == {
+        "type": "object",
+        "properties": {"value": {"type": "string"}},
+    }
+    assert cleaned.strict_json_schema is False
+    # Tools are shared singletons: the original is never modified in place.
+    assert tool_with_schema.params_json_schema is schema
+    assert schema == _schema_with_refs()
+    assert tool_with_schema.strict_json_schema is True
 
+    assert passed_through is tool_without_schema
     assert not hasattr(tool_without_schema, "params_json_schema")
     assert tool_without_schema.strict_json_schema is True
+
+
+def test_clean_tools_for_copilot_reuses_copies_across_requests():
+    model = _make_model("github_copilot/anthropic/claude-3")
+    tool = DummyTool(name="tool", schema=_schema_with_refs(), strict_json_schema=True)
+
+    first = model._clean_tools_for_github_copilot([tool])
+    second = model._clean_tools_for_github_copilot([tool])
+
+    assert second[0] is first[0]
+    # Another model instance (another agent) computes its own, equal copy.
+    other = _make_model("github_copilot/anthropic/claude-3")
+    other_copy = other._clean_tools_for_github_copilot([tool])[0]
+    assert other_copy is not first[0]
+    assert other_copy.params_json_schema == first[0].params_json_schema
+    # A different tool object is cleaned on its own, even with the same name.
+    replacement_schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+    replacement = DummyTool(name="tool", schema=replacement_schema)
+    replaced = model._clean_tools_for_github_copilot([replacement])[0]
+    assert replaced.params_json_schema == replacement_schema
+
+
+def test_clean_tools_for_copilot_keeps_original_when_cleaning_fails(monkeypatch):
+    model = _make_model("github_copilot/anthropic/claude-3")
+    schema = _schema_with_refs()
+    tool = DummyTool(name="tool", schema=schema, strict_json_schema=True)
+    calls = []
+
+    def fail(value):
+        calls.append(value)
+        raise ValueError("bad schema")
+
+    monkeypatch.setattr("koder_agent.agentic.agent.clean_json_schema", fail)
+
+    assert model._clean_tools_for_github_copilot([tool])[0] is tool
+    assert model._clean_tools_for_github_copilot([tool])[0] is tool
+    assert len(calls) == 1  # the fallback is cached like a cleaned copy
+    assert tool.params_json_schema is schema
+    assert tool.strict_json_schema is True
 
 
 def test_clean_tools_handles_empty_list():

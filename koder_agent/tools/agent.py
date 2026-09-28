@@ -1,9 +1,9 @@
 """Agent tool for spawning sub-agents programmatically.
 
-Context inheritance: When spawning agents, use the AgentService's seed_items
-parameter to pass parent conversation history. The ForkContext utility in
-tools/fork_agent.py can build filtered message lists from the parent session
-for prompt cache sharing and context continuity.
+Context inheritance: ``context="fork"`` continues the parent conversation in
+the child (tools/fork_agent.py). In scope, the fork shares its parent's
+request prefix (``plan_fork_prefix``); otherwise the AgentService seeds the
+child with a copy of the parent's items (``build_fork_context``).
 """
 
 from __future__ import annotations
@@ -13,9 +13,10 @@ import json
 import logging
 import os
 from dataclasses import replace as _replace
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 
+from agents.tool_context import ToolContext
 from pydantic import BaseModel
 
 from koder_agent.harness.agents.runtime_context import (
@@ -24,14 +25,12 @@ from koder_agent.harness.agents.runtime_context import (
 )
 from koder_agent.harness.agents.teams.tool_runtime import get_effective_team_context
 from koder_agent.harness.execution_context import get_execution_cwd
+from koder_agent.harness.prompt_context import confirmed_layout
 from koder_agent.utils.async_tasks import await_owned_task
 
 from .compat import function_tool
 
 logger = logging.getLogger(__name__)
-
-# Fork context available via tools/fork_agent.py build_fork_context()
-# Pass result via AgentService seed_items parameter for context inheritance
 
 
 class AgentToolModel(BaseModel):
@@ -60,8 +59,13 @@ async def _agent_tool_impl(
     isolation: str | None = None,
     context: str | None = None,
     resume: str | None = None,
+    parent_agent: Any = None,
 ) -> str:
-    """Core implementation for the agent tool."""
+    """Core implementation for the agent tool.
+
+    ``parent_agent`` is the agent whose run calls the tool; a fork shares its
+    request prefix when in scope.
+    """
     from koder_agent.harness.agents.definitions import (
         get_agent_definitions,
         resolve_agent_definition,
@@ -200,8 +204,11 @@ async def _agent_tool_impl(
 
     # Build fork context if requested
     seed_items = None
+    seed_layout = None
+    # Only a fork that shares its parent's prefix passes one on.
+    prefix_share: dict[str, Any] = {}
     if context == "fork":
-        from koder_agent.tools.fork_agent import build_fork_context
+        from koder_agent.tools.fork_agent import build_fork_context, plan_fork_prefix
 
         parent_session = get_runtime_agent_session()
         if parent_session is None:
@@ -215,11 +222,22 @@ async def _agent_tool_impl(
                     {"status": "error", "error": "Parent session ended before the fork completed"}
                 )
             seed_items = build_fork_context(parent_messages).to_messages()
+            # The child copies this only if it copied the matching first input.
+            seed_layout = await confirmed_layout(parent_session)
         except Exception as exc:
             logger.debug("Failed to read fork parent (%s)", type(exc).__name__)
             return json.dumps(
                 {"status": "error", "error": "Unable to read parent conversation for fork"}
             )
+        fork_prefix = plan_fork_prefix(
+            agent_def,
+            parent_session=parent_session,
+            parent_agent=parent_agent,
+            parent_items=parent_messages,
+            overridden=bool(model or isolation or mode or team_name),
+        )
+        if fork_prefix is not None:
+            prefix_share["fork_prefix"] = fork_prefix
 
     # Check if background tasks are disabled via env var
     bg_disabled = os.environ.get("KODER_DISABLE_BACKGROUND_TASKS", "").strip().lower() in {
@@ -248,6 +266,7 @@ async def _agent_tool_impl(
                 plan_mode_required=mode == "plan",
                 permission_mode=mode,
                 seed_items=seed_items,
+                seed_layout=seed_layout,
                 parent_context=team_context,
             )
             record = service.get(spawned.agent_id)
@@ -282,8 +301,10 @@ async def _agent_tool_impl(
             prompt=prompt,
             description=description,
             seed_items=seed_items,
+            seed_layout=seed_layout,
             cwd=cwd,
             permission_mode=mode,
+            **prefix_share,
         )
         # Register name for SendMessage routing
         if name:
@@ -303,9 +324,11 @@ async def _agent_tool_impl(
         agent_definition=agent_def,
         prompt=prompt,
         seed_items=seed_items,
+        seed_layout=seed_layout,
         cwd=cwd,
         display_label=description,
         permission_mode=mode,
+        **prefix_share,
     )
     return json.dumps(
         {
@@ -318,6 +341,7 @@ async def _agent_tool_impl(
 
 @function_tool
 async def agent_tool(
+    ctx: ToolContext[Any],
     description: str,
     prompt: str,
     subagent_type: str | None = None,
@@ -363,4 +387,5 @@ async def agent_tool(
         isolation=isolation,
         context=context,
         resume=resume,
+        parent_agent=getattr(ctx, "agent", None),
     )

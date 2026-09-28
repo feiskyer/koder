@@ -14,6 +14,7 @@ from koder_agent.harness.agents.teams.context import TeamToolContext
 from koder_agent.harness.agents.teams.permission_bridge import PermissionBridge
 from koder_agent.harness.agents.teams.service import TeamService
 from koder_agent.harness.agents.teams.task_service import TERMINAL_STATES, TeamTaskRecord
+from koder_agent.harness.prompt_context import PromptLayout
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 0.1
@@ -98,6 +99,7 @@ class InProcessTeammateRunner:
         seed_items: list[dict[str, Any]] | None = None,
         permission_mode: str | None = None,
         parent_context: TeamToolContext | None = None,
+        seed_layout: PromptLayout | None = None,
     ) -> TeammateSpawnResult:
         """Spawn a teammate as an in-process background task.
 
@@ -155,6 +157,7 @@ class InProcessTeammateRunner:
             cwd=cwd,
             permission_mode=permission_mode,
             seed_items=seed_items,
+            seed_layout=seed_layout,
             team_context_builder=register_member,
             executor=self._guarded_executor(prompt),
         )

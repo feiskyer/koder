@@ -23,7 +23,7 @@ def test_fork_context_imports():
 
 
 def test_fork_context_builds_from_messages():
-    """Test ForkContext builds from sample messages."""
+    """ForkContext copies the parent's items in order, system items in place (design 7.1)."""
     from koder_agent.tools.fork_agent import build_fork_context
 
     messages = [
@@ -33,10 +33,9 @@ def test_fork_context_builds_from_messages():
     ]
     context = build_fork_context(messages)
 
-    assert context.system_prompt == "You are a helpful assistant."
-    assert len(context.conversation_messages) == 2
-    assert context.conversation_messages[0]["role"] == "user"
-    assert context.conversation_messages[1]["role"] == "assistant"
+    assert context.system_prompt is None
+    assert [m["role"] for m in context.conversation_messages] == ["system", "user", "assistant"]
+    assert context.to_messages() == messages
 
 
 def test_fork_context_to_messages():
@@ -252,9 +251,6 @@ def test_fork_context_filters_incomplete_tool_calls():
 
     context = build_fork_context(messages)
 
-    # Should filter out the incomplete tool call
-    assert len(context.conversation_messages) == 2
-    # First should be user message
-    assert context.conversation_messages[0]["role"] == "user"
-    # Tool call message should be filtered out or have no tool_calls
-    assert context.conversation_messages[1]["role"] == "user"
+    # The incomplete tool call is filtered out; the system item stays in place.
+    assert [m["role"] for m in context.conversation_messages] == ["system", "user", "user"]
+    assert not any(m.get("tool_calls") for m in context.conversation_messages)

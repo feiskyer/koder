@@ -67,6 +67,19 @@ def _absolute_token_limit() -> int:
 
 _SEPARATOR = " · "
 
+
+def _percent_label(percentage: float) -> str:
+    """Whole percent for a status field; above zero but below 1% reads ``<1%``."""
+    return "<1%" if 0 < percentage < 1 else f"{int(percentage + 0.5)}%"
+
+
+def _rounded_share(value: object) -> float | None:
+    """A 0-1 share for the status command JSON, or ``None`` while it is unknown."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return round(value, 4)
+
+
 # Permission mode -> (label, style). Risky modes borrow the warning palette.
 _PERMISSION_MODE_LABELS: dict[str, tuple[str, str]] = {
     "default": ("default mode", "class:status-label"),
@@ -423,16 +436,28 @@ class StatusLine:
             cost_unavailable=total_cost <= 0.0,
         )
 
-    def _format_cost_segment(self) -> str | None:
+    def _format_cost_segment(self, summary=None) -> str | None:
         """Running session cost (``~$0.14``), or ``None`` when pricing is unknown.
 
         Subscription/OAuth backends have no per-token price; hiding the field
-        beats a misleading ``$0.00`` or a cryptic ``$?``.
+        beats a misleading ``$0.00`` or a cryptic ``$?``. A partial cost is the
+        known subtotal marked ``+`` (``~$0.14+``), never a complete bill.
         """
-        summary = self._usage_summary()
+        summary = summary if summary is not None else self._usage_summary()
         if summary.cost_unavailable or summary.total_cost <= 0:
             return None
-        return f"~${summary.total_cost:.2f}"
+        partial = getattr(summary, "cost_completeness", "complete") != "complete"
+        return f"~${summary.total_cost:.2f}{'+' if partial else ''}"
+
+    @staticmethod
+    def _cache_rate(summary) -> float | None:
+        """The session cache hit rate, or ``None`` until known cache details cover input.
+
+        It is ``sum(cache_read) / sum(input_total)`` over requests whose cache
+        details are known; requests without them never count as misses.
+        """
+        rate = getattr(summary, "cache_hit_rate", None)
+        return rate if isinstance(rate, (int, float)) and not isinstance(rate, bool) else None
 
     def _permission_mode(self) -> str | None:
         getter = self.permission_mode_getter
@@ -474,8 +499,44 @@ class StatusLine:
         self._branch_cache = (head, mtime, branch)
         return branch
 
+    def _current_usage(self, usage) -> dict[str, object]:
+        """The last main request, split like the vendor schema's ``current_usage``.
+
+        The three input fields sum to that request's total input: uncached
+        input, cache writes and cache reads. When the split is unknown, the
+        total stays in ``input_tokens`` and both cache fields are 0.
+        """
+        input_tokens = getattr(usage, "last_input_tokens", 0)
+        current = {
+            "input_tokens": input_tokens,
+            "output_tokens": getattr(usage, "last_output_tokens", 0),
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        }
+        recent = getattr(self.usage_tracker, "recent_requests", None)
+        try:
+            requests = recent() if callable(recent) else []
+        except Exception:
+            requests = []
+        for request in reversed(requests):
+            if not isinstance(request, dict) or request.get("input_total") is None:
+                continue
+            if (request.get("operation_kind") or "main") != "main":
+                continue
+            split = [request.get(name) for name in ("input_uncached", "cache_write", "cache_read")]
+            # The latest main request with a total is the one last_input_tokens reports.
+            if request["input_total"] == input_tokens and all(isinstance(n, int) for n in split):
+                current["input_tokens"] = split[0]
+                current["cache_creation_input_tokens"] = split[1]
+                current["cache_read_input_tokens"] = split[2]
+            break
+        return current
+
     def _build_statusline_payload(self) -> dict[str, object]:
+        from .usage_tracker import display_cost_completeness
+
         usage = self.usage_tracker.session_usage
+        summary = self._usage_summary()
         model = self.usage_tracker.model
         current_dir = os.getcwd()
         max_context = get_configured_context_window(model)
@@ -508,7 +569,9 @@ class StatusLine:
             },
             "cost": {
                 "total_cost_usd": usage.total_cost,
-                "cost_unavailable": self._usage_summary().cost_unavailable,
+                "cost_unavailable": summary.cost_unavailable,
+                # complete | partial | unknown: total_cost_usd is then a known subtotal.
+                "cost_completeness": display_cost_completeness(summary),
                 "total_duration_ms": 0,
                 "total_api_duration_ms": 0,
                 "total_lines_added": 0,
@@ -520,16 +583,24 @@ class StatusLine:
                 "total_cache_read_tokens": getattr(usage, "cache_read_tokens", 0),
                 "total_cache_write_tokens": getattr(usage, "cache_write_tokens", 0),
                 "context_window_size": max_context,
-                "current_usage": {
-                    "input_tokens": getattr(usage, "last_input_tokens", 0),
-                    "output_tokens": getattr(usage, "last_output_tokens", 0),
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
-                },
+                "current_usage": self._current_usage(usage),
                 "used_percentage": round(used_percentage, 2),
                 "remaining_percentage": round(max(0.0, 100.0 - used_percentage), 2),
+                # Fractions (0-1), or null while unknown; see UsageSummary.
+                "cache_hit_rate": _rounded_share(self._cache_rate(summary)),
+                "cache_coverage": _rounded_share(getattr(summary, "cache_coverage", None)),
+                # 2: current_usage reports uncached input apart from cache reads and
+                # writes whenever the request reported that split (design 6.4).
+                "usage_schema_version": 2,
+                # Requests whose prompt prefix changed without a declared event (design 8).
+                "prefix_unexpected": self._prefix_unexpected(),
             },
         }
+
+    def _prefix_unexpected(self) -> int:
+        from ..agentic.request_context import owner_prefix_counts
+
+        return owner_prefix_counts(self.session_id).unexpected if self.session_id else 0
 
     def _run_configured_command(self, command: str, payload: dict[str, object]) -> str:
         shell = os.environ.get("SHELL") or "/bin/sh"
@@ -671,12 +742,13 @@ class StatusLine:
         return sum(self._display_width(text) for _, text in fragments)
 
     def get_formatted_text(self, *, columns: int | None = None) -> FormattedText:
-        """``model · ~/rel/cwd (branch) · 12% context · permission mode``.
+        """``model · ~/rel/cwd (branch) · 12% context · cache 41% · permission mode``.
 
-        Missing data is omitted rather than shown as a placeholder. When the
-        line is too wide the least useful detail goes first: cost, then the
-        branch and mode, while the directory is compacted and the model
-        truncated.
+        Missing data is omitted rather than shown as a placeholder: the cache
+        hit rate appears once a request reported cache details for some
+        input. When the line is too wide the least useful detail goes first:
+        cost, then the cache hit rate, then the branch and mode, while the
+        directory is compacted and the model truncated.
         """
         custom = self._render_custom_statusline()
         if custom is not None:
@@ -687,14 +759,21 @@ class StatusLine:
         display_model = display_model_name(model)
 
         usage = self.usage_tracker.session_usage
+        summary = self._usage_summary()
         # Context window usage: the context that will be sent on the next turn.
         current_tokens = usage.current_context_tokens
         max_context = get_configured_context_window(model)
         context_pct = (current_tokens / max_context * 100) if max_context > 0 else 0
         context_field: tuple[str, str] | None = None
         if usage.request_count > 0 or current_tokens > 0:
-            percent = "<1%" if 0 < context_pct < 1 else f"{int(context_pct + 0.5)}%"
+            percent = _percent_label(context_pct)
             context_field = (self._get_context_style(context_pct), f"{percent} context")
+
+        # A hit rate is neither good nor bad on its own, so it keeps the neutral style.
+        cache_rate = self._cache_rate(summary)
+        cache_field: tuple[str, str] | None = None
+        if cache_rate is not None:
+            cache_field = ("class:status-label", f"cache {_percent_label(cache_rate * 100)}")
 
         mode = self._permission_mode()
         mode_field: tuple[str, str] | None = None
@@ -702,14 +781,14 @@ class StatusLine:
             label, style = _PERMISSION_MODE_LABELS.get(mode, (f"{mode} mode", "class:status-label"))
             mode_field = (style, label)
 
-        cost = self._format_cost_segment()
+        cost = self._format_cost_segment(summary)
         cost_field = ("class:status-label", cost) if cost else None
 
         columns = self._terminal_columns() if columns is None else columns
         branch = self._vcs_branch(os.getcwd())
         cwd = logical_cwd()
 
-        def build(model_len, cwd_len, with_branch, with_mode, with_cost):
+        def build(model_len, cwd_len, with_branch, with_mode, with_cost, with_cache):
             fields: list[tuple[str, str]] = [
                 ("class:status-value", self._truncate(display_model, model_len)),
             ]
@@ -720,21 +799,25 @@ class StatusLine:
                 fields.append(("class:status-value", location))
             if context_field is not None:
                 fields.append(context_field)
+            if with_cache and cache_field is not None:
+                fields.append(cache_field)
             if with_mode and mode_field is not None:
                 fields.append(mode_field)
             if with_cost and cost_field is not None:
                 fields.append(cost_field)
             return self._compose(fields)
 
-        # (model width, cwd width, branch, mode, cost), widest first.
+        # (model width, cwd width, branch, mode, cost, cache), widest first:
+        # cost goes first, then the cache hit rate, then the rest in order.
         layouts = (
-            (32, 48, True, True, True),
-            (28, 32, True, True, False),
-            (24, 24, True, True, False),
-            (20, 20, False, True, False),
-            (18, 16, False, False, False),
-            (14, 12, False, False, False),
-            (14, 0, False, False, False),
+            (32, 48, True, True, True, True),
+            (28, 32, True, True, False, True),
+            (28, 32, True, True, False, False),
+            (24, 24, True, True, False, False),
+            (20, 20, False, True, False, False),
+            (18, 16, False, False, False, False),
+            (14, 12, False, False, False, False),
+            (14, 0, False, False, False, False),
         )
         fragments: list[tuple[str, str]] = []
         for layout in layouts:

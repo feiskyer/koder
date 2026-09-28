@@ -142,3 +142,30 @@ async def test_streaming_path_passes_multimodal_list_to_run_streamed(tmp_path):
     assert captured["user_input"] == "look"
     assert captured["run_input"] is mm
     assert isinstance(captured["run_input"], list)
+
+
+@pytest.mark.asyncio
+async def test_recalled_memories_reach_the_model_alongside_the_images(tmp_path):
+    """A memory decided for injection is not dropped when the turn carries images."""
+    path = tmp_path / "tiny.png"
+    path.write_bytes(_PNG_1X1)
+    mm = build_multimodal_input("describe this", [str(path)])
+    captured = {}
+
+    async def fake_run(_agent, run_input, **_kwargs):
+        captured["input"] = run_input
+        return _Result()
+
+    scheduler = _make_scheduler("image-memory-turn")
+    scheduler._load_memory_context = AsyncMock(return_value="REMEMBERED")
+    try:
+        with patch("koder_agent.core.scheduler.Runner.run", side_effect=fake_run):
+            await scheduler.handle("describe this", render_output=False, multimodal_input=mm)
+    finally:
+        await scheduler.cleanup()
+
+    [message] = captured["input"]
+    memory, *task = message["content"]
+    assert memory["text"].startswith("[Relevant memories from previous sessions]")
+    assert "REMEMBERED" in memory["text"]
+    assert task == mm[0]["content"]

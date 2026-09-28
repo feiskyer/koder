@@ -4,7 +4,7 @@
 
 | File/command | Format | Holds | Scope |
 |---|---|---|---|
-| `~/.koder/config.yaml` | YAML | model (name, provider, api_key, base_url, reasoning_effort, small_model), cli defaults, mcp_servers, skills dirs, voice, harness settings | user |
+| `~/.koder/config.yaml` | YAML | model (name, provider, api_key, base_url, reasoning_effort, small_model, prompt_cache), cli defaults, mcp_servers, skills dirs, voice, harness settings | user |
 | `~/.koder/settings.json` | JSON | hooks, permissions, statusLine, sandbox, disableAllHooks | user, all projects |
 | `.koder/settings.json` | JSON | same keys, committed to git | project, team-wide |
 | `.koder/settings.local.json` | JSON | same keys, gitignored | project, this machine only |
@@ -21,6 +21,24 @@ variables > config file > defaults. Key environment variables:
 - `KODER_MODEL`
 - `KODER_REASONING_EFFORT`: `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`.
 - `KODER_SMALL_MODEL`
+- `KODER_PROMPT_CACHE_MODE`, `KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL`: see below.
+
+## Prompt cache
+
+`model.prompt_cache.mode` is `auto` (default: confirmed provider strategies,
+other endpoints pass through), `passthrough` (no Koder cache fields; provider
+caching may still apply) or `prefix_only` (cache only the stable prefix; fails
+before sending on routes without explicit breakpoints).
+`model.prompt_cache.endpoint_protocol` declares what a configured `base_url`
+accepts: `unknown` (default, built-in table), `anthropic_blocks`,
+`openai_key_only`, `openai_breakpoints` or `implicit_prefix`. It never applies
+to default provider endpoints or subscription routes. The env vars win over the
+file even when empty; invalid values fail before any request.
+
+If an endpoint rejects the declared fields with 400/422, Koder does not resend
+the request and the error names the setting: reset `endpoint_protocol` to
+`unknown` or set `mode` to `passthrough`. Gemini and non-Claude Vertex AI models
+never get `cache_control`, whatever is declared.
 
 If a config.yaml change does not take effect, check whether an env var or CLI
 flag is shadowing it before editing anything.

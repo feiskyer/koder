@@ -50,10 +50,12 @@ async def channel_runtime(tmp_path, monkeypatch, request):
 
     class ActiveSession(MetadataSession):
         async def get_items(self):
-            # The production flow has registered and started its consumer here.
-            # Hold startup without holding the scheduler lifecycle lock.
-            observed.ready.set()
-            await observed.release_startup.wait()
+            # The production flow has registered and started its consumer at its
+            # startup read: hold only that one, outside the scheduler lifecycle
+            # lock. A channel turn's own first-turn check under the lock returns.
+            if not observed.ready.is_set():
+                observed.ready.set()
+                await observed.release_startup.wait()
             return []
 
     class Scheduler:

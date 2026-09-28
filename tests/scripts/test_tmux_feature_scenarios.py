@@ -1752,6 +1752,8 @@ def test_cost_scenario_is_acceptance_backed_by_usage_snapshots_and_model_costs()
         ],
     }
     assert scenario["turns"][4]["expect_all"] == ["unknown-usage-fixture"]
+    # An unpriced model's cost is unavailable, never a free 0.0000 (design L03). The
+    # fresh 0.0000 block stays on screen, so the check is anchored after the seed.
     assert scenario["turns"][5] == {
         "send": "/cost",
         "expect_all": [
@@ -1759,7 +1761,15 @@ def test_cost_scenario_is_acceptance_backed_by_usage_snapshots_and_model_costs()
             "input_tokens: 100",
             "output_tokens: 50",
             "context_tokens: 150",
-            "cost: 0.0000",
+            "totally-unknown-model-xyz-99999: 1 legacy run · input 100 · output 50 "
+            "· cache read 0 · cache write 0 · cost unavailable",
+        ],
+        "expect_order": [
+            "unknown-usage-fixture",
+            "requests: 1",
+            "cost: unavailable",
+            "cost_completeness: unknown (no price for totally-unknown-model-xyz-99999)",
+            "legacy_unverified: usage recorded before request-level accounting",
         ],
     }
     assert scenario["post_assertions"] == [

@@ -247,14 +247,18 @@ def test_exact_stream_tool_proof_and_final_trace(tmp_path, protocol):
     _run(run)
 
 
-def test_koder_controlled_context_keeps_exact_main_and_tool_proof(tmp_path):
+@pytest.mark.parametrize("structured", [False, True], ids=["string", "structured"])
+def test_koder_controlled_context_keeps_exact_main_and_tool_proof(tmp_path, structured):
     async def run():
         async with fixture.ReferenceProvider(sample_parent=tmp_path, delay=0) as server:
-            framed = (
-                f"Context:\nWorking directory: {server.sample_path.parent.parent}"
-                f"\n\nUser request: {fixture.MAIN_PROMPT}"
-            )
+            context = f"Context:\nWorking directory: {server.sample_path.parent.parent}"
+            framed = f"{context}\n\nUser request: {fixture.MAIN_PROMPT}"
             initial = _body("chat", prompt=framed)
+            if structured:
+                initial["messages"][0]["content"] = [
+                    {"type": "text", "text": f"{context}\n\n"},
+                    {"type": "text", "text": fixture.MAIN_PROMPT},
+                ]
             status, payload = await _exchange(server, "chat", initial)
             assert status == 200
             assert server.counts["call_issued"] == 1

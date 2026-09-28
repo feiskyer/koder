@@ -32,7 +32,8 @@ from koder_agent.auth.constants import (
     ANTHROPIC_SCOPES,
     ANTHROPIC_TOKEN_URL,
 )
-from koder_agent.auth.tool_utils import merge_optional_params
+from koder_agent.auth.tool_utils import merge_optional_params, system_text_blocks
+from koder_agent.core.usage_accounting import normalize_anthropic_usage
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +281,97 @@ class ClaudeOAuthProvider(OAuthProvider):
         return models, status
 
 
+# Metered Anthropic usage fields. Streams report input and cache counts in
+# message_start and cumulative counts in each message_delta.
+_INPUT_USAGE_FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+_USAGE_FIELDS = (*_INPUT_USAGE_FIELDS, "output_tokens")
+_CACHE_TTL_FIELDS = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+
+
+def _update_usage(
+    reduced: Dict[str, Any], usage: Any, fields: tuple[str, ...] = _USAGE_FIELDS
+) -> None:
+    """Copy one event's reported usage fields into ``reduced``.
+
+    Counts are cumulative, so a later value replaces an earlier one; never sum them.
+    """
+    if not isinstance(usage, dict):
+        return
+    reduced.update((name, usage[name]) for name in fields if usage.get(name) is not None)
+    creation = usage.get("cache_creation")
+    if isinstance(creation, dict):
+        ttl = {name: creation[name] for name in _CACHE_TTL_FIELDS if creation.get(name) is not None}
+        if ttl:
+            reduced["cache_creation"] = ttl
+
+
+def _report_usage(
+    observer: Any, raw_usage: Dict[str, Any], *, final: bool = True
+) -> Optional[Dict[str, Any]]:
+    """Report one response's raw usage and return it as LiteLLM usage.
+
+    ``final`` is False for the running counts of a failed or cut-off stream.
+
+    Anthropic ``input_tokens`` excludes cache reads and writes, while canonical
+    ``prompt_tokens`` includes them. Without reported usage nothing is reported
+    and None is returned.
+    """
+    if not raw_usage:
+        return None
+    if observer is not None:
+        try:
+            observer.report("anthropic", raw_usage, final=final)
+        except Exception:
+            logger.debug("Usage observer failed for a Claude response", exc_info=True)
+    record = normalize_anthropic_usage(raw_usage)
+    if record.input_total is None and record.output_total is None:
+        return None
+    prompt, completion = record.input_total or 0, record.output_total or 0
+    usage: Dict[str, Any] = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
+    details = {
+        name: tokens
+        for name, tokens in (
+            ("cached_tokens", record.cache_read),
+            ("cache_write_tokens", record.cache_write),
+        )
+        if tokens is not None
+    }
+    if details:
+        usage["prompt_tokens_details"] = details
+    return usage
+
+
+def _stream_failure(message: str) -> Exception:
+    """Return the error for a Claude stream that did not complete.
+
+    The error is unsafe to replay: the provider already processed, and billed,
+    this response.
+    """
+    from agents.exceptions import ModelBehaviorError
+
+    failure = ModelBehaviorError(f"Claude OAuth {message}")
+    failure.unsafe_to_replay = True
+    return failure
+
+
+def _error_event_failure(event: Dict[str, Any]) -> Exception:
+    """Return the error for an Anthropic stream ``error`` event.
+
+    Only the machine-readable error type enters the message, never the
+    provider's text.
+    """
+    error = event.get("error")
+    error_type = error.get("type") if isinstance(error, dict) else None
+    known = isinstance(error_type, str) and error_type.isidentifier() and len(error_type) <= 64
+    return _stream_failure(
+        "stream returned an error event" + (f": {error_type}." if known else ".")
+    )
+
+
 class ClaudeOAuthLLM(CustomLLM):
     """Custom LiteLLM handler for Claude/Anthropic OAuth access.
 
@@ -328,9 +420,8 @@ class ClaudeOAuthLLM(CustomLLM):
             role = msg.get("role", "user")
             content = msg.get("content", "")
 
-            if role == "system":
-                system_content = content if isinstance(content, str) else str(content)
-                system_parts.append(system_content)
+            if role in ("system", "developer"):
+                system_parts.extend(system_text_blocks(content))
                 continue
 
             # Handle tool result messages (role="tool")
@@ -482,7 +573,9 @@ class ClaudeOAuthLLM(CustomLLM):
 
         return body
 
-    def _parse_response(self, response_data: Dict[str, Any], model: str) -> ModelResponse:
+    def _parse_response(
+        self, response_data: Dict[str, Any], model: str, observer: Any = None
+    ) -> ModelResponse:
         """Parse Anthropic response into LiteLLM ModelResponse format."""
         # Extract content and tool_use blocks
         content = ""
@@ -507,12 +600,9 @@ class ClaudeOAuthLLM(CustomLLM):
                 )
 
         # Extract usage
-        usage_data = response_data.get("usage", {})
-        usage = Usage(
-            prompt_tokens=usage_data.get("input_tokens", 0),
-            completion_tokens=usage_data.get("output_tokens", 0),
-            total_tokens=(usage_data.get("input_tokens", 0) + usage_data.get("output_tokens", 0)),
-        )
+        raw_usage: Dict[str, Any] = {}
+        _update_usage(raw_usage, response_data.get("usage"))
+        usage = Usage(**(_report_usage(observer, raw_usage) or {}))
 
         # Build message with optional tool_calls
         message: Dict[str, Any] = {
@@ -567,6 +657,7 @@ class ClaudeOAuthLLM(CustomLLM):
         """Async completion using Anthropic API with OAuth."""
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         body = await self._build_request_body(model, messages, **merged_kwargs)
 
@@ -588,7 +679,7 @@ class ClaudeOAuthLLM(CustomLLM):
                     raise ValueError(f"Claude OAuth API error ({response.status}): {error_text}")
 
                 response_data = await response.json()
-                return self._parse_response(response_data, model)
+                return self._parse_response(response_data, model, observer)
 
     def streaming(
         self,
@@ -612,6 +703,7 @@ class ClaudeOAuthLLM(CustomLLM):
         """Async streaming using Anthropic API with OAuth."""
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         body = await self._build_request_body(model, messages, **merged_kwargs)
         body["stream"] = True
@@ -639,80 +731,111 @@ class ClaudeOAuthLLM(CustomLLM):
                 # Track current tool_use block being streamed
                 current_tool_use: Optional[Dict[str, Any]] = None
                 current_tool_json = ""
+                # This response's usage. message_start's output count is only a
+                # placeholder, so output comes from message_delta.
+                raw_usage: Dict[str, Any] = {}
+                # Set by message_stop (or a proxy's [DONE]); a body that ends
+                # without either was cut off, not completed.
+                finished = False
 
-                async for line in response.content:
-                    line_str = line.decode("utf-8").strip()
-                    if not line_str or not line_str.startswith("data:"):
-                        continue
+                try:
+                    async for line in response.content:
+                        line_str = line.decode("utf-8").strip()
+                        if not line_str or not line_str.startswith("data:"):
+                            continue
 
-                    if line_str == "data: [DONE]":
-                        break
-
-                    try:
-                        data = json.loads(line_str[5:].strip())
-                        event_type = data.get("type", "")
-
-                        if event_type == "content_block_start":
-                            # Check if this is a tool_use block
-                            content_block = data.get("content_block", {})
-                            if content_block.get("type") == "tool_use":
-                                has_tool_calls = True
-                                current_tool_use = {
-                                    "id": content_block.get("id", f"call_{uuid.uuid4().hex[:8]}"),
-                                    "name": content_block.get("name", ""),
-                                }
-                                current_tool_json = ""
-
-                        elif event_type == "content_block_delta":
-                            delta = data.get("delta", {})
-                            delta_type = delta.get("type", "")
-
-                            if delta_type == "text_delta":
-                                yield GenericStreamingChunk(
-                                    text=delta.get("text", ""),
-                                    is_finished=False,
-                                    finish_reason=None,
-                                    usage=None,
-                                    index=chunk_index,
-                                )
-                                chunk_index += 1
-                            elif delta_type == "input_json_delta" and current_tool_use:
-                                # Accumulate JSON for tool_use input
-                                current_tool_json += delta.get("partial_json", "")
-
-                        elif event_type == "content_block_stop":
-                            # Finalize tool_use block if we were building one
-                            if current_tool_use:
-                                yield GenericStreamingChunk(
-                                    text="",
-                                    is_finished=False,
-                                    finish_reason=None,
-                                    usage=None,
-                                    index=chunk_index,
-                                    tool_use={
-                                        "id": current_tool_use["id"],
-                                        "type": "function",
-                                        "function": {
-                                            "name": current_tool_use["name"],
-                                            "arguments": current_tool_json or "{}",
-                                        },
-                                    },
-                                )
-                                chunk_index += 1
-                                current_tool_use = None
-                                current_tool_json = ""
-
-                        elif event_type == "message_stop":
+                        if line_str == "data: [DONE]":
+                            finished = True
                             break
-                    except json.JSONDecodeError:
-                        continue
 
-                # Final chunk with appropriate finish_reason
+                        try:
+                            data = json.loads(line_str[5:].strip())
+                            event_type = data.get("type", "")
+
+                            if event_type == "message_start":
+                                message = data.get("message")
+                                if isinstance(message, dict):
+                                    _update_usage(
+                                        raw_usage, message.get("usage"), _INPUT_USAGE_FIELDS
+                                    )
+
+                            elif event_type == "message_delta":
+                                _update_usage(raw_usage, data.get("usage"))
+
+                            elif event_type == "content_block_start":
+                                # Check if this is a tool_use block
+                                content_block = data.get("content_block", {})
+                                if content_block.get("type") == "tool_use":
+                                    has_tool_calls = True
+                                    current_tool_use = {
+                                        "id": content_block.get(
+                                            "id", f"call_{uuid.uuid4().hex[:8]}"
+                                        ),
+                                        "name": content_block.get("name", ""),
+                                    }
+                                    current_tool_json = ""
+
+                            elif event_type == "content_block_delta":
+                                delta = data.get("delta", {})
+                                delta_type = delta.get("type", "")
+
+                                if delta_type == "text_delta":
+                                    yield GenericStreamingChunk(
+                                        text=delta.get("text", ""),
+                                        is_finished=False,
+                                        finish_reason=None,
+                                        usage=None,
+                                        index=chunk_index,
+                                    )
+                                    chunk_index += 1
+                                elif delta_type == "input_json_delta" and current_tool_use:
+                                    # Accumulate JSON for tool_use input
+                                    current_tool_json += delta.get("partial_json", "")
+
+                            elif event_type == "content_block_stop":
+                                # Finalize tool_use block if we were building one
+                                if current_tool_use:
+                                    yield GenericStreamingChunk(
+                                        text="",
+                                        is_finished=False,
+                                        finish_reason=None,
+                                        usage=None,
+                                        index=chunk_index,
+                                        tool_use={
+                                            "id": current_tool_use["id"],
+                                            "type": "function",
+                                            "function": {
+                                                "name": current_tool_use["name"],
+                                                "arguments": current_tool_json or "{}",
+                                            },
+                                        },
+                                    )
+                                    chunk_index += 1
+                                    current_tool_use = None
+                                    current_tool_json = ""
+
+                            elif event_type == "message_stop":
+                                finished = True
+                                break
+
+                            elif event_type == "error":
+                                raise _error_event_failure(data)
+                        except json.JSONDecodeError:
+                            continue
+                    if not finished:
+                        raise _stream_failure("stream ended before message_stop.")
+                except BaseException:
+                    # Failed or cut off: report the usage reduced so far (the input
+                    # and cache counts of message_start), then re-raise.
+                    _report_usage(observer, raw_usage, final=False)
+                    raise
+
+                # Final chunk with appropriate finish_reason and provider-reported usage
                 finish_reason = "tool_calls" if has_tool_calls else "stop"
                 yield GenericStreamingChunk(
                     text="",
                     is_finished=True,
                     finish_reason=finish_reason,
-                    usage=None,
+                    usage=_report_usage(observer, raw_usage),
                     index=chunk_index,
                 )

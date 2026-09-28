@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import subprocess
 import sys
 from collections import Counter
+from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 import yaml
+from openai.types.shared import Reasoning
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -22,6 +25,14 @@ from koder_agent.config import get_config, get_config_manager
 from koder_agent.core.keybindings import DEFAULT_KEYBINDINGS, KeybindingManager
 from koder_agent.core.session import EnhancedSQLiteSession, migrate_legacy_sessions
 from koder_agent.core.terminal_reflow import next_output_active, print_reflowable
+from koder_agent.core.usage_collector import (
+    ADVISOR,
+    AUXILIARY,
+    COMPACTION,
+    SESSION_NAME,
+    SIDE_QUESTION,
+    scheduler_usage_scope,
+)
 from koder_agent.core.vim_mode import VimModeManager
 from koder_agent.harness.add_dir_validation import (
     add_dir_help_message,
@@ -72,6 +83,8 @@ from koder_agent.harness.memory.budget import estimate_messages_tokens, estimate
 from koder_agent.harness.memory.compact import (
     build_compacted_session_items,
     compactable_session_items,
+    compacted_head_count,
+    compacted_prompt_layout,
     llm_compact_messages,
 )
 from koder_agent.harness.output_styles import (
@@ -96,6 +109,7 @@ from koder_agent.harness.permissions.tool_arguments import (
 from koder_agent.harness.plan.mode import PlanModeService
 from koder_agent.harness.plugins.lifecycle import PluginLifecycleService
 from koder_agent.harness.plugins.registry import PluginRegistry
+from koder_agent.harness.prompt_context import confirmed_layout, task_view
 from koder_agent.harness.reasoning_display import (
     VALID_REASONING_DISPLAY_MODES,
     normalize_reasoning_display_mode,
@@ -136,11 +150,37 @@ from koder_agent.mcp.server_manager import MCPServerManager
 from koder_agent.tools.skill import SKILL_ADDITIONAL_DIRS_ENV, Skill, discover_merged_skills
 from koder_agent.tools.skill_context import skill_invocation_scope
 from koder_agent.utils import parse_session_dt
+from koder_agent.utils.async_tasks import run_sync_owned
 from koder_agent.utils.client import get_model_name, get_provider_api_env_var, llm_completion
-from koder_agent.utils.model_info import get_context_window_size, resolve_model_alias
+from koder_agent.utils.model_info import (
+    get_context_window_size,
+    resolve_model_alias,
+    should_use_reasoning_param,
+)
 
 console = Console()
 VALID_OUTPUT_THEMES = ("adaptive", "dark", "light")
+
+# Usage operation of each slash command's model calls (design 5.5). Other
+# commands' model calls record as auxiliary; agent runs a command starts bind
+# their own operation (main turns, subagents, hooks).
+_COMMAND_USAGE_OPERATIONS = {
+    "advisor": ADVISOR,
+    "btw": SIDE_QUESTION,
+    "compact": COMPACTION,
+    "rename": SESSION_NAME,
+}
+
+
+def _command_usage_scope(scheduler, command_name: str) -> AbstractContextManager:
+    """Bind the session's usage owner while one slash command runs.
+
+    The command's model calls record into the session that ran it, even when
+    they finish after a session switch. Without a scheduler that owns usage,
+    nothing is recorded.
+    """
+    operation_kind = _COMMAND_USAGE_OPERATIONS.get(command_name, AUXILIARY)
+    return scheduler_usage_scope(scheduler, operation_kind)
 
 
 def _output_style_settings_path() -> Path:
@@ -412,7 +452,7 @@ class HarnessInteractiveCommandHandler:
         if isinstance(content, list):
             text_parts: list[str] = []
             for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
+                if isinstance(block, dict) and block.get("type") in {"text", "input_text"}:
                     raw_text = block.get("text")
                     if isinstance(raw_text, str) and raw_text.strip():
                         text_parts.append(raw_text.strip())
@@ -512,10 +552,12 @@ class HarnessInteractiveCommandHandler:
 
         if command_name not in self.commands:
             if exact_mcp_prompt is not None:
-                return await self._execute_mcp_prompt(exact_mcp_prompt, scheduler, args)
+                with _command_usage_scope(scheduler, command_name):
+                    return await self._execute_mcp_prompt(exact_mcp_prompt, scheduler, args)
             skills = self._user_visible_skills()
             if command_name in skills:
-                return await self._execute_dynamic_skill(skills[command_name], scheduler, args)
+                with _command_usage_scope(scheduler, command_name):
+                    return await self._execute_dynamic_skill(skills[command_name], scheduler, args)
             # Check MCP prompt commands
             if command_name.startswith("mcp__"):
                 from koder_agent.mcp.prompts import get_prompt_registry
@@ -525,13 +567,15 @@ class HarnessInteractiveCommandHandler:
                     prompt_registry = get_prompt_registry(owner)
                 prompt = prompt_registry.get(command_name) if prompt_registry is not None else None
                 if prompt is not None:
-                    return await self._execute_mcp_prompt(prompt, scheduler, args)
+                    with _command_usage_scope(scheduler, command_name):
+                        return await self._execute_mcp_prompt(prompt, scheduler, args)
             available = ", ".join(self.commands.keys())
             return f"❌ Unknown command '{command_name}'. Available commands: {available}"
 
         try:
             self._refresh_scheduler_usage(scheduler)
-            return await self.commands[command_name](scheduler, args)
+            with _command_usage_scope(scheduler, command_name):
+                return await self.commands[command_name](scheduler, args)
         except Exception as exc:  # pragma: no cover - defensive runtime guard
             return f"❌ Error executing command '{command_name}': {exc}"
 
@@ -997,6 +1041,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
         items = await scheduler.session.get_items()
         if not items:
             return None
+        items = task_view(items, await confirmed_layout(scheduler.session))
 
         primary_text = ""
         transcript_lines: list[str] = []
@@ -1961,6 +2006,11 @@ Koder understands your codebase, edits files with your permission, and runs loca
             return []
         return [item for item in items if isinstance(item, dict)]
 
+    async def _session_display_items(self, scheduler) -> list[dict]:
+        """Session items as displayed: a structured first turn shows only its task."""
+        items = await self._get_session_items(scheduler)
+        return task_view(items, await confirmed_layout(getattr(scheduler, "session", None)))
+
     def _session_text_turns(self, items: list[dict]) -> list[tuple[str, str]]:
         turns: list[tuple[str, str]] = []
         for item in items:
@@ -1989,7 +2039,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
         if limit is None or len(args) > 1:
             return "Usage: /session history [recent-turn-count]"
 
-        items = await self._get_session_items(scheduler)
+        items = await self._session_display_items(scheduler)
         turns = self._session_text_turns(items)
         user_turns = [text for role, text in turns if role == "user"]
         assistant_turns = [text for role, text in turns if role == "assistant"]
@@ -2025,7 +2075,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
         if limit is None or len(args) > 1:
             return "Usage: /session transcript [recent-turn-count]"
 
-        turns = self._session_text_turns(await self._get_session_items(scheduler))
+        turns = self._session_text_turns(await self._session_display_items(scheduler))
         if not turns:
             return "session: no transcript available"
 
@@ -2356,6 +2406,12 @@ Koder understands your codebase, edits files with your permission, and runs loca
     async def _execute_usage(self, scheduler, _args: list[str]) -> str:
         if _args not in ([], ["details"]):
             return "Usage: /usage [details]"
+        from koder_agent.core.usage_tracker import (
+            UsageSummary,
+            format_cache_write_ttl,
+            format_cost,
+        )
+
         tracker = getattr(scheduler, "usage_tracker", None)
         usage = getattr(tracker, "session_usage", None)
         summary = tracker.summary() if tracker is not None and hasattr(tracker, "summary") else None
@@ -2365,17 +2421,27 @@ Koder understands your codebase, edits files with your permission, and runs loca
             if summary is not None
             else getattr(usage, "current_context_tokens", 0)
         )
-        cost = (
-            "unavailable (pricing unknown for this model)"
-            if getattr(totals, "cost_unavailable", False)
-            else f"{getattr(totals, 'total_cost', 0.0):.4f}"
+        # Request-level details need a real summary; minimal trackers keep the basics.
+        request_summary = summary if isinstance(summary, UsageSummary) else None
+        if request_summary is not None:
+            cost = format_cost(request_summary)
+        elif getattr(totals, "cost_unavailable", False):
+            cost = "unavailable"
+        else:
+            cost = f"{getattr(totals, 'total_cost', 0.0):.4f}"
+        cache_write_ttl = (
+            format_cache_write_ttl(
+                request_summary.cache_write_by_ttl, total=request_summary.cache_write_tokens
+            )
+            if request_summary is not None
+            else ""
         )
         lines = [
             f"requests: {getattr(totals, 'request_count', 0)}",
             f"input_tokens: {getattr(totals, 'input_tokens', 0)}",
             f"output_tokens: {getattr(totals, 'output_tokens', 0)}",
             f"cache_read_tokens: {getattr(totals, 'cache_read_tokens', 0)}",
-            f"cache_write_tokens: {getattr(totals, 'cache_write_tokens', 0)}",
+            f"cache_write_tokens: {getattr(totals, 'cache_write_tokens', 0)}{cache_write_ttl}",
             f"last_input_tokens: {getattr(usage, 'last_input_tokens', 0)}",
             f"last_output_tokens: {getattr(usage, 'last_output_tokens', 0)}",
             f"context_tokens: {context_tokens}",
@@ -2383,9 +2449,81 @@ Koder understands your codebase, edits files with your permission, and runs loca
             "plan_usage: unavailable",
             "rate_limit_status: unknown",
         ]
+        if request_summary is not None:
+            lines.extend(self._request_usage_lines(tracker, request_summary))
         if _args:
             lines.extend(["", await self._usage_details(scheduler)])
         return "\n".join(lines)
+
+    @staticmethod
+    def _request_usage_lines(tracker, summary) -> list[str]:
+        """The request-level part of /usage (/cost).
+
+        Adds the input split (input without a reported split shows as
+        unclassified), the cache hit rate with its coverage, cost completeness
+        with its reasons, and per-model and per-operation rows.
+        ``requests`` keeps counting runs; ``model_requests`` counts model
+        requests. Totals recorded before request-level accounting are flagged
+        instead of being presented as verified.
+        """
+        from koder_agent.core.usage_tracker import (
+            LEGACY_USAGE_NOTICE,
+            cost_completeness_reasons,
+            display_cost_completeness,
+            format_cache_hit_rate,
+            format_count_breakdown,
+            format_model_usage,
+            format_unclassified_input,
+            format_usage_totals,
+            operation_items,
+            request_status_counts,
+            usage_quality_counts,
+        )
+
+        uncached = summary.input_uncached
+        if uncached is None and not summary.model_request_count and not summary.legacy_unverified:
+            uncached = 0  # Nothing recorded yet.
+        uncached_text = (
+            "unknown" if uncached is None else f"{uncached}{format_unclassified_input(summary)}"
+        )
+        lines = [
+            f"model_requests: {summary.model_request_count}",
+            f"input_uncached_tokens: {uncached_text}",
+            f"cache_hit_rate: {format_cache_hit_rate(summary)}",
+        ]
+        if summary.model_request_count:
+            lines.append(f"usage_quality: {format_count_breakdown(usage_quality_counts(summary))}")
+            statuses = request_status_counts(summary)
+            if set(statuses) - {"completed"}:
+                lines.append(f"request_status: {format_count_breakdown(statuses)}")
+        per_model = {}
+        if hasattr(tracker, "get_per_model_usage"):
+            per_model = tracker.get_per_model_usage() or {}
+        completeness = display_cost_completeness(summary)
+        reasons = cost_completeness_reasons(
+            summary, per_model, model=getattr(tracker, "model", None)
+        )
+        lines.append(
+            f"cost_completeness: {completeness}" + (f" ({'; '.join(reasons)})" if reasons else "")
+        )
+        if summary.legacy_unverified:
+            lines.append(f"legacy_unverified: {LEGACY_USAGE_NOTICE}")
+        if summary.snapshot_status in ("unreadable", "unsupported_version"):
+            status = summary.snapshot_status.replace("_", " ")
+            lines.append(f"usage_snapshot: {status}; the file is kept and not overwritten")
+        if per_model:
+            lines.append("per_model:")
+            lines.extend(
+                f"  {model}: {format_model_usage(model_usage)}"
+                for model, model_usage in sorted(per_model.items())
+            )
+        if summary.operations:
+            lines.append("per_operation:")
+            lines.extend(
+                f"  {kind}: {format_usage_totals(totals)}"
+                for kind, totals in operation_items(summary.operations)
+            )
+        return lines
 
     async def _execute_effort(self, _scheduler, _args: list[str]) -> str:
         manager = get_config_manager()
@@ -2418,8 +2556,8 @@ Koder understands your codebase, edits files with your permission, and runs loca
             config.model.reasoning_effort = "medium"
             manager.save(config)
             os.environ.pop("KODER_REASONING_EFFORT", None)
-            agent_reloaded = await self._reset_scheduler_agent(_scheduler)
-            return f"Effort level reset to default: medium\nsettings_path: {manager.config_path}\nagent_reloaded: {agent_reloaded}"
+            reload_status = await self._reload_for_reasoning_change(_scheduler)
+            return f"Effort level reset to default: medium\nsettings_path: {manager.config_path}\n{reload_status}"
 
         if desired not in {"low", "medium", "high", "xhigh", "max"}:
             return (
@@ -2430,8 +2568,10 @@ Koder understands your codebase, edits files with your permission, and runs loca
         config.model.reasoning_effort = desired
         manager.save(config)
         os.environ["KODER_REASONING_EFFORT"] = desired
-        agent_reloaded = await self._reset_scheduler_agent(_scheduler)
-        return f"Set effort level to {desired}\nsettings_path: {manager.config_path}\nagent_reloaded: {agent_reloaded}"
+        reload_status = await self._reload_for_reasoning_change(_scheduler)
+        return (
+            f"Set effort level to {desired}\nsettings_path: {manager.config_path}\n{reload_status}"
+        )
 
     async def _execute_reasoning(self, _scheduler, _args: list[str]) -> str:
         manager = get_config_manager()
@@ -2464,12 +2604,50 @@ Koder understands your codebase, edits files with your permission, and runs loca
         config.harness.reasoning_display = desired
         manager.save(config)
         os.environ["KODER_REASONING_DISPLAY"] = desired
-        agent_reloaded = await self._reset_scheduler_agent(_scheduler)
+        reload_status = await self._reload_for_reasoning_change(_scheduler)
         return (
             f"Reasoning display set to {desired}\n"
             f"settings_path: {manager.config_path}\n"
-            f"agent_reloaded: {agent_reloaded}"
+            f"{reload_status}"
         )
+
+    async def _reload_for_reasoning_change(self, scheduler) -> str:
+        """Rebuild the agent only when the reasoning it sends would change."""
+        try:
+            projected = await run_sync_owned(self._projected_reasoning_setting)
+        except Exception:
+            # An unknown projection keeps the previous always-rebuild behavior.
+            unchanged = False
+        else:
+            # Compare with the live agent rather than the previous config: the
+            # config tool and hand edits change the config without a rebuild.
+            live_settings = getattr(getattr(scheduler, "dev_agent", None), "model_settings", None)
+            unchanged = projected == getattr(live_settings, "reasoning", None)
+        if not unchanged:
+            agent_reloaded = await self._reset_scheduler_agent(scheduler)
+            return f"agent_reloaded: {agent_reloaded}"
+        # The scheduler reads the display mode every turn. A rebuild would only
+        # restart MCP servers and re-list their tools, which can change the
+        # cached tools prefix.
+        reason = (
+            "current provider does not send reasoning parameters"
+            if projected is None
+            else "reasoning request settings are unchanged"
+        )
+        return f"agent_reloaded: False\nnote: {reason}, so the agent was not reloaded."
+
+    @staticmethod
+    def _projected_reasoning_setting() -> Reasoning | None:
+        """Return the reasoning setting a rebuilt agent would send.
+
+        Keep in sync with create_dev_agent(): only native OpenAI requests carry
+        reasoning, always with a detailed summary and the configured effort. The
+        effort is never unset, so the display mode does not reach requests.
+        """
+        if not should_use_reasoning_param():
+            return None
+        effort = get_config().model.reasoning_effort
+        return Reasoning(summary="detailed", effort=None if effort == "none" else effort)
 
     async def _execute_export(self, scheduler, _args: list[str]) -> str:
         if scheduler is None or not hasattr(scheduler, "session"):
@@ -2481,6 +2659,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
             display_name = await session.get_display_name()
 
         items = await session.get_items() if hasattr(session, "get_items") else []
+        items = task_view(items, await confirmed_layout(session))
         transcript_records: list[dict[str, str]] = []
         for item in items:
             if not isinstance(item, dict):
@@ -2608,19 +2787,41 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return await run_brief(config_service=self.config_service)
 
     @staticmethod
-    async def _replace_runtime_session_items(scheduler, session, items: list[dict]) -> None:
-        """Await an exact history replacement for the passed runtime session."""
+    async def _replace_runtime_session_items(
+        scheduler,
+        session,
+        items: list[dict],
+        *,
+        prefix_event: str = "compaction",
+        prompt_layout=None,
+    ) -> None:
+        """Await an exact history replacement for the passed runtime session.
+
+        The scheduler declares ``prefix_event`` for its next request (design 7.1).
+        ``prompt_layout`` describes the new first user item and is written in
+        the same replacement.
+        """
+        layout = {} if prompt_layout is None else {"prompt_layout": prompt_layout}
         scheduler_replace = getattr(scheduler, "_replace_session_items", None)
         if callable(scheduler_replace):
-            await scheduler_replace(items)
+            await scheduler_replace(items, prefix_event=prefix_event, **layout)
             return
 
         session_replace = getattr(session, "replace_items", None)
         if callable(session_replace):
-            await session_replace(items)
+            await session_replace(items, **layout)
             return
 
         raise RuntimeError("Session does not support exact history replacement")
+
+    @staticmethod
+    async def _compaction_options(scheduler) -> dict:
+        """The scheduler's compaction options: pinned Context, budget and same-prefix summary."""
+        options = getattr(scheduler, "compaction_options", None)
+        # Test doubles and mocks without the coroutine get none.
+        if not inspect.iscoroutinefunction(options):
+            return {}
+        return await options()
 
     async def _execute_compact(self, scheduler, _args: list[str]) -> str:
         if _args:
@@ -2653,7 +2854,8 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 console.print("[dim]compacting...[/dim]")
         compactable_items = compactable_session_items(items)
         try:
-            result = await llm_compact_messages(compactable_items)
+            options = await self._compaction_options(scheduler)
+            result = await llm_compact_messages(compactable_items, **options)
         except Exception as exc:
             # Summarization failed before any rewrite; the session is untouched.
             return f"compact failed: {exc}; conversation kept unchanged."
@@ -2667,16 +2869,18 @@ Koder understands your codebase, edits files with your permission, and runs loca
         if should_persist and hasattr(scheduler, "_active_todo_preserved_message"):
             todo_message = scheduler._active_todo_preserved_message()
             if todo_message is not None:
-                instruction_count = sum(
-                    item.get("role") in {"system", "developer"} for item in result.kept_messages
-                )
-                insert_at = instruction_count + (1 if result.summary else 0)
+                insert_at = compacted_head_count(result)
                 compacted_items = (
                     compacted_items[:insert_at] + [todo_message] + compacted_items[insert_at:]
                 )
         if should_persist:
             try:
-                await self._replace_runtime_session_items(scheduler, session, compacted_items)
+                await self._replace_runtime_session_items(
+                    scheduler,
+                    session,
+                    compacted_items,
+                    prompt_layout=compacted_prompt_layout(result),
+                )
                 final_count = len(await session.get_items())
                 if hasattr(scheduler, "refresh_context_usage_from_session"):
                     context_after = await scheduler.refresh_context_usage_from_session(
@@ -2795,7 +2999,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
 
         items = await session.get_items()
         prompt_targets: list[tuple[int, str]] = []
-        for index, item in enumerate(items):
+        for index, item in enumerate(task_view(items, await confirmed_layout(session))):
             prompt_text = self._user_message_text(item)
             if prompt_text:
                 prompt_targets.append((index, prompt_text))
@@ -2840,7 +3044,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
         if mode in {"conversation", "both"}:
             kept_items = items[:selected_index]
             removed_count = len(items) - selected_index
-            await self._replace_runtime_session_items(scheduler, session, kept_items)
+            await self._replace_runtime_session_items(
+                scheduler, session, kept_items, prefix_event="rewind"
+            )
             self._pending_input_text = selected_prompt
             result_lines.append(f"Rewound conversation to prompt {selection}.")
             result_lines.append(f"Removed transcript items: {removed_count}")
@@ -3998,19 +4204,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
             avg_in = input_tokens // request_count
             avg_out = output_tokens // request_count
             lines.append(f"  Avg tokens/request: {avg_in:,} in / {avg_out:,} out")
-
-        usage_tracker = getattr(scheduler, "usage_tracker", None)
-        per_model = (
-            usage_tracker.get_per_model_usage()
-            if usage_tracker is not None and hasattr(usage_tracker, "get_per_model_usage")
-            else {}
-        )
-        if per_model:
-            lines.append("\n  Per-model breakdown:")
-            for model, mu in sorted(per_model.items()):
-                lines.append(
-                    f"    {model}: {mu.request_count} requests, {mu.input_tokens:,}in/{mu.output_tokens:,}out"
-                )
+        # The per-model breakdown is part of the /usage summary above.
         return "\n".join(lines)
 
     async def _execute_sandbox(self, _scheduler, _args: list[str]) -> str:
@@ -4351,17 +4545,20 @@ Koder understands your codebase, edits files with your permission, and runs loca
         if not prompt:
             return "fork: provide a prompt after the agent type."
         seed_items = None
+        seed_layout = None
         if (
             context_mode == "fork"
             and _scheduler is not None
             and hasattr(_scheduler.session, "get_items")
         ):
             seed_items = await _scheduler.session.get_items()
+            seed_layout = await confirmed_layout(_scheduler.session)
         record = await self.agent_service.launch_background(
             agent_definition=selected,
             prompt=prompt,
             description=prompt[:80],
             seed_items=seed_items,
+            seed_layout=seed_layout,
             cwd=Path.cwd(),
             permission_mode=selected.permission_mode or "default",
         )
@@ -4715,13 +4912,30 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 if selected is None:
                     return f"skills: no agent available for {skill.name}"
                 seed_items = None
+                seed_layout = None
+                prefix_share = {}
                 if scheduler is not None and hasattr(scheduler.session, "get_items"):
+                    from koder_agent.tools.fork_agent import plan_fork_prefix
+
                     seed_items = await scheduler.session.get_items()
+                    seed_layout = await confirmed_layout(scheduler.session)
+                    # Before the session agent sent a request there is no prefix to share.
+                    fork_prefix = plan_fork_prefix(
+                        selected,
+                        parent_session=scheduler.session,
+                        parent_agent=getattr(scheduler, "dev_agent", None),
+                        parent_items=seed_items,
+                        overridden=skill.model is not None or skill.effort is not None,
+                    )
+                    if fork_prefix is not None:
+                        prefix_share["fork_prefix"] = fork_prefix
                 return await self.agent_service.run_sync(
                     agent_definition=selected,
                     prompt=prompt,
                     seed_items=seed_items,
+                    seed_layout=seed_layout,
                     cwd=Path.cwd(),
+                    **prefix_share,
                 )
 
             if scheduler is not None:

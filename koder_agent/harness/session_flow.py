@@ -21,6 +21,12 @@ from rich.text import Text
 
 from koder_agent.config import get_config, get_config_manager
 from koder_agent.core.terminal_reflow import print_reflowable
+from koder_agent.core.usage_collector import (
+    HOOK,
+    MEMORY_EXTRACTION,
+    SUBAGENT,
+    scheduler_usage_scope,
+)
 from koder_agent.harness.agents.definitions import (
     extract_agent_mention,
     get_agent_definitions,
@@ -35,6 +41,12 @@ from koder_agent.harness.hooks.runtime import (
     update_watch_paths,
 )
 from koder_agent.harness.plugins.session_root import build_session_plugin_root, default_plugin_root
+from koder_agent.harness.prompt_context import (
+    InitialContext,
+    confirmed_layout,
+    prepare_user_turn,
+    task_view,
+)
 from koder_agent.harness.session_env import load_session_env
 from koder_agent.harness.tools.shell_executor import execute_shell_command
 from koder_agent.litellm_cost_map import get_litellm_cost_map_debug_lines
@@ -187,12 +199,23 @@ class _SchedulerState:
     def session_id(self) -> str:
         return self._scheduler.session.session_id
 
-    async def dispatch_handle(self, prompt: str, *, require_success: bool = False, **kwargs) -> str:
-        """Run one producer turn against the scheduler active after lock acquisition."""
+    async def dispatch_handle(
+        self,
+        prompt: str,
+        *,
+        require_success: bool = False,
+        task_text: str | None = None,
+        **kwargs,
+    ) -> str:
+        """Run one producer turn against the scheduler active after lock acquisition.
+
+        ``task_text`` is the request as typed; ``prompt`` may also carry
+        expansions such as @-mention file bodies.
+        """
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("Scheduler state is closed")
-            prompt, kwargs = await self._with_initial_context(prompt, kwargs)
+            prompt, kwargs = await self._with_initial_context(prompt, kwargs, task_text)
             if (
                 self.ui_stream_factory is not None
                 and "streaming_ui" not in kwargs
@@ -228,41 +251,53 @@ class _SchedulerState:
             return response
 
     async def dispatch_stream_json(self, prompt: str, **kwargs) -> str:
-        """Run one stream-json turn under the shared lifecycle lock."""
+        """Run one stream-json turn under the shared lifecycle lock.
+
+        Stream-json sends its prompt unexpanded, so the prompt is the task.
+        """
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("Scheduler state is closed")
-            prompt, kwargs = await self._with_initial_context(prompt, kwargs)
+            prompt, kwargs = await self._with_initial_context(prompt, kwargs, prompt)
             return await self._scheduler.handle_stream_json(prompt, **kwargs)
 
-    async def _with_initial_context(self, prompt: str, kwargs: dict) -> tuple[str, dict]:
-        """Seed each actual empty session, after admission selects its owning cwd."""
-        if not getattr(self.builder, "load_project_context", False):
-            return prompt, kwargs
+    async def _with_initial_context(
+        self, prompt: str, kwargs: dict, task_text: str | None = None
+    ) -> tuple[str, dict]:
+        """Prepare each actual empty session's first turn, after admission selects its cwd.
+
+        The project context becomes its own block of one structured first turn
+        (prompt cache design 3.3), and ``task_text`` names the task for the
+        title and memory query, in bare sessions too. An entry that names none
+        (channel, cron and command producers) states it as ``prompt``, so the
+        scheduler never re-derives a task by parsing the prompt. The prompt
+        stays unprefixed and a multimodal list folds into the turn, so the task
+        exists in exactly one form. A minimal builder that declares no
+        first-turn policy (``load_project_context``) leaves an unnamed task to
+        its scheduler.
+        """
+        load_project_context = getattr(self.builder, "load_project_context", None)
+        if task_text is None:
+            if load_project_context is None:
+                return prompt, kwargs
+            task_text = prompt
         if await self._scheduler.session.get_items():
             return prompt, kwargs
-        context = await load_context()
-        if not context:
-            return prompt, kwargs
-        prefix = f"Context:\n{context}\n\nUser request: "
-        multimodal = kwargs.get("multimodal_input")
-        if isinstance(multimodal, list):
-            items = list(multimodal)
-            for index, item in enumerate(items):
-                if isinstance(item, dict) and item.get("role") == "user":
-                    content = item.get("content")
-                    if isinstance(content, list):
-                        content = [{"type": "input_text", "text": prefix}, *content]
-                    elif isinstance(content, str):
-                        content = prefix + content
-                    else:
-                        continue
-                    items[index] = {**item, "content": content}
-                    break
-            else:
-                items.insert(0, {"role": "user", "content": prefix})
-            kwargs = {**kwargs, "multimodal_input": items}
-        return prefix + prompt, kwargs
+        context = None
+        if load_project_context:
+            # InstructionsLoaded hook model requests record into this session.
+            with scheduler_usage_scope(self._scheduler, HOOK):
+                context = await load_initial_context()
+        if context is not None and not context.text:
+            context = None
+        kwargs = dict(kwargs)
+        kwargs["prepared_turn"] = prepare_user_turn(
+            prompt,
+            multimodal_input=kwargs.pop("multimodal_input", None),
+            task_text=task_text,
+            initial_context=context,
+        )
+        return prompt, kwargs
 
     async def handle(self, prompt: str, **kwargs) -> str:
         """Scheduler-compatible entry point for interactive command producers."""
@@ -548,16 +583,18 @@ class _SessionCleanupOwner:
             await self.agent_service.aclose()
 
     def _dispatch_session_end(self) -> None:
-        dispatch_command_hooks(
-            cwd=Path.cwd(),
-            event_name="SessionEnd",
-            match_value="other",
-            payload={
-                "event": "SessionEnd",
-                "reason": "other",
-                "session_id": self.scheduler_state.session_id,
-            },
-        )
+        # Prompt and agent hooks record their model requests into the ending session.
+        with scheduler_usage_scope(self.scheduler_state.scheduler, HOOK):
+            dispatch_command_hooks(
+                cwd=Path.cwd(),
+                event_name="SessionEnd",
+                match_value="other",
+                payload={
+                    "event": "SessionEnd",
+                    "reason": "other",
+                    "session_id": self.scheduler_state.session_id,
+                },
+            )
 
     async def _run_auto_dream(self) -> None:
         from koder_agent.harness.memory.auto_dream import (
@@ -578,16 +615,25 @@ class _SessionCleanupOwner:
             if self.skip_auto_dream or not dream_manager.should_dream():
                 dream_manager.save()
                 return
-            result = await asyncio.wait_for(
-                run_auto_dream_from_messages(
-                    await self.scheduler_state.scheduler.session.get_items(),
-                    manager=dream_manager,
-                    origin_project_root=Path.cwd(),
-                    origin_session_id=self.scheduler_state.session_id,
-                    task_storage=default_auto_dream_task_storage(),
-                ),
-                timeout=AUTO_DREAM_SHUTDOWN_TIMEOUT_SECONDS,
+            scheduler = self.scheduler_state.scheduler
+            session = scheduler.session
+            # A structured first turn contributes only its task: implicit
+            # project instructions and recalled memories are not user facts.
+            messages = task_view(
+                await session.get_items(), await confirmed_layout(session), text_only=True
             )
+            # The extraction's model calls record into the session being closed.
+            with scheduler_usage_scope(scheduler, MEMORY_EXTRACTION):
+                result = await asyncio.wait_for(
+                    run_auto_dream_from_messages(
+                        messages,
+                        manager=dream_manager,
+                        origin_project_root=Path.cwd(),
+                        origin_session_id=self.scheduler_state.session_id,
+                        task_storage=default_auto_dream_task_storage(),
+                    ),
+                    timeout=AUTO_DREAM_SHUTDOWN_TIMEOUT_SECONDS,
+                )
             logger.info(
                 "AutoDream completed: memories=%d saved=%s errors=%d",
                 result.memories_written,
@@ -1123,6 +1169,7 @@ def _clear_divider() -> Any:
 
 
 def _exit_summary_lines(summary: Any, session_id: str) -> list[str]:
+    from koder_agent.core.usage_tracker import format_percent
     from koder_agent.ui.copy import format_tokens
 
     lines = []
@@ -1131,10 +1178,16 @@ def _exit_summary_lines(summary: Any, session_id: str) -> list[str]:
             f"{format_tokens(summary.input_tokens)} in",
             f"{format_tokens(summary.output_tokens)} out",
         ]
-        if summary.cache_read_tokens:
+        cache_hit_rate = getattr(summary, "cache_hit_rate", None)
+        if cache_hit_rate is not None:
+            # Share of input read from cache, over requests that reported cache details.
+            parts.append(f"{format_percent(cache_hit_rate)} cached")
+        elif summary.cache_read_tokens:
             parts.append(f"{format_tokens(summary.cache_read_tokens)} cached")
         if not summary.cost_unavailable and summary.total_cost > 0:
-            parts.append(f"${summary.total_cost:.2f}")
+            # A partial cost is a known subtotal, marked so it never reads as the bill.
+            partial = getattr(summary, "cost_completeness", "complete") != "complete"
+            parts.append(f"${summary.total_cost:.2f}{'+' if partial else ''}")
         lines.append("Tokens: " + " · ".join(parts))
     lines.append(f"Resume: koder --resume {session_id}")
     return lines
@@ -1266,6 +1319,14 @@ async def load_context() -> str:
     from koder_agent.harness.instructions import load_instruction_context
 
     return await run_sync_owned(load_instruction_context, Path.cwd())
+
+
+async def load_initial_context() -> InitialContext:
+    """Read the first request's project context and its sources from the current cwd."""
+    from koder_agent.harness.instructions import load_instruction_sources
+
+    loaded = await run_sync_owned(load_instruction_sources, Path.cwd())
+    return InitialContext.from_instructions(loaded)
 
 
 def _read_piped_stdin() -> Optional[str]:
@@ -1468,6 +1529,40 @@ def _build_usage_payload(scheduler) -> Optional[dict]:
         usage_payload["output_tokens"] = getattr(session_usage, "output_tokens", 0)
         usage_payload["context_tokens"] = getattr(session_usage, "current_context_tokens", 0)
         usage_payload["cost_usd"] = getattr(session_usage, "total_cost", 0.0)
+        # 2 (design 6.4): input_tokens, output_tokens and cost_usd sum every model
+        # request the session owns, auxiliary, subagent and hook requests
+        # included; input_tokens counts cache reads and writes, cost_usd is the
+        # cache-aware known subtotal, and requests still counts agent runs.
+        usage_payload["usage_schema_version"] = 2
+        # Additive cache fields (design 6.4); the summary backfills older snapshots.
+        summary = None
+        summary_fn = getattr(usage_tracker, "summary", None)
+        if callable(summary_fn):
+            try:
+                summary = summary_fn()
+            except Exception:
+                logger.debug("Usage summary unavailable for JSON output", exc_info=True)
+        totals = summary if summary is not None else session_usage
+        usage_payload["cache_read_tokens"] = getattr(totals, "cache_read_tokens", 0)
+        usage_payload["cache_write_tokens"] = getattr(totals, "cache_write_tokens", 0)
+        # sum(cache_read) / sum(input_total) over requests with known cache details.
+        cache_hit_rate = getattr(summary, "cache_hit_rate", None)
+        usage_payload["cache_hit_rate"] = (
+            None if cache_hit_rate is None else round(cache_hit_rate, 4)
+        )
+        if summary is not None:
+            from koder_agent.core.usage_tracker import display_cost_completeness
+
+            # complete | partial | unknown: cost_usd is then only a known subtotal.
+            usage_payload["cost_completeness"] = display_cost_completeness(summary)
+        # Prefix health (design 8): requests whose prompt stopped continuing the
+        # session's previous request without a declared event such as compaction.
+        prefix_counts = getattr(scheduler, "prefix_counts", None)
+        if callable(prefix_counts):
+            try:
+                usage_payload["prefix_unexpected"] = prefix_counts().unexpected
+            except Exception:
+                logger.debug("Prefix diagnostics unavailable for JSON output", exc_info=True)
 
     return usage_payload or None
 
@@ -2142,16 +2237,18 @@ async def run_harness_session_flow(
         cleanup_owner.teammate_runner = getattr(command_handler, "in_process_teammate_runner", None)
         if not bare_mode:
             session_start_source = "resume" if resume_value else "startup"
-            session_start_result = dispatch_command_hooks(
-                cwd=Path.cwd(),
-                event_name="SessionStart",
-                match_value=session_start_source,
-                payload={
-                    "event": "SessionStart",
-                    "source": session_start_source,
-                    "session_id": scheduler_state.session_id,
-                },
-            )
+            # Hook model requests outside a turn record into the live session.
+            with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
+                session_start_result = dispatch_command_hooks(
+                    cwd=Path.cwd(),
+                    event_name="SessionStart",
+                    match_value=session_start_source,
+                    payload={
+                        "event": "SessionStart",
+                        "source": session_start_source,
+                        "session_id": scheduler_state.session_id,
+                    },
+                )
             if session_start_result.blocked:
                 print_reflowable(
                     console,
@@ -2189,28 +2286,31 @@ async def run_harness_session_flow(
             agent = resolve_agent_definition(agent_name, definitions)
             if agent is None:
                 return f"Unknown agent mention: {agent_name}"
-            if agent.background:
-                record = await command_handler.agent_service.launch_background(
+            # The mentioned agent runs for the live session: its requests record
+            # there as subagent usage, a background run's too after a switch.
+            with scheduler_usage_scope(scheduler_state.scheduler, SUBAGENT):
+                if agent.background:
+                    record = await command_handler.agent_service.launch_background(
+                        agent_definition=agent,
+                        prompt=agent_prompt,
+                        description=agent_prompt[:80],
+                        seed_items=None,
+                        cwd=Path.cwd(),
+                    )
+                    return (
+                        "fork: launched background subagent\n"
+                        f"forked_agent_id: {record.id}\n"
+                        f"agent_type: {agent.agent_type}\n"
+                        "status: background\n"
+                        f"session_id: {record.session_id}\n"
+                        f"output_file: {record.output_path}"
+                    )
+                return await command_handler.agent_service.run_sync(
                     agent_definition=agent,
                     prompt=agent_prompt,
-                    description=agent_prompt[:80],
                     seed_items=None,
                     cwd=Path.cwd(),
                 )
-                return (
-                    "fork: launched background subagent\n"
-                    f"forked_agent_id: {record.id}\n"
-                    f"agent_type: {agent.agent_type}\n"
-                    "status: background\n"
-                    f"session_id: {record.session_id}\n"
-                    f"output_file: {record.output_path}"
-                )
-            return await command_handler.agent_service.run_sync(
-                agent_definition=agent,
-                prompt=agent_prompt,
-                seed_items=None,
-                cwd=Path.cwd(),
-            )
 
         command_list = order_menu_commands(command_handler.get_command_list())
         commands_dict = {name: desc for name, desc in command_list}
@@ -2373,6 +2473,9 @@ async def run_harness_session_flow(
                     and source_session.session_id == existing_session_identity
                     else await source_session.get_items(limit=200)
                 )
+                # A structured first turn shows only its task, never the
+                # implicit project instructions or recalled memories.
+                items = task_view(items, await confirmed_layout(source_session))
                 if host.state.owner.session_id == source_session.session_id and not host.closed:
                     host.restore_history(items)
                     initial_history_pending = False
@@ -2537,17 +2640,19 @@ async def run_harness_session_flow(
             else:
                 if json_schema is not None:
                     prompt = _augment_prompt_for_json_schema(prompt, json_schema)
-                poll_file_change_hooks(Path.cwd())
-                submit_result = dispatch_command_hooks(
-                    cwd=Path.cwd(),
-                    event_name="UserPromptSubmit",
-                    match_value=None,
-                    payload={
-                        "event": "UserPromptSubmit",
-                        "prompt": prompt,
-                        "session_id": args.session,
-                    },
-                )
+                # Hook model requests before the turn record into the live session.
+                with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
+                    poll_file_change_hooks(Path.cwd())
+                    submit_result = dispatch_command_hooks(
+                        cwd=Path.cwd(),
+                        event_name="UserPromptSubmit",
+                        match_value=None,
+                        payload={
+                            "event": "UserPromptSubmit",
+                            "prompt": prompt,
+                            "session_id": args.session,
+                        },
+                    )
                 if submit_result.blocked:
                     print_reflowable(
                         console,
@@ -2603,6 +2708,7 @@ async def run_harness_session_flow(
                             async_process_at_mentions,
                         )
 
+                        request_text = prompt
                         prompt = await async_process_at_mentions(
                             prompt,
                             cwd=Path.cwd(),
@@ -2652,18 +2758,20 @@ async def run_harness_session_flow(
                             prompt,
                             render_output=getattr(args, "output_format", "text") == "text",
                             multimodal_input=multimodal_input,
+                            task_text=request_text,
                         )
                     except Exception as exc:
-                        dispatch_command_hooks(
-                            cwd=Path.cwd(),
-                            event_name="StopFailure",
-                            match_value="unknown",
-                            payload={
-                                "event": "StopFailure",
-                                "last_assistant_message": str(exc),
-                                "session_id": args.session,
-                            },
-                        )
+                        with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
+                            dispatch_command_hooks(
+                                cwd=Path.cwd(),
+                                event_name="StopFailure",
+                                match_value="unknown",
+                                payload={
+                                    "event": "StopFailure",
+                                    "last_assistant_message": str(exc),
+                                    "session_id": args.session,
+                                },
+                            )
                         raise
                 exit_code = _turn_exit_code(scheduler_state.scheduler)
                 structured_output = None
@@ -2763,7 +2871,8 @@ async def run_harness_session_flow(
                     cleanup_owner.skip_auto_dream = True
                     break
                 _pr_poller.touch()
-                poll_file_change_hooks(Path.cwd())
+                with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
+                    poll_file_change_hooks(Path.cwd())
 
                 if user_input.strip().lower() in {"exit", "quit"}:
                     break
@@ -2889,16 +2998,17 @@ async def run_harness_session_flow(
                             print_reflowable(console, Text(result))
                             await interactive_prompt.refresh_prompt_suggestion(user_input, result)
                         else:
-                            submit_result = dispatch_command_hooks(
-                                cwd=Path.cwd(),
-                                event_name="UserPromptSubmit",
-                                match_value=None,
-                                payload={
-                                    "event": "UserPromptSubmit",
-                                    "prompt": user_input,
-                                    "session_id": args.session,
-                                },
-                            )
+                            with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
+                                submit_result = dispatch_command_hooks(
+                                    cwd=Path.cwd(),
+                                    event_name="UserPromptSubmit",
+                                    match_value=None,
+                                    payload={
+                                        "event": "UserPromptSubmit",
+                                        "prompt": user_input,
+                                        "session_id": args.session,
+                                    },
+                                )
                             if submit_result.blocked:
                                 print_reflowable(
                                     console,
@@ -2926,7 +3036,9 @@ async def run_harness_session_flow(
                                 )
                                 # Mark response start for timing
                                 interactive_prompt.mark_response_start()
-                                response = await scheduler_state.dispatch_handle(processed_input)
+                                response = await scheduler_state.dispatch_handle(
+                                    processed_input, task_text=user_input
+                                )
                                 # Mark response complete and notify if long-running
                                 interactive_prompt.mark_response_complete()
                                 await interactive_prompt.refresh_prompt_suggestion(
@@ -2934,16 +3046,17 @@ async def run_harness_session_flow(
                                     response,
                                 )
                             except Exception as exc:
-                                dispatch_command_hooks(
-                                    cwd=Path.cwd(),
-                                    event_name="StopFailure",
-                                    match_value="unknown",
-                                    payload={
-                                        "event": "StopFailure",
-                                        "last_assistant_message": str(exc),
-                                        "session_id": args.session,
-                                    },
-                                )
+                                with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
+                                    dispatch_command_hooks(
+                                        cwd=Path.cwd(),
+                                        event_name="StopFailure",
+                                        match_value="unknown",
+                                        payload={
+                                            "event": "StopFailure",
+                                            "last_assistant_message": str(exc),
+                                            "session_id": args.session,
+                                        },
+                                    )
                                 print_reflowable(
                                     console,
                                     Panel(

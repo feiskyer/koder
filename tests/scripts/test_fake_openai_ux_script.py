@@ -62,6 +62,15 @@ def test_ux_user_text_strips_context_framing_and_joins_blocks():
     assert _ux_user_text(messages) == "hi"
     blocks = [{"role": "user", "content": [{"type": "text", "text": "UX_FAIL"}]}]
     assert _ux_user_text(blocks) == "UX_FAIL"
+    structured = [
+        {
+            "type": "text",
+            "text": "Context:\nWorking directory: /x\n\nAGENTS.md content:\nUX_MD\n\n",
+        },
+        {"type": "text", "text": "[Relevant memories from previous sessions]\n\nUX_SLOW\n\n"},
+        {"type": "text", "text": "hi"},
+    ]
+    assert _ux_user_text([{"role": "user", "content": structured}]) == "hi"
     assert _ux_user_text(None) == ""
 
 

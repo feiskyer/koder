@@ -211,14 +211,23 @@ class SubagentLifecycleHooks(RunHooks):
         return await approver.approve_by_name(tool_name, result)
 
     async def on_tool_start(self, context: RunContextWrapper, agent: Agent, tool: Tool) -> None:
-        from ...tools.permission_context import GUARDED_TOOLS
+        from ...tools.permission_context import GUARDED_TOOLS, get_tool_permission_context
 
         # Permission check before forwarding. Guarded tools are re-evaluated with
         # their full arguments in Phase 2 (enforce_tool_permission in the compat
         # wrapper); a name-level arguments={} check here would deny the whole turn
-        # and can never match a target-scoped allow rule, so skip them. Non-guarded
-        # tools have no Phase-2 path, so keep the name-level evaluate/raise.
-        if self._permission_service is not None and tool.name not in GUARDED_TOOLS:
+        # and can never match a target-scoped allow rule, so skip them. A tool the
+        # scope denies (a sharing fork's spawning tools) is refused in Phase 2
+        # too, as a result the model reads, so it must not end the run or ask for
+        # an approval here. Other tools have no Phase-2 path, so keep the
+        # name-level evaluate/raise.
+        ctx = get_tool_permission_context()
+        scope_denied = ctx is not None and tool.name in ctx.denied_tools
+        if (
+            self._permission_service is not None
+            and tool.name not in GUARDED_TOOLS
+            and not scope_denied
+        ):
             result = self._permission_service.evaluate_tool_call(
                 tool_name=tool.name,
                 arguments={},

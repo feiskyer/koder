@@ -57,14 +57,42 @@ class ClassifiedError:
     status_code: int | None = None
 
 
+# Phrases a provider uses when a request exceeds the model's context window.
+_CONTEXT_OVERFLOW_PHRASES = (
+    "context length",
+    "context_length_exceeded",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+)
+
+
+def is_explicit_context_overflow(error: BaseException) -> bool:
+    """Whether ``error`` states outright that the request exceeded the context window."""
+    if type(error).__name__ == "ContextWindowExceededError":
+        return True
+    msg = str(error).lower()
+    return any(phrase in msg for phrase in _CONTEXT_OVERFLOW_PHRASES)
+
+
 def classify_api_error(
     error: Exception,
     status_code: int | None = None,
 ) -> ClassifiedError:
-    """Describe the failure; retry eligibility is not a scheduled-attempt receipt."""
+    """Describe the failure; retry eligibility is not a scheduled-attempt receipt.
+
+    An endpoint's refusal of the prompt-cache fields a user declaration added
+    is unknown whatever its text says: never an overflow to compact and resend
+    (design X10), and shown with the hint that names the setting to reset.
+    """
+    from .request_context import prompt_cache_error_hint
+
     msg = str(error).lower()
 
-    if "github_copilot" in msg and (
+    if prompt_cache_error_hint(error) is not None:
+        category = ApiErrorCategory.UNKNOWN
+    elif "github_copilot" in msg and (
         "failed to refresh api key" in msg
         or "copilot_internal/v2/token" in msg
         or "github copilot api key" in msg

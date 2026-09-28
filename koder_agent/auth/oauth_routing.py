@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextvars import ContextVar
 from copy import copy
 from typing import Any
 
@@ -23,6 +24,15 @@ _WIRE_PREFIX = "koder_oauth_"
 _MODEL_PREFIX = "model-"
 _WIRE_OWNERSHIP_ATTRIBUTE = "_koder_private_oauth_handlers"
 _MAX_MODEL_BYTES = 4096
+
+# The request's usage observer, handed to the OAuth handler call only. It never
+# joins the SDK request options, so it cannot reach a body, header or LiteLLM param.
+_USAGE_OBSERVER: ContextVar[Any] = ContextVar("koder_oauth_usage_observer", default=None)
+
+
+def _handler_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    observer = _USAGE_OBSERVER.get()
+    return kwargs if observer is None else {**kwargs, "koder_usage_observer": observer}
 
 
 def _public_parts(model: str) -> tuple[str, str] | None:
@@ -87,10 +97,15 @@ class _WireOAuthHandler(CustomLLM):
 
     async def acompletion(self, model, messages, **kwargs):
         return await self._handler().acompletion(
-            model=_decode_wire_model(model), messages=messages, **kwargs
+            model=_decode_wire_model(model), messages=messages, **_handler_kwargs(kwargs)
         )
 
-    async def astreaming(self, model, messages, **kwargs):
+    def astreaming(self, model, messages, **kwargs):
+        # LiteLLM dispatches here in a copy of the request context but iterates
+        # the stream after acompletion() returned, so take the observer now.
+        return self._astreaming(model, messages, _handler_kwargs(kwargs))
+
+    async def _astreaming(self, model, messages, kwargs):
         stream = self._handler().astreaming(
             model=_decode_wire_model(model), messages=messages, **kwargs
         )
@@ -139,7 +154,12 @@ class _PublicModelStream:
 
 
 async def acompletion(*, model: str, messages: list, **kwargs):
-    """Run a normal SDK completion, isolating only Koder OAuth routing names."""
+    """Run a normal SDK completion, isolating only Koder OAuth routing names.
+
+    ``koder_usage_observer`` is forwarded to the Koder OAuth handler call only;
+    native routes and SDK request options never receive it.
+    """
+    observer = kwargs.pop("koder_usage_observer", None)
     sdk = get_litellm()
     parts = _public_parts(model)
     if parts is None:
@@ -173,7 +193,11 @@ async def acompletion(*, model: str, messages: list, **kwargs):
     from .providers import _register_handler_mapping
 
     _register_handler_mapping(_WIRE_HANDLERS, ownership_attribute=_WIRE_OWNERSHIP_ATTRIBUTE)
-    result = await sdk.acompletion(model=wire_model, messages=messages, **request)
+    token = _USAGE_OBSERVER.set(observer)
+    try:
+        result = await sdk.acompletion(model=wire_model, messages=messages, **request)
+    finally:
+        _USAGE_OBSERVER.reset(token)
     if request.get("stream"):
         return _PublicModelStream(result, model)
     return _public_model_result(result, model)

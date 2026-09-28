@@ -35,6 +35,17 @@ def _tasks(count):
     ]
 
 
+def _task_prompt(child_input: str) -> str:
+    """Return the prompt of a ``_tasks()`` child, checking its description header.
+
+    Children without an agent_type share fixed instructions, so each one's
+    description leads its first message instead: ``Task: <description>``.
+    """
+    header, prompt = child_input.split("\n\n", 1)
+    assert header == f"Task: task-{prompt.removeprefix('prompt-')}"
+    return prompt
+
+
 def _array_schema():
     tasks_schema = task_delegate.params_json_schema["properties"]["tasks"]
     return next(branch for branch in tasks_schema["anyOf"] if branch.get("type") == "array")
@@ -95,6 +106,7 @@ async def test_task_children_own_sdk_sessions_and_file_read_evidence(monkeypatch
     observed = {}
 
     async def fake_run(_agent, prompt, **kwargs):
+        prompt = _task_prompt(prompt)
         if prompt == "prompt-1":
             await a_read.wait()
         active = get_runtime_agent_session()
@@ -591,6 +603,7 @@ def test_task_delegate_preserves_input_order_mixed_results_and_cleans_resources(
         return SimpleNamespace(name=name, _koder_mcp_servers=[Server(name)])
 
     async def fake_run(agent, prompt, **kwargs):
+        prompt = _task_prompt(prompt)
         seen_max_turns.append(kwargs["max_turns"])
         if prompt == "prompt-0":
             await asyncio.sleep(0.02)
@@ -730,6 +743,7 @@ def test_task_delegate_parent_cancellation_cancels_running_and_queued_children(m
         never = asyncio.Event()
 
         async def fake_run(agent, prompt, **kwargs):
+            prompt = _task_prompt(prompt)
             started.append(prompt)
             running.set()
             try:
@@ -794,6 +808,7 @@ def test_task_delegate_parent_recancellation_waits_for_slow_child_cleanup(monkey
             return SimpleNamespace(_koder_mcp_servers=[Server()])
 
         async def fake_run(agent, prompt, **kwargs):
+            prompt = _task_prompt(prompt)
             started.append(prompt)
             running.set()
             try:
@@ -1173,6 +1188,7 @@ async def test_one_cancelled_child_does_not_cancel_siblings_or_parent(monkeypatc
     events = []
 
     async def fake_run(agent, prompt, **kwargs):
+        prompt = _task_prompt(prompt)
         if prompt == "prompt-2":
             await asyncio.sleep(0)
             asyncio.current_task().cancel()

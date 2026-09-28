@@ -60,12 +60,25 @@ class _JSONNumber(str):
 
 
 def _get_max_tool_output_chars() -> int:
-    """Resolve the tool-output truncation threshold from the environment.
+    """Resolve the effective truncation threshold for text tool outputs.
+
+    It starts from :func:`_get_max_json_tool_output_chars`. Where stored history
+    keeps outputs as sent, a smaller explicit ``KODER_MICRO_COMPACT_MAX_CHARS``
+    applies here, once, instead of on save (prompt cache design 7.2.2). JSON is
+    never cut, so that limit would only replace it with an error: JSON-shaped
+    outputs keep the tool-output cap and are stored as sent.
+    """
+    from ..harness.memory.storage_policy import creation_char_cap
+
+    return creation_char_cap(_get_max_json_tool_output_chars())
+
+
+def _get_max_json_tool_output_chars() -> int:
+    """Resolve ``KODER_MAX_TOOL_OUTPUT_CHARS``, the cap for JSON-shaped tool outputs.
 
     Falls back to :data:`DEFAULT_MAX_TOOL_OUTPUT_CHARS` when the env var is unset,
     empty, non-numeric, or non-positive.
     """
-
     raw = os.environ.get("KODER_MAX_TOOL_OUTPUT_CHARS")
     if raw is None or raw.strip() == "":
         return DEFAULT_MAX_TOOL_OUTPUT_CHARS
@@ -239,8 +252,13 @@ def parse_json_with_limits(data: str, *, reject_duplicate_keys: bool = False) ->
     return parsed
 
 
-def _bound_tool_output(result: Any, max_chars: int) -> Any:
-    """Bound strings while preserving SDK-native structured output types."""
+def _bound_tool_output(result: Any, max_chars: int, *, json_max_chars: int | None = None) -> Any:
+    """Bound strings while preserving SDK-native structured output types.
+
+    Text beyond ``max_chars`` keeps its head and tail. JSON-shaped strings are
+    bounded by ``json_max_chars`` (``max_chars`` by default) and never cut:
+    beyond it they become an explicit error.
+    """
     if not isinstance(result, str):
         return result
     if len(result) <= max_chars:
@@ -254,12 +272,15 @@ def _bound_tool_output(result: Any, max_chars: int) -> Any:
     except (json.JSONDecodeError, InvalidJSONConstantError):
         return _truncate_text_output(result, max_chars)
     except (MemoryError, RecursionError, StructuredOutputTooLargeError):
-        return tool_output_too_large_json(max_chars, original_chars=len(result))
+        pass  # Too large to validate, but still treated as JSON.
 
     # JSON scalars are intentionally treated the same as objects and lists. A
     # syntactically valid all-digit identifier is therefore JSON, deterministically,
     # and receives an explicit error instead of being corrupted by text truncation.
-    return tool_output_too_large_json(max_chars, original_chars=len(result))
+    json_max_chars = max_chars if json_max_chars is None else json_max_chars
+    if len(result) <= json_max_chars:
+        return result
+    return tool_output_too_large_json(json_max_chars, original_chars=len(result))
 
 
 def _has_plausible_json_root(data: str) -> bool:
@@ -320,6 +341,7 @@ def _wrap_none_context(tool: FunctionTool) -> FunctionTool:
         invocation_token = begin_tool_invocation()
         try:
             max_chars = _get_max_tool_output_chars()
+            json_max_chars = _get_max_json_tool_output_chars()
             if ctx is None:
                 ctx = ToolContext(
                     context=None,
@@ -341,7 +363,7 @@ def _wrap_none_context(tool: FunctionTool) -> FunctionTool:
                 if blocked is not None:
                     return _bound_tool_output(blocked, max_chars)
                 result = await original_on_invoke_tool(ctx, input_json)
-                return _bound_tool_output(result, max_chars)
+                return _bound_tool_output(result, max_chars, json_max_chars=json_max_chars)
         finally:
             reset_tool_invocation(invocation_token)
 

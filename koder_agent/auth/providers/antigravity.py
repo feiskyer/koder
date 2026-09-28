@@ -48,7 +48,12 @@ from koder_agent.auth.constants import (
     REPAIR_PROMPT,
     SIGNATURE_ERROR_PATTERNS,
 )
-from koder_agent.auth.tool_utils import merge_optional_params
+from koder_agent.auth.providers.google import (
+    gemini_stream_error,
+    report_gemini_usage,
+    update_gemini_usage,
+)
+from koder_agent.auth.tool_utils import merge_optional_params, system_text_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -834,16 +839,18 @@ class AntigravityOAuthLLM(CustomLLM):
         is_claude_thinking = self._is_claude_thinking_model(model_name)
 
         contents: List[Dict[str, Any]] = []
-        system_instruction = None
+        system_parts: List[Dict[str, Any]] = []
         pending_tool_responses: List[Dict[str, Any]] = []
 
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
 
-            if role == "system":
-                if isinstance(content, str):
-                    system_instruction = {"parts": [{"text": content}]}
+            if role in ("system", "developer"):
+                # Merge all system messages in order: later ones (e.g. post-compact
+                # file restorations) must not replace the leading system prompt.
+                # Fresh part dicts keep the in-place hint edits below off the input.
+                system_parts.extend({"text": text} for text in system_text_blocks(content))
                 continue
 
             if role == "tool":
@@ -899,8 +906,8 @@ class AntigravityOAuthLLM(CustomLLM):
 
         self._last_request_message_count = len(contents)
 
-        if system_instruction:
-            request_payload["systemInstruction"] = system_instruction
+        if system_parts:
+            request_payload["systemInstruction"] = {"parts": system_parts}
 
         tools = kwargs.get("tools")
         if tools:
@@ -970,7 +977,9 @@ class AntigravityOAuthLLM(CustomLLM):
             "requestType": "claude" if is_claude else "gemini",
         }
 
-    def _parse_response(self, response_data: Dict[str, Any], model: str) -> ModelResponse:
+    def _parse_response(
+        self, response_data: Dict[str, Any], model: str, observer: Any = None
+    ) -> ModelResponse:
         """Parse Antigravity response into LiteLLM ModelResponse format."""
         from koder_agent.auth.tool_utils import (
             extract_tool_calls_from_gemini_response,
@@ -1014,12 +1023,9 @@ class AntigravityOAuthLLM(CustomLLM):
                 except (json.JSONDecodeError, TypeError):
                     pass
 
-        usage_data = response_data.get("usageMetadata", {})
-        usage = Usage(
-            prompt_tokens=usage_data.get("promptTokenCount", 0),
-            completion_tokens=usage_data.get("candidatesTokenCount", 0),
-            total_tokens=usage_data.get("totalTokenCount", 0),
-        )
+        raw_usage: Dict[str, Any] = {}
+        update_gemini_usage(raw_usage, response_data)
+        usage = Usage(**(report_gemini_usage(observer, raw_usage) or {}))
 
         if tool_calls:
             message: Dict[str, Any] = {
@@ -1062,6 +1068,7 @@ class AntigravityOAuthLLM(CustomLLM):
         """Async completion using Antigravity endpoint with endpoint fallback."""
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         project_id = await self._ensure_project_context(access_token, model=model)
 
@@ -1108,7 +1115,9 @@ class AntigravityOAuthLLM(CustomLLM):
                                 ) as response:
                                     if response.ok:
                                         response_data = await response.json()
-                                        return self._parse_response(response_data, resolved_model)
+                                        return self._parse_response(
+                                            response_data, resolved_model, observer
+                                        )
 
                                     error_text = await response.text()
                                     last_error = f"({response.status}): {error_text[:500]}"
@@ -1173,6 +1182,7 @@ class AntigravityOAuthLLM(CustomLLM):
 
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         project_id = await self._ensure_project_context(access_token, model=model)
 
@@ -1211,6 +1221,10 @@ class AntigravityOAuthLLM(CustomLLM):
 
                 for endpoint in endpoint_order:
                     for rate_retry in range(MAX_RATE_LIMIT_RETRIES + 1):
+                        # Set once this endpoint accepts the request; until then a
+                        # failure moves on to the next attempt.
+                        raw_usage: Optional[Dict[str, Any]] = None
+                        usage_reported = False
                         try:
                             async with aiohttp.ClientSession() as session:
                                 async with session.post(
@@ -1245,12 +1259,17 @@ class AntigravityOAuthLLM(CustomLLM):
                                     has_tool_calls = False
                                     yielded_tool_call_ids: set = set()
                                     pending_thought_sig: Optional[str] = None
+                                    raw_usage = {}
 
                                     async for payload in self._iter_sse_payloads(response):
                                         try:
                                             data = json.loads(payload)
+                                            failure = gemini_stream_error(data, "Antigravity")
+                                            if failure is not None:
+                                                raise failure
                                             if "response" in data:
                                                 data = data["response"]
+                                            update_gemini_usage(raw_usage, data)
 
                                             if "candidates" in data:
                                                 for candidate in data["candidates"]:
@@ -1350,17 +1369,26 @@ class AntigravityOAuthLLM(CustomLLM):
                                             continue
 
                                     finish_reason = "tool_calls" if has_tool_calls else "stop"
+                                    usage = report_gemini_usage(observer, raw_usage)
+                                    usage_reported = True
                                     yield GenericStreamingChunk(
                                         text="",
                                         is_finished=True,
                                         finish_reason=finish_reason,
-                                        usage=None,
+                                        usage=usage,
                                         index=chunk_index,
                                     )
                                     return
                         except Exception as e:
+                            if raw_usage is not None:
+                                # A started response is never replayed on another endpoint.
+                                raise
                             last_error = str(e)
                             break
+                        finally:
+                            if raw_usage is not None and not usage_reported:
+                                # Failed or cut off: report the usage reduced so far.
+                                report_gemini_usage(observer, raw_usage, final=False)
 
         raise ValueError(
             f"Antigravity OAuth API streaming error (all endpoints failed): {last_error}"

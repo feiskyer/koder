@@ -41,3 +41,16 @@ async def test_config_set_known_key_still_persists(tmp_path, monkeypatch):
     args = SimpleNamespace(config_action="set", key="model.name", value="synthetic-model")
     assert await commands.handle_config_subcommand(args) == 0
     assert ConfigManager(path).load().model.name == "synthetic-model"
+
+
+@pytest.mark.asyncio
+async def test_config_set_nested_prompt_cache_mode_persists(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(commands, "get_config_manager", lambda: ConfigManager(path))
+    monkeypatch.setattr(
+        "koder_agent.harness.config.service.dispatch_command_hooks",
+        lambda **_kwargs: SimpleNamespace(blocked=False),
+    )
+    args = SimpleNamespace(config_action="set", key="model.prompt_cache.mode", value="prefix_only")
+    assert await commands.handle_config_subcommand(args) == 0
+    assert ConfigManager(path).load().model.prompt_cache.mode == "prefix_only"

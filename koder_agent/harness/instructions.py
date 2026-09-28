@@ -2,10 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 
 from koder_agent.harness.hooks.runtime import dispatch_command_hooks, update_watch_paths
 from koder_agent.harness.paths import harness_home_dir, harness_project_dir
+
+
+@dataclass(frozen=True)
+class InstructionSource:
+    """One loaded guide: its label, real file and a digest of the text sent, not the text."""
+
+    label: str
+    path: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class LoadedInstructions:
+    """The context text and the guides it contains, in load order."""
+
+    text: str
+    sources: tuple[InstructionSource, ...]
 
 
 def instruction_paths(cwd: str | Path) -> tuple[Path, ...]:
@@ -19,12 +38,13 @@ def instruction_paths(cwd: str | Path) -> tuple[Path, ...]:
     )
 
 
-def load_instruction_context(
+def load_instruction_sources(
     cwd: str | Path, *, expand_includes: bool = False, instruction_hooks: bool = True
-) -> str:
+) -> LoadedInstructions:
     """Read existing guides once per real file, retaining source labels and hooks."""
     cwd = Path(cwd).resolve()
     chunks = [f"Working directory: {cwd}"]
+    sources: list[InstructionSource] = []
     seen: set[Path] = set()
     for path in instruction_paths(cwd):
         label = str(path.relative_to(cwd)) if path.is_relative_to(cwd) else str(path)
@@ -52,11 +72,22 @@ def load_instruction_context(
                 update_watch_paths(result.watch_paths)
                 if result.blocked:
                     continue
+            digest = hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
             chunks.append(f"{label} content:\n{content}")
+            sources.append(InstructionSource(label, str(resolved), f"sha256:{digest}"))
         except FileNotFoundError:
             continue
         except Exception as exc:
             # A broken/cyclic link or unreadable guide must not hide other
             # sources, and its failure must not look like successfully loaded text.
             chunks.append(f"Error reading {label}: {exc}")
-    return "\n\n".join(chunks)
+    return LoadedInstructions("\n\n".join(chunks), tuple(sources))
+
+
+def load_instruction_context(
+    cwd: str | Path, *, expand_includes: bool = False, instruction_hooks: bool = True
+) -> str:
+    """Return the context text of :func:`load_instruction_sources`."""
+    return load_instruction_sources(
+        cwd, expand_includes=expand_includes, instruction_hooks=instruction_hooks
+    ).text

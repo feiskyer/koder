@@ -6,11 +6,13 @@ This module extends the official agents.SQLiteSession to add:
 - Separate metadata storage for extensibility
 
 Conversation summarization is owned by the scheduler. Storage owns append-time
-tool-output truncation and the read evidence invalidated by history mutations.
+tool-output truncation, the read evidence invalidated by history mutations and
+the first-turn prompt layout sidecar.
 """
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -23,6 +25,8 @@ import tiktoken
 from agents import SQLiteSession
 from agents.items import TResponseInputItem
 
+from ..harness.prompt_context import PromptLayout, first_user_item
+from ..utils.async_tasks import run_sync_owned
 from ..utils.client import llm_completion
 from ..utils.sqlite_connections import sqlite_connection
 from .legacy_sessions import migrate_legacy_sessions as migrate_legacy_sessions
@@ -31,6 +35,8 @@ if TYPE_CHECKING:
     from aiosqlite import Connection
 
     from ..tools.file_state import ReadFileState
+
+logger = logging.getLogger(__name__)
 
 
 _METADATA_ADDITIONAL_COLUMNS = ("cwd", "agent", "tag", "color")
@@ -179,6 +185,7 @@ class EnhancedSQLiteSession(SQLiteSession):
     1. Session titles stored in a separate metadata table
     2. LLM-based title generation from first user message
     3. Token estimation helpers used by the scheduler
+    4. The first-turn prompt layout sidecar (``koder_prompt_layouts``)
 
     Conversation summarization is owned by the scheduler
     (``AutoCompactManager`` + ``llm_compact_messages``); ``add_items`` does not
@@ -206,6 +213,12 @@ class EnhancedSQLiteSession(SQLiteSession):
         # process-global state or persisted authorization. Initialize it lazily
         # so metadata-only Session users do not import the tool registry.
         self._file_read_state: Optional["ReadFileState"] = None
+        # Set when a tool output was truncated as it was saved; see
+        # take_storage_truncation.
+        self._storage_truncated = False
+        # Whether the route of this session's owner caches its history, set by
+        # an owner that saves outside its runs; see _apply_micro_compaction.
+        self.history_caching: Optional[bool] = None
 
         # Set up database path
         if db_path is None:
@@ -264,15 +277,17 @@ class EnhancedSQLiteSession(SQLiteSession):
         # before admission rather than leaving stale evidence in that case.
         self._invalidate_file_read_state()
         await super().clear_session()
-        await asyncio.to_thread(self._clear_all_pending_tool_calls_sync)
+        await asyncio.to_thread(self._clear_session_sidecars_sync)
 
-    def _clear_all_pending_tool_calls_sync(self) -> None:
+    def _clear_session_sidecars_sync(self) -> None:
+        """Drop this session's started-tool journal and first-turn layout."""
         with self._replacement_connection() as conn:
             self._ensure_pending_table(conn)
             conn.execute(
                 f"DELETE FROM {self._PENDING_TOOL_CALLS_TABLE} WHERE session_id = ?",
                 (self.session_id,),
             )
+            self._delete_prompt_layout(conn)
             conn.commit()
 
     async def pop_item(self) -> TResponseInputItem | None:
@@ -468,6 +483,11 @@ class EnhancedSQLiteSession(SQLiteSession):
         tool_call/tool_result pairing, so item count and call ids are preserved.
         It is a no-op for small outputs, so normal operation is unchanged.
 
+        Where the configured model caches its session history, outputs are
+        stored exactly as this turn sent them instead: truncating them here
+        would make the next turn's prefix diverge from what the provider cached
+        (prompt cache design 7.2.2). Their tools shaped them once, at creation.
+
         Args:
             items: List of message dictionaries to add
         """
@@ -478,6 +498,7 @@ class EnhancedSQLiteSession(SQLiteSession):
         compacted_items = self._apply_micro_compaction(items)
         if compacted_items != items:
             self._invalidate_file_read_state()
+            self._storage_truncated = True
         await super().add_items(compacted_items)
         finished = [
             item["call_id"]
@@ -631,7 +652,144 @@ class EnhancedSQLiteSession(SQLiteSession):
                 conn.rollback()
                 raise
 
-    async def replace_items(self, items: list[TResponseInputItem]) -> None:
+    # -- first-turn prompt layout -----------------------------------------------
+    #
+    # Prompt cache design 3.4: which blocks of the first user item are project
+    # context, recalled memories or the task. A row holds kinds and digests,
+    # never content (the stored item is the content), and applies only while
+    # its digest matches the session's first stored user item exactly.
+
+    _PROMPT_LAYOUTS_TABLE = "koder_prompt_layouts"
+
+    def _prompt_layout_table_exists(self, conn) -> bool:
+        # Reads never create the table, so reading an already migrated
+        # database, or one without layouts, writes no schema.
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (self._PROMPT_LAYOUTS_TABLE,),
+            ).fetchone()
+            is not None
+        )
+
+    def _write_prompt_layout(self, conn, layout: PromptLayout) -> None:
+        """Upsert inside the caller's write transaction, creating the table on first use."""
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {self._PROMPT_LAYOUTS_TABLE} (
+                session_id TEXT PRIMARY KEY,
+                format_version INTEGER NOT NULL,
+                first_user_digest TEXT NOT NULL,
+                blocks_json TEXT NOT NULL
+            )""")
+        conn.execute(
+            f"""INSERT OR REPLACE INTO {self._PROMPT_LAYOUTS_TABLE}
+            (session_id, format_version, first_user_digest, blocks_json)
+            VALUES (?, ?, ?, ?)""",
+            (
+                self.session_id,
+                layout.format_version,
+                layout.first_user_digest,
+                layout.blocks_json(),
+            ),
+        )
+
+    def _read_prompt_layout_row(self, conn):
+        if not self._prompt_layout_table_exists(conn):
+            return None
+        return conn.execute(
+            f"""SELECT format_version, first_user_digest, blocks_json
+            FROM {self._PROMPT_LAYOUTS_TABLE} WHERE session_id = ?""",
+            (self.session_id,),
+        ).fetchone()
+
+    def _delete_prompt_layout(self, conn) -> None:
+        if self._prompt_layout_table_exists(conn):
+            conn.execute(
+                f"DELETE FROM {self._PROMPT_LAYOUTS_TABLE} WHERE session_id = ?",
+                (self.session_id,),
+            )
+
+    def _drop_stale_prompt_layout(self, conn, first_user) -> None:
+        """Delete, in the caller's transaction, a layout that does not describe ``first_user``."""
+        row = self._read_prompt_layout_row(conn)
+        if row is None:
+            return
+        try:
+            if PromptLayout.from_row(*row).describes(first_user):
+                return
+        except (TypeError, ValueError):
+            pass
+        self._delete_prompt_layout(conn)
+
+    async def stage_prompt_layout(self, layout: PromptLayout) -> None:
+        """Record the layout of a first user item before the SDK persists that item.
+
+        Staging confirms nothing: the row applies only once the first stored
+        user item matches its digest. A first turn that fails before its input
+        is saved leaves an inert row, which the retried first turn replaces.
+        """
+        await run_sync_owned(self._stage_prompt_layout_sync, layout)
+
+    def _stage_prompt_layout_sync(self, layout: PromptLayout) -> None:
+        with self._replacement_connection() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._write_prompt_layout(conn, layout)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    async def get_prompt_layout(self) -> PromptLayout | None:
+        """Return the first-turn layout only while it describes the first user item.
+
+        No row, a staged row whose input was never saved, an unreadable row and
+        a digest mismatch all read as no layout, so callers keep their legacy
+        handling; the last two leave a local diagnostic. History is not changed.
+        """
+        row, first_user = await run_sync_owned(self._read_prompt_layout_sync)
+        if row is None or first_user is None:
+            return None
+        try:
+            layout = PromptLayout.from_row(*row)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "Ignoring unreadable prompt layout of session %s: %s", self.session_id, exc
+            )
+            return None
+        if not layout.describes(first_user):
+            logger.warning(
+                "Prompt layout of session %s does not match its first user item; "
+                "treating the session as legacy",
+                self.session_id,
+            )
+            return None
+        return layout
+
+    def _read_prompt_layout_sync(self) -> tuple[tuple | None, dict | None]:
+        with self._replacement_connection() as conn:
+            row = self._read_prompt_layout_row(conn)
+            if row is None:
+                return None, None
+            rows = conn.execute(
+                f"""SELECT message_data FROM {self.messages_table}
+                WHERE session_id = ? ORDER BY id ASC""",
+                (self.session_id,),
+            )
+            for (message_data,) in rows:
+                try:
+                    item = json.loads(message_data)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(item, dict) and item.get("role") == "user":
+                    return row, item
+            return row, None
+
+    async def replace_items(
+        self,
+        items: list[TResponseInputItem],
+        *,
+        prompt_layout: PromptLayout | None = None,
+    ) -> None:
         """Atomically replace this session's ordered conversation items.
 
         The delete and inserts use the same SQLite connection inside one
@@ -640,6 +798,10 @@ class EnhancedSQLiteSession(SQLiteSession):
         replacement, never an empty intermediate state. Existing serialized
         items retain their database timestamps, and the session metadata row is
         updated without replacing its original creation timestamp.
+
+        The first-turn prompt layout changes in the same transaction:
+        ``prompt_layout`` replaces it and must describe the new first user
+        item; otherwise a layout that no longer describes it is removed.
 
         Cancellation is coordinated with the worker thread at the commit
         boundary. If cancellation wins, the transaction rolls back before this
@@ -650,12 +812,17 @@ class EnhancedSQLiteSession(SQLiteSession):
         # rollback paths.  Do not run append-time micro-compaction here: the
         # supplied ordered snapshot must be persisted byte-for-byte.
         replacement_items = list(items)
+        if prompt_layout is not None and not prompt_layout.describes(
+            first_user_item(replacement_items)
+        ):
+            raise ValueError("prompt layout does not describe the replacement's first user item")
         coordinator = _ReplacementCoordinator()
         worker = asyncio.create_task(
             asyncio.to_thread(
                 self._replace_items_sync,
                 replacement_items,
                 coordinator,
+                prompt_layout,
             )
         )
         while True:
@@ -676,6 +843,7 @@ class EnhancedSQLiteSession(SQLiteSession):
         self,
         items: list[TResponseInputItem],
         coordinator: _ReplacementCoordinator,
+        prompt_layout: PromptLayout | None = None,
     ) -> _ReplacementOutcome:
         with self._replacement_connection() as conn:
             try:
@@ -725,6 +893,10 @@ class EnhancedSQLiteSession(SQLiteSession):
                     WHERE session_id = ?""",
                     (self.session_id,),
                 )
+                if prompt_layout is not None:
+                    self._write_prompt_layout(conn, prompt_layout)
+                else:
+                    self._drop_stale_prompt_layout(conn, first_user_item(items))
                 self._before_replace_commit(conn)
                 coordinator.begin_commit()
                 self._commit_replace_transaction(conn)
@@ -800,25 +972,44 @@ class EnhancedSQLiteSession(SQLiteSession):
                 raise RuntimeError("Forced session replacement rollback did not complete")
             raise
 
+    def take_storage_truncation(self) -> bool:
+        """Whether a tool output was truncated as it was saved since the last call.
+
+        The run that saved it keeps sending the output whole; the next run
+        reads the shortened copy, so its first request diverges from the
+        previous one by design (prompt cache design 7.1, 8).
+        """
+        truncated, self._storage_truncated = self._storage_truncated, False
+        return truncated
+
     def _apply_micro_compaction(self, items: list[TResponseInputItem]) -> list[TResponseInputItem]:
         """Truncate oversized tool outputs before persisting.
 
         Reuses ``micro_compact_messages`` (which handles both ``role=='tool'``
         content and ``type=='function_call_output'`` output shapes). Threshold
         and toggle come from environment variables via
-        ``MicroCompactConfig.from_env``. This is intentionally defensive: any
-        failure falls back to the original items so persistence is never broken.
+        ``MicroCompactConfig.from_env``. Where this session's route caches its
+        history the items are returned as sent (see ``storage_policy``); the
+        route is only resolved when truncation would change something. This is
+        intentionally defensive: any failure falls back to the original items
+        so persistence is never broken.
         """
         try:
             from ..harness.memory.micro_compact import (
                 MicroCompactConfig,
                 micro_compact_messages,
             )
+            from ..harness.memory.storage_policy import history_caching_effective
 
             config = MicroCompactConfig.from_env()
             if not config.enabled:
                 return items
-            return micro_compact_messages(items, config=config)
+            compacted = micro_compact_messages(items, config=config)
+            if compacted != items and history_caching_effective(
+                self.session_id, policy=self.history_caching
+            ):
+                return items
+            return compacted
         except Exception:
             return items
 

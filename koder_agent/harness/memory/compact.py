@@ -2,24 +2,102 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 from collections import OrderedDict
+from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
+from koder_agent.harness.prompt_context import (
+    PROJECT_CONTEXT,
+    LayoutBlock,
+    PromptLayout,
+    content_digest,
+    first_user_index,
+    item_digest,
+)
 from koder_agent.utils.client import llm_completion
 
-from .budget import estimate_messages_tokens
+from .budget import ContextPreflightError, estimate_messages_tokens
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class CompactionResult:
-    """Result of transcript compaction."""
+    """Result of transcript compaction.
+
+    ``pinned_context`` is the new first user item of a session with a confirmed
+    first-turn layout: its project Context block, verbatim and still a user
+    message (design 7.2). It is never summarized and precedes the summary.
+    """
 
     summary: str | None
     kept_messages: list[dict]
     token_count: int
     original_count: int
+    pinned_context: dict | None = None
+
+
+class CompactionRefusedError(ValueError):
+    """What compaction must keep verbatim does not fit its budget; history stays unchanged."""
+
+
+class InvalidSummaryError(ValueError):
+    """A summarizer answer that must not replace the summarized history."""
+
+
+class SideJobUnavailableError(Exception):
+    """The same-prefix summary does not apply; ``reason`` is a local diagnostic."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class SideJobReply:
+    """A same-prefix side job's answer.
+
+    ``complete`` is False when the output stopped early, at its output cap or
+    as an incomplete response. ``tool_calls`` counts the tool calls the model
+    asked for; a side job never runs them.
+    """
+
+    text: str
+    complete: bool = True
+    tool_calls: int = 0
+
+
+class CompactionSideJob(Protocol):
+    """The scheduler's same-prefix side-job executor for one session (design 7.2.1).
+
+    ``serves_compaction_model`` says whether the configured compaction model is
+    the session's main model. ``run`` sends ``instruction`` after the session's
+    history with at most ``max_tokens`` of output, or raises
+    :class:`SideJobUnavailableError` when the request cannot share the main prefix,
+    including when it does not fit the main model's window. A cold main-session
+    cache also raises it unless ``allow_cold``: without a cache read the request
+    costs more than the flat summary, so it is sent only when that cannot fit.
+    """
+
+    @property
+    def serves_compaction_model(self) -> bool: ...
+
+    async def run(
+        self, instruction: str, *, max_tokens: int, allow_cold: bool = False
+    ) -> SideJobReply: ...
+
+
+# Output cap of a same-prefix summary (design 7.2.1 point 6): the summary itself
+# plus a reasoning allowance above the largest thinking budget Koder configures
+# (auth.constants.CLAUDE_THINKING_BUDGETS), so reasoning cannot crowd it out.
+SUMMARY_OUTPUT_TOKENS = 8_192
+SUMMARY_REASONING_TOKENS = 32_768
+SUMMARY_MAX_TOKENS = SUMMARY_OUTPUT_TOKENS + SUMMARY_REASONING_TOKENS
 
 
 _EASY_MESSAGE_ROLES = {"user", "assistant", "system", "developer"}
@@ -191,15 +269,69 @@ def _summary_message(summary: str) -> dict:
 
 
 def build_compacted_session_items(result: CompactionResult) -> list[dict]:
-    """Compose persisted history with preserved instructions before the summary."""
+    """Compose persisted history: instructions, the pinned Context, the summary, the rest."""
     instructions = [
         item for item in result.kept_messages if item.get("role") in {"system", "developer"}
     ]
     remainder = [
         item for item in result.kept_messages if item.get("role") not in {"system", "developer"}
     ]
+    pinned = [result.pinned_context] if result.pinned_context is not None else []
     summary_items = [_summary_message(result.summary)] if result.summary else []
-    return [*instructions, *summary_items, *remainder]
+    return [*instructions, *pinned, *summary_items, *remainder]
+
+
+def compacted_head_count(result: CompactionResult) -> int:
+    """Items that precede the kept conversation: instructions, the pinned Context, the summary."""
+    instructions = sum(item.get("role") in {"system", "developer"} for item in result.kept_messages)
+    return instructions + (result.pinned_context is not None) + bool(result.summary)
+
+
+def compacted_prompt_layout(result: CompactionResult) -> PromptLayout | None:
+    """The first-turn layout of the compacted history: its pinned Context item, if any.
+
+    Write it in the same exact replacement as the history (design 3.4); without
+    one, the replacement drops a layout that no longer describes the first item.
+    """
+    item = result.pinned_context
+    if item is None:
+        return None
+    return PromptLayout(
+        first_user_digest=item_digest(item),
+        blocks=tuple(
+            LayoutBlock(index, PROJECT_CONTEXT, content_digest(block))
+            for index, block in enumerate(item["content"])
+        ),
+    )
+
+
+def _split_pinned_context(
+    messages: list[dict], layout: PromptLayout | None
+) -> tuple[list[dict], dict | None]:
+    """``messages`` without the first user item's project Context block, and that block's item.
+
+    Only a first user item that ``layout`` describes exactly carries a Context
+    block; anything else, including legacy history, is returned unchanged. The
+    rest of that item stays in its place, and an item left empty is dropped.
+    """
+    index = None if layout is None else first_user_index(messages)
+    if index is None or not layout.describes(messages[index]):
+        return messages, None
+    pinned_indexes = set(layout.indexes(PROJECT_CONTEXT))
+    if not pinned_indexes:
+        return messages, None
+    item = messages[index]
+    rest = [
+        deepcopy(block)
+        for position, block in enumerate(item["content"])
+        if position not in pinned_indexes
+    ]
+    view = list(messages)
+    if rest:
+        view[index] = {**item, "content": rest}
+    else:
+        del view[index]
+    return view, {**item, "content": layout.content(item, PROJECT_CONTEXT)}
 
 
 def _is_replayable_tool_item(item: Any) -> bool:
@@ -328,9 +460,9 @@ def compact_messages(
     )
 
 
-COMPACTION_SUMMARY_PROMPT = """You are summarizing a conversation between a user and an AI coding assistant. The summary replaces the transcript, and the work will continue from it in a new context window, so include everything needed to carry on without redoing work or asking the user to repeat constraints or context.
+_SUMMARY_PURPOSE = "The summary replaces the transcript, and the work will continue from it in a new context window, so include everything needed to carry on without redoing work or asking the user to repeat constraints or context."
 
-Return only a <summary> section, ending with </summary>, with these 9 numbered sections. Do not nest or repeat summary tags inside a section; escape them when quoting examples.
+_SUMMARY_FORMAT = """Return only a <summary> section, ending with </summary>, with these 9 numbered sections. Do not nest or repeat summary tags inside a section; escape them when quoting examples.
 
 1. **Primary Request and Intent**: What the user is trying to achieve, including every explicit requirement.
 
@@ -350,9 +482,16 @@ Return only a <summary> section, ending with </summary>, with these 9 numbered s
 
 9. **Optional Next Step**: The next action that the most recent request already calls for, if any. Do not invent new work.
 
-Preserve these exactly, even at the cost of length: anything the user asked for, decided, agreed, ruled out, or set as a preference, constraint, or boundary; and details that would be hard to reconstruct, such as names, numbers, paths, commands, exact wording, and links. Keep what the user said close to their own words. The assistant's own explanations and reasoning can be condensed to what they concluded or produced. Keep everything else concise. If a section doesn't apply, write "N/A".
+Preserve these exactly, even at the cost of length: anything the user asked for, decided, agreed, ruled out, or set as a preference, constraint, or boundary; and details that would be hard to reconstruct, such as names, numbers, paths, commands, exact wording, and links. Keep what the user said close to their own words. The assistant's own explanations and reasoning can be condensed to what they concluded or produced. Keep everything else concise. If a section doesn't apply, write "N/A"."""
+
+COMPACTION_SUMMARY_PROMPT = f"""You are summarizing a conversation between a user and an AI coding assistant. {_SUMMARY_PURPOSE}
+
+{_SUMMARY_FORMAT}
 
 The conversation to summarize is below."""
+
+# Opens the instruction a same-prefix summary appends to the session's history.
+SIDE_JOB_SUMMARY_OPENING = "Summarize the conversation so far between the user and you, the AI coding assistant, for a context compaction."
 
 
 def _strip_images_from_message(msg: dict) -> dict:
@@ -420,26 +559,141 @@ def _format_message_for_summary(msg: dict) -> str:
     return f"{role}: {content}"
 
 
-def _extract_compaction_summary(response: str) -> str:
-    """Accept a final summary, never analysis or ambiguous section markup."""
+def _extract_compaction_summary(response: str, *, strict: bool = False) -> str:
+    """Accept a final summary, never analysis or ambiguous section markup.
+
+    ``strict`` requires a complete ``<summary>`` section, as the same-prefix
+    path does (design 7.2.1); otherwise untagged summaries remain accepted.
+    """
     # Remove analysis before looking for a summary: examples inside the
     # discarded analysis section are not the final answer.
     content = re.sub(r"<analysis>.*?</analysis>", "", response, flags=re.DOTALL | re.IGNORECASE)
     if re.search(r"</?analysis\b", content, re.IGNORECASE):
-        raise ValueError("Compaction summary contains incomplete analysis markup")
+        raise InvalidSummaryError("Compaction summary contains incomplete analysis markup")
 
     match = re.search(r"<summary>(.*?)</summary>", content, re.DOTALL | re.IGNORECASE)
     if match:
         summary = match.group(1).strip()
         remainder = content[: match.start()] + content[match.end() :]
+    elif strict:
+        raise InvalidSummaryError("Compaction summary has no complete <summary> section")
     else:
         # Untagged final summaries remain supported for compatible models.
         summary = content.strip()
         remainder = ""
     if any(re.search(r"</?summary\b", part, re.IGNORECASE) for part in (summary, remainder)):
-        raise ValueError("Compaction summary markup is incomplete or ambiguous")
+        raise InvalidSummaryError("Compaction summary markup is incomplete or ambiguous")
     if not summary:
-        raise ValueError("Compaction summary is empty; original history must be preserved")
+        raise InvalidSummaryError("Compaction summary is empty; original history must be preserved")
+    return summary
+
+
+async def _flat_summary(messages: list[dict]) -> str:
+    """Summarize ``messages`` flattened into one user text, through ``llm_completion``."""
+    # Images are stripped: only their placeholder reaches the summarizer.
+    conversation_text = "\n\n".join(
+        _format_message_for_summary(_strip_images_from_message(msg)) for msg in messages
+    )
+    response = await llm_completion(
+        [{"role": "user", "content": f"{COMPACTION_SUMMARY_PROMPT}\n\n{conversation_text}"}],
+        use_small=True,
+        response_reserve=4_096,
+    )
+    # An API response is not itself proof of a usable final summary.
+    # Reject invalid output before authorizing a replacement of the source.
+    return _extract_compaction_summary(response)
+
+
+def _excerpt(message: dict, limit: int = 60) -> str:
+    text = " ".join(_content_to_text(message.get("content", "")).split())
+    return text if len(text) <= limit else f"{text[: limit - 3].rstrip()}..."
+
+
+def _side_job_instruction(
+    *,
+    instructions: bool,
+    pinned: bool,
+    recent: Sequence[dict],
+    tail: Sequence[dict],
+) -> str:
+    """The summary instruction a same-prefix request appends to the session's history.
+
+    The 9-section format of the flat path, plus what compaction keeps word for
+    word, so the summary does not restate it (design 7.2.1 point 3).
+    """
+    kept = []
+    if instructions:
+        kept.append("- the system and developer messages, except restored file contents")
+    if pinned:
+        kept.append("- the project Context block that opens the first user message")
+    if recent:
+        start = json.dumps(_excerpt(recent[0]), ensure_ascii=False)
+        kept.append(
+            f"- the last {len(recent)} user and assistant messages, from the one that begins {start}"
+            if len(recent) > 1
+            else f"- the last user or assistant message, which begins {start}"
+        )
+    call_ids = list(OrderedDict.fromkeys(str(item.get("call_id")) for item in tail))
+    if call_ids:
+        kept.append(f"- the latest tool calls and their results ({', '.join(call_ids)})")
+    parts = [
+        f"{SIDE_JOB_SUMMARY_OPENING} {_SUMMARY_PURPOSE} Answer with text only; do not call any tools.",
+        _SUMMARY_FORMAT,
+    ]
+    if kept:
+        parts.append(
+            "These parts stay in the new context word for word after your summary, so do not "
+            "restate them:\n" + "\n".join(kept)
+        )
+    return "\n\n".join(parts)
+
+
+async def _same_prefix_summary(
+    side_job: CompactionSideJob, instruction: str, *, allow_cold: bool = False
+) -> str:
+    reply = await side_job.run(instruction, max_tokens=SUMMARY_MAX_TOKENS, allow_cold=allow_cold)
+    if reply.tool_calls:
+        raise InvalidSummaryError("Compaction summary request answered with tool calls")
+    if not reply.complete:
+        raise InvalidSummaryError("Compaction summary was cut short")
+    return _extract_compaction_summary(reply.text, strict=True)
+
+
+async def _summarize(
+    messages: list[dict], instruction: str, side_job: CompactionSideJob | None
+) -> str:
+    """Summarize ``messages``: as a same-prefix side job where it applies, else flattened.
+
+    The flat path serves a configured small model other than the main one; when
+    that model cannot hold the flattened history, the main model may still hold
+    the session, even when its cache is cold. Otherwise a same-prefix request
+    that cannot share the main prefix, finds its cache cold, or does not fit
+    falls back to the flat path, and an invalid same-prefix summary allows
+    exactly one flat retry (design 7.2.1). The source goes only to logs.
+    """
+    if side_job is None:
+        return await _flat_summary(messages)
+    if not side_job.serves_compaction_model:
+        try:
+            return await _flat_summary(messages)
+        except ContextPreflightError as refused:
+            try:
+                # The only request left: sent even without a cache read.
+                summary = await _same_prefix_summary(side_job, instruction, allow_cold=True)
+            except SideJobUnavailableError as unavailable:
+                logger.debug("Compaction summary not same-prefix: %s", unavailable.reason)
+                raise refused from None
+            logger.debug("Compaction summary source: same_prefix, small model window too small")
+            return summary
+    try:
+        summary = await _same_prefix_summary(side_job, instruction)
+    except SideJobUnavailableError as unavailable:
+        logger.debug("Compaction summary source: flat, %s", unavailable.reason)
+        return await _flat_summary(messages)
+    except InvalidSummaryError as invalid:
+        logger.debug("Compaction summary source: flat retry, %s", invalid)
+        return await _flat_summary(messages)
+    logger.debug("Compaction summary source: same_prefix")
     return summary
 
 
@@ -447,6 +701,9 @@ async def llm_compact_messages(
     messages: list[dict],
     *,
     keep_recent: int = 2,
+    layout: PromptLayout | None = None,
+    side_job: CompactionSideJob | None = None,
+    pinned_budget: int | None = None,
 ) -> CompactionResult:
     """
     Compact messages using LLM-based summarization.
@@ -459,16 +716,34 @@ async def llm_compact_messages(
     most recent tool interaction is not reduced to prose. Tool_call/tool_result
     pairing is preserved via call_id.
 
+    With the session's confirmed first-turn ``layout``, the first user item's
+    project Context block is pinned verbatim (design 7.2): it is never given to
+    the summarizer to rewrite, is not re-read from disk, and becomes the new
+    first user item, still a user message. When the kept instructions and that
+    block alone exceed ``pinned_budget`` tokens, compaction is refused with
+    :class:`CompactionRefusedError` instead of dropping any of them. Legacy
+    history, which no layout describes, compacts as before.
+
+    ``side_job`` is the session's same-prefix executor (design 7.2.1): where it
+    applies, the summary continues the main session's last request instead of
+    a flattened copy of the history.
+
     Args:
         messages: List of conversation messages to compact
         keep_recent: Number of recent messages to keep (default 2)
+        layout: The session's confirmed first-turn layout, if any
+        side_job: The session's same-prefix side-job executor, if any
+        pinned_budget: Token budget of what compaction keeps verbatim
 
     Returns:
         CompactionResult with LLM-generated summary and kept messages
     """
     original_count = len(messages)
+    # Compaction logic runs on the history without the pinned Context block;
+    # results that change nothing keep the original items.
+    view, pinned = _split_pinned_context(messages, layout)
 
-    if _is_already_compacted_context(messages, keep_recent):
+    if _is_already_compacted_context(view, keep_recent):
         return CompactionResult(
             summary=None,
             kept_messages=_already_compacted_kept_messages(messages),
@@ -481,22 +756,23 @@ async def llm_compact_messages(
     # messages so pinned instructions cannot crowd out the latest user intent.
     instruction_indices = {
         index
-        for index, message in enumerate(messages)
+        for index, message in enumerate(view)
         if message.get("role") in {"system", "developer"}
     }
     recent_conversation_pairs = [
         (index, message)
-        for index, message in _recent_plain_context_items(messages, None)
+        for index, message in _recent_plain_context_items(view, None)
         if message.get("role") not in {"system", "developer"}
     ][-keep_recent:]
-    kept_indices = instruction_indices | {index for index, _message in recent_conversation_pairs}
-    to_keep = [message for index, message in enumerate(messages) if index in kept_indices]
+    recent_indices = {index for index, _message in recent_conversation_pairs}
+    kept_indices = instruction_indices | recent_indices
+    to_keep = [message for index, message in enumerate(view) if index in kept_indices]
 
     # Preserve the trailing tool_call/result pair verbatim so it stays
     # replayable. These items are appended after the plain-text tail and are
     # excluded from summarization (deduped by identity) to avoid representing
     # them both verbatim and in prose.
-    tail_tool_items = _trailing_replayable_tool_items(messages)
+    tail_tool_items = _trailing_replayable_tool_items(view)
     tail_ids = {id(item) for item in tail_tool_items}
 
     def _keep_tail(base: list[dict]) -> list[dict]:
@@ -507,56 +783,46 @@ async def llm_compact_messages(
 
     to_summarize = [
         message
-        for index, message in enumerate(messages)
+        for index, message in enumerate(view)
         if index not in kept_indices and id(message) not in tail_ids
     ]
 
     if not to_summarize:
-        kept_messages = _keep_tail(to_keep)
+        # Everything is kept: the original items, the first one unsplit.
         return CompactionResult(
             summary=None,
-            kept_messages=kept_messages,
-            token_count=estimate_messages_tokens(kept_messages),
+            kept_messages=list(messages),
+            token_count=estimate_messages_tokens(messages),
             original_count=original_count,
         )
 
-    try:
-        # Strip images from messages being summarized
-        stripped_to_summarize = [_strip_images_from_message(msg) for msg in to_summarize]
+    instructions = [view[index] for index in sorted(instruction_indices)]
+    if pinned is not None and pinned_budget is not None:
+        pinned_tokens = estimate_messages_tokens([*instructions, pinned])
+        if pinned_tokens > pinned_budget:
+            raise CompactionRefusedError(
+                f"Instructions and project context that compaction keeps verbatim need about "
+                f"{pinned_tokens:,} tokens, over its budget of {pinned_budget:,}; they are never "
+                "dropped. Shorten the project's AGENTS.md files or start a new session."
+            )
 
-        # Build conversation text
-        conversation_text = "\n\n".join(
-            _format_message_for_summary(msg) for msg in stripped_to_summarize
-        )
+    # Destructive compaction must never claim coverage when the complete source
+    # was not accepted by the summarizer: failures propagate so scheduler and
+    # manual callers leave the original session untouched.
+    instruction = _side_job_instruction(
+        instructions=bool(instructions),
+        pinned=pinned is not None,
+        recent=[view[index] for index in sorted(recent_indices)],
+        tail=tail_tool_items,
+    )
+    summary = await _summarize(to_summarize, instruction, side_job)
 
-        # Call LLM
-        summary_messages = [
-            {
-                "role": "user",
-                "content": f"{COMPACTION_SUMMARY_PROMPT}\n\n{conversation_text}",
-            }
-        ]
-
-        response = await llm_completion(
-            summary_messages,
-            use_small=True,
-            response_reserve=4_096,
-        )
-
-        # An API response is not itself proof of a usable final summary.
-        # Reject invalid output before authorizing a replacement of the source.
-        summary = _extract_compaction_summary(response)
-
-        kept_messages = _keep_tail(to_keep)
-        return CompactionResult(
-            summary=summary,
-            kept_messages=kept_messages,
-            token_count=estimate_messages_tokens([_summary_message(summary), *kept_messages]),
-            original_count=original_count,
-        )
-
-    except Exception:
-        # Destructive compaction must never claim coverage when the complete
-        # source was not accepted by the summarizer. Propagate the failure so
-        # scheduler/manual callers leave the original session untouched.
-        raise
+    kept_messages = _keep_tail(to_keep)
+    head = [pinned] if pinned is not None else []
+    return CompactionResult(
+        summary=summary,
+        kept_messages=kept_messages,
+        token_count=estimate_messages_tokens([*head, _summary_message(summary), *kept_messages]),
+        original_count=original_count,
+        pinned_context=pinned,
+    )

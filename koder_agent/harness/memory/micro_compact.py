@@ -3,16 +3,42 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 DEFAULT_MAX_RESULT_CHARS = 20_000
 TRUNCATION_MARKER = "\n\n[... output truncated ({original} chars → {truncated} chars). Use Read tool for full content if needed.]"
+# TRUNCATION_MARKER at the very end of an output, capturing both counts.
+_TRUNCATION_MARKER_RE = re.compile(
+    re.escape(TRUNCATION_MARKER)
+    .replace(re.escape("{original}"), "(?P<original>[0-9]+)")
+    .replace(re.escape("{truncated}"), "(?P<truncated>[0-9]+)")
+    + r"\Z"
+)
 
 # Environment variables controlling micro-compaction.
 MAX_CHARS_ENV = "KODER_MICRO_COMPACT_MAX_CHARS"
 ENABLED_ENV = "KODER_MICRO_COMPACT"
 
 _FALSEY = {"0", "false", "no", "off"}
+
+
+def configured_max_result_chars() -> int | None:
+    """``KODER_MICRO_COMPACT_MAX_CHARS`` when it holds a positive integer, else None."""
+    raw_max = os.environ.get(MAX_CHARS_ENV)
+    if raw_max is None or not raw_max.strip():
+        return None
+    try:
+        parsed = int(raw_max.strip())
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def micro_compact_enabled() -> bool:
+    """``KODER_MICRO_COMPACT`` is on unless set to ``0``/``false``/``no``/``off``."""
+    raw_enabled = os.environ.get(ENABLED_ENV)
+    return raw_enabled is None or raw_enabled.strip().lower() not in _FALSEY
 
 
 @dataclass
@@ -31,37 +57,32 @@ class MicroCompactConfig:
         - ``KODER_MICRO_COMPACT_MAX_CHARS`` overrides the per-output character
           threshold. Invalid or non-positive values fall back to the default.
         """
-        max_chars = DEFAULT_MAX_RESULT_CHARS
-        raw_max = os.environ.get(MAX_CHARS_ENV)
-        if raw_max is not None and raw_max.strip():
-            try:
-                parsed = int(raw_max.strip())
-                if parsed > 0:
-                    max_chars = parsed
-            except ValueError:
-                pass
-
-        enabled = True
-        raw_enabled = os.environ.get(ENABLED_ENV)
-        if raw_enabled is not None and raw_enabled.strip().lower() in _FALSEY:
-            enabled = False
-
-        return cls(max_result_chars=max_chars, enabled=enabled)
+        return cls(
+            max_result_chars=configured_max_result_chars() or DEFAULT_MAX_RESULT_CHARS,
+            enabled=micro_compact_enabled(),
+        )
 
 
-def _truncate_text(content: str, max_chars: int) -> tuple[str, int]:
-    """Truncate a string, appending the truncation marker.
+def _truncate_text(content: str, max_chars: int) -> str | None:
+    """Keep the head of ``content`` and append the truncation marker.
 
-    Returns the (possibly) truncated text and the number of chars saved.
+    Returns None when nothing needs cutting. Truncation is idempotent, so every
+    write path (including fork/teammate seeds re-writing stored items) persists
+    the same bytes: output ending in a marker that matches its retained head is
+    left as is while that head fits in ``max_chars``; a longer head is re-cut
+    and keeps the originally reported length. Counts are compared and re-emitted
+    as strings, since ``int()`` raises on overlong digit runs.
     """
-    original_len = len(content)
-    truncated = content[:max_chars]
-    marker = TRUNCATION_MARKER.format(
-        original=original_len,
-        truncated=len(truncated),
-    )
-    new_content = truncated + marker
-    return new_content, original_len - len(new_content)
+    if len(content) <= max_chars:
+        return None
+    head, original = content, str(len(content))
+    match = _TRUNCATION_MARKER_RE.search(content)
+    if match is not None and match["truncated"] == str(match.start()):
+        head, original = content[: match.start()], match["original"]
+        if len(head) <= max_chars:
+            return None
+    truncated = head[:max_chars]
+    return truncated + TRUNCATION_MARKER.format(original=original, truncated=len(truncated))
 
 
 def micro_compact_messages(
@@ -81,7 +102,8 @@ def micro_compact_messages(
 
     Only oversized single outputs are modified; everything else (roles, ids,
     ordering, item count) is passed through untouched. Truncation keeps the head
-    of the content and appends a clear marker.
+    of the content and appends a clear marker. Outputs already carrying that
+    marker are recognized, so re-applying this function returns identical items.
 
     Args:
         messages: Conversation messages / session items.
@@ -113,10 +135,10 @@ def micro_compact_messages(
         # Shape 2: openai-agents function_call_output item with an 'output' field.
         if msg.get("type") == "function_call_output":
             output = msg.get("output")
-            if isinstance(output, str) and len(output) > max_chars:
-                new_output, saved = _truncate_text(output, max_chars)
+            new_output = _truncate_text(output, max_chars) if isinstance(output, str) else None
+            if new_output is not None:
                 result.append({**msg, "output": new_output})
-                total_saved += saved
+                total_saved += len(output) - len(new_output)
             else:
                 result.append(msg)
             continue
@@ -124,10 +146,10 @@ def micro_compact_messages(
         # Shape 1: chat-completions tool role with a string 'content' field.
         if msg.get("role") == "tool":
             content = msg.get("content", "")
-            if isinstance(content, str) and len(content) > max_chars:
-                new_content, saved = _truncate_text(content, max_chars)
+            new_content = _truncate_text(content, max_chars) if isinstance(content, str) else None
+            if new_content is not None:
                 result.append({**msg, "content": new_content})
-                total_saved += saved
+                total_saved += len(content) - len(new_content)
             else:
                 result.append(msg)
             continue

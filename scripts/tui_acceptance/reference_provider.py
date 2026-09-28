@@ -879,14 +879,16 @@ class ReferenceProvider:
         if protocol == "chat" and self.sample_parent is not None and self.sample_path is not None:
             # Use the captured sample location, not a freshly resolved mutable
             # symlink. Keep duplicate wrapped/plain main intents detectable.
-            framed = (
-                f"Context:\nWorking directory: {self.sample_path.parent.parent}"
-                f"\n\nUser request: {MAIN_PROMPT}"
-            )
+            context = f"Context:\nWorking directory: {self.sample_path.parent.parent}"
+            framed = {
+                f"{context}\n\nUser request: {MAIN_PROMPT}",
+                # A structured first turn: the Context block, then the task.
+                f"{context}\n\n{MAIN_PROMPT}",
+            }
             events = [
                 (
                     {**event, "text": MAIN_PROMPT}
-                    if event["kind"] == "user" and event["text"] == framed
+                    if event["kind"] == "user" and event["text"] in framed
                     else event
                 )
                 for event in events

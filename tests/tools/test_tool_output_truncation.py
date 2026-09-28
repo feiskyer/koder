@@ -10,6 +10,7 @@ import pytest
 from agents.items import ItemHelpers
 from agents.tool import ToolOutputFileContent, ToolOutputImage, ToolOutputText
 
+from koder_agent.tools import file as file_tools
 from koder_agent.tools.compat import (
     DEFAULT_MAX_TOOL_OUTPUT_CHARS,
     MIN_TOOL_OUTPUT_ERROR_CHARS,
@@ -17,6 +18,7 @@ from koder_agent.tools.compat import (
     function_tool,
     parse_json_with_limits,
 )
+from koder_agent.tools.file_state import ReadFileState
 from koder_agent.tools.permission_context import (
     reset_tool_permission_context,
     set_tool_permission_context,
@@ -185,6 +187,41 @@ def test_invalid_env_falls_back_to_default(monkeypatch):
     tool = _make_echo_tool()
     result = invoke_tool(tool, {"size": 100})
     assert result == "x" * 100
+
+
+_CACHING_ROUTE = {
+    "KODER_MODEL": "openai/koder-truncation-fixture",
+    "KODER_BASE_URL": "http://127.0.0.1:9/v1",
+    "KODER_PROMPT_CACHE_ENDPOINT_PROTOCOL": "implicit_prefix",
+}
+
+
+@pytest.mark.parametrize(
+    ("cap_env", "route_env"),
+    [
+        pytest.param("KODER_MAX_TOOL_OUTPUT_CHARS", {}, id="tool-output-cap"),
+        # Where history caching is effective, a smaller explicit micro-compaction
+        # limit is applied at creation instead of on save (prompt cache design 7.2.2).
+        pytest.param("KODER_MICRO_COMPACT_MAX_CHARS", _CACHING_ROUTE, id="micro-compact-limit"),
+    ],
+)
+@pytest.mark.parametrize(("cap_offset", "partial"), [(0, False), (-1, True)], ids=["fits", "cut"])
+def test_read_file_is_partial_exactly_when_the_effective_cap_cuts_it(
+    tmp_path, monkeypatch, cap_env, route_env, cap_offset, partial
+):
+    """read_file judges its read by the same cap the wrapper applies afterwards."""
+    for name, value in route_env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(file_tools, "_file_state", ReadFileState())
+    path = tmp_path / "notes.txt"
+    path.write_text("alpha\nbeta\n", encoding="utf-8")
+    rendered = "     1|alpha\n     2|beta"
+    monkeypatch.setenv(cap_env, str(len(rendered) + cap_offset))
+
+    result = invoke_tool(file_tools.read_file, {"path": str(path)})
+
+    assert (result == rendered) is not partial
+    assert file_tools.get_file_state().is_partial_view(str(path)) is partial
 
 
 @pytest.mark.parametrize(

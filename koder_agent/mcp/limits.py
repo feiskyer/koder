@@ -49,6 +49,24 @@ def check_mcp_output_size(output: str, server_name: str = "") -> str | None:
     return None
 
 
+def _micro_char_limit(max_tokens: int) -> int | None:
+    """A character limit below the token budget that MCP payloads meet at creation.
+
+    Where stored history keeps outputs as sent, an explicit
+    ``KODER_MICRO_COMPACT_MAX_CHARS`` cuts MCP payloads after the token cap
+    instead of on save (prompt cache design 7.2.2). None when it does not apply.
+    """
+    from ..harness.memory.storage_policy import creation_char_cap
+
+    token_chars = max_tokens * _CHARS_PER_TOKEN
+    limit = creation_char_cap(token_chars)
+    return limit if limit < token_chars else None
+
+
+def _char_limit_marker(label: str, total_chars: int, limit: int) -> str:
+    return f"\n\n[MCP output{label} truncated: {total_chars} chars -> limit {limit} chars]"
+
+
 def truncate_mcp_text(
     text: str,
     server_name: str = "",
@@ -60,17 +78,24 @@ def truncate_mcp_text(
     the same ~4-chars-per-token estimate the rest of this module relies on. If
     the text is within budget it is returned unchanged. Otherwise it is cut at
     the character budget and a clear marker is appended so the model knows the
-    payload was clipped.
+    payload was clipped. A smaller creation-time micro-compaction limit (see
+    :func:`_micro_char_limit`) replaces that budget.
     """
     if max_tokens is None:
         max_tokens = get_max_mcp_output_tokens()
+
+    label = f" from '{server_name}'" if server_name else ""
+    char_limit = _micro_char_limit(max_tokens)
+    if char_limit is not None:
+        if len(text) <= char_limit:
+            return text
+        return text[:char_limit] + _char_limit_marker(label, len(text), char_limit)
 
     estimated_tokens = len(text) // _CHARS_PER_TOKEN
     if estimated_tokens <= max_tokens:
         return text
 
     char_budget = max_tokens * _CHARS_PER_TOKEN
-    label = f" from '{server_name}'" if server_name else ""
     marker = f"\n\n[MCP output{label} truncated: {estimated_tokens} tokens -> limit {max_tokens}]"
     return text[:char_budget] + marker
 
@@ -85,16 +110,19 @@ def truncate_call_tool_result(result: Any, server_name: str = "") -> Any:
 
     The truncation is applied to the aggregate size of all text blocks: once the
     running total exceeds the budget, remaining text blocks are trimmed (and a
-    marker appended to the block that crosses the limit). Non-text content
-    (images, embedded resources) is left untouched. Any object lacking a
-    ``content`` list is returned unchanged so this is safe to call defensively.
+    marker appended to the block that crosses the limit). A smaller
+    creation-time micro-compaction limit (see :func:`_micro_char_limit`)
+    replaces the budget. Non-text content (images, embedded resources) is left
+    untouched. Any object lacking a ``content`` list is returned unchanged so
+    this is safe to call defensively.
     """
     content = getattr(result, "content", None)
     if not isinstance(content, list):
         return result
 
     max_tokens = get_max_mcp_output_tokens()
-    char_budget = max_tokens * _CHARS_PER_TOKEN
+    char_limit = _micro_char_limit(max_tokens)
+    char_budget = max_tokens * _CHARS_PER_TOKEN if char_limit is None else char_limit
 
     total_text_chars = 0
     for block in content:
@@ -105,9 +133,14 @@ def truncate_call_tool_result(result: Any, server_name: str = "") -> Any:
     if total_text_chars <= char_budget:
         return result
 
-    estimated_tokens = total_text_chars // _CHARS_PER_TOKEN
     label = f" from '{server_name}'" if server_name else ""
-    marker = f"\n\n[MCP output{label} truncated: {estimated_tokens} tokens -> limit {max_tokens}]"
+    if char_limit is not None:
+        marker = _char_limit_marker(label, total_text_chars, char_limit)
+    else:
+        estimated_tokens = total_text_chars // _CHARS_PER_TOKEN
+        marker = (
+            f"\n\n[MCP output{label} truncated: {estimated_tokens} tokens -> limit {max_tokens}]"
+        )
 
     remaining = char_budget
     truncated_any = False

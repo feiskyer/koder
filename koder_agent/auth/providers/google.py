@@ -34,7 +34,8 @@ from koder_agent.auth.constants import (
     GOOGLE_TOKEN_URL,
     GOOGLE_USERINFO_URL,
 )
-from koder_agent.auth.tool_utils import merge_optional_params
+from koder_agent.auth.tool_utils import merge_optional_params, system_text_blocks
+from koder_agent.core.usage_accounting import normalize_gemini_usage
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +207,100 @@ class GoogleOAuthProvider(OAuthProvider):
         return models, status
 
 
+# Metered Gemini usageMetadata fields. totalTokenCount shows whether
+# candidatesTokenCount already includes the thoughts.
+_USAGE_FIELDS = (
+    "promptTokenCount",
+    "cachedContentTokenCount",
+    "candidatesTokenCount",
+    "thoughtsTokenCount",
+    "toolUsePromptTokenCount",
+    "totalTokenCount",
+)
+
+
+def update_gemini_usage(reduced: Dict[str, Any], response: Any) -> None:
+    """Keep the last reported value of each metered ``usageMetadata`` field.
+
+    ``response`` is one unwrapped response or stream chunk. Stream chunks repeat
+    cumulative counts, and a usage-only tail chunk without candidates still
+    counts, so a later value replaces an earlier one.
+    """
+    usage = response.get("usageMetadata") if isinstance(response, dict) else None
+    if isinstance(usage, dict):
+        reduced.update((name, usage[name]) for name in _USAGE_FIELDS if usage.get(name) is not None)
+
+
+def report_gemini_usage(
+    observer: Any, raw_usage: Dict[str, Any], *, final: bool = True
+) -> Optional[Dict[str, Any]]:
+    """Report one response's raw usage and return it as LiteLLM usage.
+
+    ``final`` is False for the running counts of a failed or cut-off stream.
+
+    ``promptTokenCount`` already includes cached content and thoughts are output;
+    tool-use prompt tokens stay in the raw report instead of the prompt count.
+    Without reported usage nothing is reported and None is returned.
+    """
+    if not raw_usage:
+        return None
+    if observer is not None:
+        try:
+            observer.report("gemini", raw_usage, final=final)
+        except Exception:
+            logger.debug("Usage observer failed for a Gemini response", exc_info=True)
+    record = normalize_gemini_usage(raw_usage)
+    if record.input_total is None and record.output_total is None:
+        return None
+    prompt, completion = record.input_total or 0, record.output_total or 0
+    usage: Dict[str, Any] = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
+    details = {
+        name: tokens
+        for name, tokens in (
+            ("cached_tokens", record.cache_read),
+            ("cache_write_tokens", record.cache_write),
+        )
+        if tokens is not None
+    }
+    if details:
+        usage["prompt_tokens_details"] = details
+    if record.reasoning_output is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": record.reasoning_output}
+    return usage
+
+
+def gemini_stream_error(payload: Any, provider: str) -> Optional[Exception]:
+    """Return the error a Gemini stream payload reports instead of a response, if any.
+
+    The endpoint can answer HTTP 200 and later send ``{"error": {...}}``. Only
+    the machine-readable status and code enter the message, never the
+    provider's text. The error is unsafe to replay: the provider already
+    processed this request.
+    """
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if error is None:
+        return None
+    from agents.exceptions import ModelBehaviorError
+
+    status = error.get("status") if isinstance(error, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    details = []
+    if isinstance(status, str) and status.isidentifier() and len(status) <= 64:
+        details.append(status)
+    if isinstance(code, int) and not isinstance(code, bool):
+        details.append(f"code {code}")
+    failure = ModelBehaviorError(
+        f"{provider} OAuth stream returned an error"
+        + (f": {', '.join(details)}." if details else ".")
+    )
+    failure.unsafe_to_replay = True
+    return failure
+
+
 class GoogleOAuthLLM(CustomLLM):
     """Custom LiteLLM handler for Google/Gemini OAuth access.
 
@@ -348,17 +443,17 @@ class GoogleOAuthLLM(CustomLLM):
 
         # Convert OpenAI-style messages to Gemini format
         contents = []
-        system_instruction = None
+        system_parts: List[Dict[str, Any]] = []
 
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             tool_calls = msg.get("tool_calls")
 
-            if role == "system":
-                # Extract system instruction
-                if isinstance(content, str):
-                    system_instruction = {"parts": [{"text": content}]}
+            if role in ("system", "developer"):
+                # Merge all system messages in order: later ones (e.g. post-compact
+                # file restorations) must not replace the leading system prompt.
+                system_parts.extend({"text": text} for text in system_text_blocks(content))
                 continue
 
             # Handle tool result messages
@@ -401,8 +496,8 @@ class GoogleOAuthLLM(CustomLLM):
         # Build request payload
         request_payload: Dict[str, Any] = {"contents": contents}
 
-        if system_instruction:
-            request_payload["systemInstruction"] = system_instruction
+        if system_parts:
+            request_payload["systemInstruction"] = {"parts": system_parts}
 
         # Add generation config
         generation_config: Dict[str, Any] = {}
@@ -434,7 +529,7 @@ class GoogleOAuthLLM(CustomLLM):
             "request": request_payload,
         }
 
-    def _parse_response(self, response_data: Dict[str, Any]) -> ModelResponse:
+    def _parse_response(self, response_data: Dict[str, Any], observer: Any = None) -> ModelResponse:
         """Parse Gemini response into LiteLLM ModelResponse format."""
         from koder_agent.auth.tool_utils import extract_tool_calls_from_gemini_response
 
@@ -465,12 +560,9 @@ class GoogleOAuthLLM(CustomLLM):
         )
 
         # Extract usage
-        usage_data = response_data.get("usageMetadata", {})
-        usage = Usage(
-            prompt_tokens=usage_data.get("promptTokenCount", 0),
-            completion_tokens=usage_data.get("candidatesTokenCount", 0),
-            total_tokens=usage_data.get("totalTokenCount", 0),
-        )
+        raw_usage: Dict[str, Any] = {}
+        update_gemini_usage(raw_usage, response_data)
+        usage = Usage(**(report_gemini_usage(observer, raw_usage) or {}))
 
         # Build message based on whether we have tool calls
         if tool_calls:
@@ -523,6 +615,7 @@ class GoogleOAuthLLM(CustomLLM):
         """Async completion using Gemini Code Assist endpoint."""
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         # Get managed project ID
         project_id = await self._ensure_project_context(access_token)
@@ -557,15 +650,16 @@ class GoogleOAuthLLM(CustomLLM):
 
                 if stream:
                     # Handle streaming response
-                    return await self._handle_streaming_response(response, model)
+                    return await self._handle_streaming_response(response, model, observer)
                 else:
                     response_data = await response.json()
-                    return self._parse_response(response_data)
+                    return self._parse_response(response_data, observer)
 
     async def _handle_streaming_response(
         self,
         response: aiohttp.ClientResponse,
         model: str,
+        observer: Any = None,
     ) -> ModelResponse:
         """Handle SSE streaming response and return complete ModelResponse."""
         from koder_agent.auth.tool_utils import extract_tool_calls_from_gemini_response
@@ -573,27 +667,37 @@ class GoogleOAuthLLM(CustomLLM):
         full_content = ""
         all_tool_calls: List[Dict[str, Any]] = []
         last_data: Optional[Dict[str, Any]] = None
+        raw_usage: Dict[str, Any] = {}
 
-        async for line in response.content:
-            line_str = line.decode("utf-8").strip()
-            if not line_str or not line_str.startswith("data:"):
-                continue
+        try:
+            async for line in response.content:
+                line_str = line.decode("utf-8").strip()
+                if not line_str or not line_str.startswith("data:"):
+                    continue
 
-            try:
-                data = json.loads(line_str[5:].strip())
-                last_data = data
-                # Handle wrapped response
-                if "response" in data:
-                    data = data["response"]
+                try:
+                    data = json.loads(line_str[5:].strip())
+                    failure = gemini_stream_error(data, "Google")
+                    if failure is not None:
+                        raise failure
+                    last_data = data
+                    # Handle wrapped response
+                    if "response" in data:
+                        data = data["response"]
+                    update_gemini_usage(raw_usage, data)
 
-                if "candidates" in data:
-                    for candidate in data["candidates"]:
-                        if "content" in candidate:
-                            for part in candidate["content"].get("parts", []):
-                                if "text" in part:
-                                    full_content += part["text"]
-            except json.JSONDecodeError:
-                continue
+                    if "candidates" in data:
+                        for candidate in data["candidates"]:
+                            if "content" in candidate:
+                                for part in candidate["content"].get("parts", []):
+                                    if "text" in part:
+                                        full_content += part["text"]
+                except json.JSONDecodeError:
+                    continue
+        except BaseException:
+            # Failed or cut off: report the usage reduced so far, then re-raise.
+            report_gemini_usage(observer, raw_usage, final=False)
+            raise
 
         # Extract tool calls from final response
         if last_data:
@@ -627,6 +731,7 @@ class GoogleOAuthLLM(CustomLLM):
                     "finish_reason": finish_reason,
                 }
             ],
+            usage=report_gemini_usage(observer, raw_usage),
         )
 
     def streaming(
@@ -653,6 +758,7 @@ class GoogleOAuthLLM(CustomLLM):
 
         access_token = await self._require_access_token()
         merged_kwargs = merge_optional_params(kwargs)
+        observer = merged_kwargs.pop("koder_usage_observer", None)
 
         # Get managed project ID (required for API access)
         project_id = await self._ensure_project_context(access_token)
@@ -683,91 +789,101 @@ class GoogleOAuthLLM(CustomLLM):
                 chunk_index = 0
                 has_tool_calls = False
                 last_data: Optional[Dict[str, Any]] = None
+                raw_usage: Dict[str, Any] = {}
 
-                async for line in response.content:
-                    line_str = line.decode("utf-8").strip()
-                    if not line_str or not line_str.startswith("data:"):
-                        continue
+                try:
+                    async for line in response.content:
+                        line_str = line.decode("utf-8").strip()
+                        if not line_str or not line_str.startswith("data:"):
+                            continue
 
-                    try:
-                        data = json.loads(line_str[5:].strip())
-                        last_data = data
-                        # Handle wrapped response
-                        if "response" in data:
-                            data = data["response"]
+                        try:
+                            data = json.loads(line_str[5:].strip())
+                            failure = gemini_stream_error(data, "Google")
+                            if failure is not None:
+                                raise failure
+                            last_data = data
+                            # Handle wrapped response
+                            if "response" in data:
+                                data = data["response"]
+                            update_gemini_usage(raw_usage, data)
 
-                        if "candidates" in data:
-                            for candidate in data["candidates"]:
-                                if "content" in candidate:
-                                    for part in candidate["content"].get("parts", []):
-                                        if "text" in part:
-                                            yield GenericStreamingChunk(
-                                                text=part["text"],
-                                                is_finished=False,
-                                                finish_reason=None,
-                                                usage=None,
-                                                index=chunk_index,
-                                            )
-                                            chunk_index += 1
-                                        elif "functionCall" in part:
-                                            # Yield tool call
-                                            has_tool_calls = True
-                                            func_call = part["functionCall"]
-                                            name = func_call.get("name", "")
-                                            args = func_call.get("args", {})
-                                            call_id = func_call.get(
-                                                "id", f"call_{uuid.uuid4().hex[:8]}"
-                                            )
-                                            yield GenericStreamingChunk(
-                                                text="",
-                                                is_finished=False,
-                                                finish_reason=None,
-                                                usage=None,
-                                                index=chunk_index,
-                                                tool_use={
-                                                    "id": call_id,
-                                                    "type": "function",
-                                                    "function": {
-                                                        "name": name,
-                                                        "arguments": (
-                                                            json.dumps(args)
-                                                            if isinstance(args, dict)
-                                                            else str(args)
-                                                        ),
+                            if "candidates" in data:
+                                for candidate in data["candidates"]:
+                                    if "content" in candidate:
+                                        for part in candidate["content"].get("parts", []):
+                                            if "text" in part:
+                                                yield GenericStreamingChunk(
+                                                    text=part["text"],
+                                                    is_finished=False,
+                                                    finish_reason=None,
+                                                    usage=None,
+                                                    index=chunk_index,
+                                                )
+                                                chunk_index += 1
+                                            elif "functionCall" in part:
+                                                # Yield tool call
+                                                has_tool_calls = True
+                                                func_call = part["functionCall"]
+                                                name = func_call.get("name", "")
+                                                args = func_call.get("args", {})
+                                                call_id = func_call.get(
+                                                    "id", f"call_{uuid.uuid4().hex[:8]}"
+                                                )
+                                                yield GenericStreamingChunk(
+                                                    text="",
+                                                    is_finished=False,
+                                                    finish_reason=None,
+                                                    usage=None,
+                                                    index=chunk_index,
+                                                    tool_use={
+                                                        "id": call_id,
+                                                        "type": "function",
+                                                        "function": {
+                                                            "name": name,
+                                                            "arguments": (
+                                                                json.dumps(args)
+                                                                if isinstance(args, dict)
+                                                                else str(args)
+                                                            ),
+                                                        },
                                                     },
-                                                },
-                                            )
-                                            chunk_index += 1
-                    except json.JSONDecodeError:
-                        continue
+                                                )
+                                                chunk_index += 1
+                        except json.JSONDecodeError:
+                            continue
 
-                # Check for tool calls in final data (in case not detected in stream)
-                if last_data and not has_tool_calls:
-                    tool_calls = extract_tool_calls_from_gemini_response(last_data)
-                    if tool_calls:
-                        has_tool_calls = True
-                        # Yield any tool calls from final data
-                        for tc in tool_calls:
-                            yield GenericStreamingChunk(
-                                text="",
-                                is_finished=False,
-                                finish_reason=None,
-                                usage=None,
-                                index=chunk_index,
-                                tool_use={
-                                    "id": tc.get("id", f"call_{uuid.uuid4().hex[:8]}"),
-                                    "type": "function",
-                                    "function": tc.get("function", {}),
-                                },
-                            )
-                            chunk_index += 1
+                    # Check for tool calls in final data (in case not detected in stream)
+                    if last_data and not has_tool_calls:
+                        tool_calls = extract_tool_calls_from_gemini_response(last_data)
+                        if tool_calls:
+                            has_tool_calls = True
+                            # Yield any tool calls from final data
+                            for tc in tool_calls:
+                                yield GenericStreamingChunk(
+                                    text="",
+                                    is_finished=False,
+                                    finish_reason=None,
+                                    usage=None,
+                                    index=chunk_index,
+                                    tool_use={
+                                        "id": tc.get("id", f"call_{uuid.uuid4().hex[:8]}"),
+                                        "type": "function",
+                                        "function": tc.get("function", {}),
+                                    },
+                                )
+                                chunk_index += 1
+                except BaseException:
+                    # Failed or cut off: report the usage reduced so far, then re-raise.
+                    report_gemini_usage(observer, raw_usage, final=False)
+                    raise
 
-                # Final chunk with appropriate finish reason
+                # Final chunk with appropriate finish reason and provider-reported usage
                 finish_reason = "tool_calls" if has_tool_calls else "stop"
                 yield GenericStreamingChunk(
                     text="",
                     is_finished=True,
                     finish_reason=finish_reason,
-                    usage=None,
+                    usage=report_gemini_usage(observer, raw_usage),
                     index=chunk_index,
                 )

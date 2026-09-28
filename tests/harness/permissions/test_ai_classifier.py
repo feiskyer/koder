@@ -134,3 +134,62 @@ async def test_custom_context():
         )
         user_msg = next(m for m in messages if m["role"] == "user")
         assert "Go project" in user_msg["content"]
+
+
+@pytest.mark.asyncio
+async def test_classifier_calls_record_as_classifier_inside_an_agent_run(monkeypatch):
+    """Classifier requests keep their own operation kind, not ``auxiliary``."""
+    from types import SimpleNamespace
+
+    import litellm
+
+    from koder_agent.auth import oauth_routing
+    from koder_agent.core.usage_collector import CLASSIFIER, MAIN, UsageOwner, usage_scope
+    from koder_agent.core.usage_tracker import UsageTracker
+    from koder_agent.utils import client
+
+    model = "openai/koder-classifier-fixture"
+    monkeypatch.setattr(
+        client, "_resolve_completion_settings", lambda _model: (None, None, "openai", model, False)
+    )
+    monkeypatch.setattr(client, "_setup_provider_env_vars", lambda *_args: None)
+    monkeypatch.setattr(
+        client, "_compute_effective_model", lambda *_a, **_k: (model, False, "sk-synthetic")
+    )
+    monkeypatch.setattr(client, "get_configured_context_window", lambda *_a, **_k: 128_000)
+    monkeypatch.setattr(client, "_resolve_base_url", lambda *_args: None)
+    monkeypatch.setattr(
+        client, "estimate_model_request_preflight", lambda **_kwargs: SimpleNamespace(fits=True)
+    )
+
+    async def acompletion(**_kwargs):
+        return litellm.ModelResponse(
+            model=model,
+            choices=[
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"risk_level": "safe", "allowed": true, "reason": "ok"}',
+                    },
+                }
+            ],
+            usage={"prompt_tokens": 80, "completion_tokens": 10, "total_tokens": 90},
+        )
+
+    monkeypatch.setattr(oauth_routing, "acompletion", acompletion)
+    owner = UsageOwner(tracker=UsageTracker(), session_id="classifier-session")
+
+    # Permission checks run during a turn, inside its agent-run scope.
+    with usage_scope(owner, MAIN, agent_run=True) as turn:
+        result = await AiShellClassifier().classify("ls -la")
+
+    assert result.allowed
+    (record,) = owner.tracker.recent_requests()
+    assert (record["operation_kind"], record["owner_session_id"]) == (
+        CLASSIFIER,
+        "classifier-session",
+    )
+    assert (record["input_total"], record["output_total"]) == (80, 10)
+    assert turn.run.records == []  # An auxiliary call is never part of the run.

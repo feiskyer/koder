@@ -762,6 +762,7 @@ def _run_prompt_hook(
     from agents import RunConfig, Runner
 
     from koder_agent.agentic.agent import create_dev_agent
+    from koder_agent.core.usage_collector import HOOK, usage_operation
     from koder_agent.harness.agents.service import _cleanup_agent_mcp_servers
 
     async def _run() -> str:
@@ -773,7 +774,10 @@ def _run_prompt_hook(
         )
         agent = await create_dev_agent([], name="HookPrompt", model_override=model)
         try:
-            result = await Runner.run(agent, hook_prompt, run_config=RunConfig(), max_turns=5)
+            # The hook agent's requests record for the session in scope as its
+            # own run, never as requests of the run that dispatched the hook.
+            with usage_operation(HOOK, agent_run=True):
+                result = await Runner.run(agent, hook_prompt, run_config=RunConfig(), max_turns=5)
             return str(result.final_output or "")
         finally:
             await _cleanup_agent_mcp_servers(agent)
@@ -790,6 +794,7 @@ def _run_agent_hook(
     from agents import RunConfig, Runner
 
     from koder_agent.agentic.agent import create_dev_agent
+    from koder_agent.core.usage_collector import HOOK, usage_operation
     from koder_agent.harness.agents.service import _cleanup_agent_mcp_servers
     from koder_agent.tools import get_all_tools
     from koder_agent.tools.skill_context import skill_run_scope
@@ -808,7 +813,8 @@ def _run_agent_hook(
         ]
         agent = await create_dev_agent(tools, name="HookAgent", model_override=model)
         try:
-            with skill_run_scope() as run_hooks:
+            # Recorded like a prompt hook: its own run, for the session in scope.
+            with skill_run_scope() as run_hooks, usage_operation(HOOK, agent_run=True):
                 result = await Runner.run(
                     agent,
                     hook_prompt,

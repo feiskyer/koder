@@ -72,6 +72,24 @@ Runtime slash commands: `58`. CLI subcommands are separate entrypoints.
 | `/vim` | `/vim` | Toggle vim input mode |
 | `/voice` | `/voice` | Configure or toggle provider-backed voice mode |
 
+## Usage And Cost
+
+`/usage` (alias `/cost`) reports one record per model request. Besides token
+totals it shows `input_uncached_tokens`, `cache_read_tokens` and
+`cache_write_tokens` (with TTL buckets when known), and
+`cache_hit_rate`: the share of input read from cache, with its coverage, for
+example `41% (cache details known for 2 of 3 requests)`. Requests without cache
+details never count as misses, and input with no reported split shows as
+unclassified.
+
+`cost_completeness` is `complete`, `partial` or `unknown`, with the reason
+(no price for a model, requests that reported no or incomplete usage, cache
+writes with an unknown TTL). A partial cost is shown as a known subtotal, never
+as the full bill; an unknown cost is `unavailable`, never `$0`. Subscription and
+OAuth usage is not priced. Per-model and per-operation rows (main, subagent,
+compaction, memory extraction, and so on) follow. The exit summary shows the same
+cache share as `N% cached` and marks a partial cost with `+`.
+
 ## Compatibility Aliases
 
 Arguments follow the mapped prefix. For example, `/thinkback 3` is

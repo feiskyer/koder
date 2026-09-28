@@ -1,10 +1,15 @@
 """Unit tests for tool_utils.py."""
 
+import copy
 import json
 
 import pytest
 
 from koder_agent.auth.tool_utils import (
+    _INLINE_GROWTH_LIMIT,
+    _INLINE_MAX_DEPTH,
+    _INLINE_MIN_BYTES,
+    _RECURSIVE_INLINE_MIN_BYTES,
     CLAUDE_TOOL_SYSTEM_INSTRUCTION,
     apply_tool_pairing_fixes,
     # Tool ID management
@@ -50,11 +55,97 @@ def test_tool_hardening_is_idempotent(instruction, vendor_prefix):
     assert sum(instruction in part["text"] for part in parts) == 1
 
 
+def _cycle_definitions():
+    """Definitions A → B → C → A, each with a required field of its own."""
+    fields = {
+        "A": ("b", "name", "string"),
+        "B": ("c", "size", "integer"),
+        "C": ("a", "flag", "boolean"),
+    }
+    return {
+        name: {
+            "type": "object",
+            "properties": {ref: {"$ref": f"#/$defs/{ref.upper()}"}, field: {"type": field_type}},
+            "required": [ref, field],
+        }
+        for name, (ref, field, field_type) in fields.items()
+    }
+
+
+def _shared_ladder(levels):
+    """Definitions D0 … D{levels - 1}, each using the next one twice."""
+    return {
+        "type": "object",
+        "$defs": {
+            f"D{i}": {
+                "type": "object",
+                "properties": {
+                    side: {"$ref": f"#/$defs/D{i + 1}"} if i + 1 < levels else {"type": "string"}
+                    for side in ("left", "right")
+                },
+            }
+            for i in range(levels)
+        },
+        "properties": {"root": {"$ref": "#/$defs/D0"}},
+    }
+
+
+def _group_hints(node, path):
+    """Yield (depth, is_back_reference) for each hint below an inlined group member."""
+    for key, child in node["properties"].items():
+        if "properties" in child:
+            yield from _group_hints(child, (*path, key.upper()))
+        else:
+            yield len(path) + 1, child["description"].removeprefix("See: ") in path
+
+
+def _chain(names):
+    """Acyclic definitions names[0] → names[1] → …, each requiring an id and the next one."""
+    definitions = {}
+    for name, child in zip(names, [*names[1:], None]):
+        properties = {"id": {"type": "string"}}
+        if child:
+            properties[child.lower()] = {"$ref": f"#/$defs/{child}"}
+        definitions[name] = {"type": "object", "properties": properties, "required": [*properties]}
+    return definitions
+
+
+def _optional_list(schema):
+    """The shape pydantic gives an Optional[List[...]] field."""
+    return {"anyOf": [{"type": "array", "items": schema}, {"type": "null"}], "default": None}
+
+
+def _ring(size, link):
+    """Definitions A0 → A1 → … → A{size - 1} → A0, each linked to the next through ``link``."""
+    return {
+        "type": "object",
+        "$defs": {
+            f"A{i}": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "next": link({"$ref": f"#/$defs/A{(i + 1) % size}"}),
+                },
+                "required": ["name", "next"],
+            }
+            for i in range(size)
+        },
+        "properties": {"root": {"$ref": "#/$defs/A0"}},
+    }
+
+
+def _call_below(frames, function, *args):
+    """Call ``function`` from ``frames`` stack frames below the caller."""
+    if frames:
+        return _call_below(frames - 1, function, *args)
+    return function(*args)
+
+
 class TestCleanJsonSchemaForAntigravity:
     """Tests for clean_json_schema."""
 
-    def test_removes_defs_and_refs(self):
-        """Should remove $defs and convert $ref to description hints."""
+    def test_inlines_refs_and_removes_defs(self):
+        """Should inline $ref targets and remove $defs."""
         schema = {
             "type": "object",
             "$defs": {"MyType": {"type": "string", "description": "A custom type"}},
@@ -62,11 +153,323 @@ class TestCleanJsonSchemaForAntigravity:
         }
         result = clean_json_schema(schema)
 
-        # $defs should be removed
         assert "$defs" not in result
-        # $ref should be converted to description hint
-        assert "$ref" not in result["properties"]["field"]
-        assert "See: MyType" in result["properties"]["field"].get("description", "")
+        assert result["properties"]["field"] == {"type": "string", "description": "A custom type"}
+
+    def test_inlines_refs_inside_lists(self):
+        """$ref in anyOf branches and array items keeps its definition."""
+        item = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        schema = {
+            "type": "object",
+            "$defs": {"Item": item},
+            "properties": {
+                "tasks": {
+                    "anyOf": [
+                        {"type": "array", "items": {"$ref": "#/$defs/Item"}},
+                        {"$ref": "#/$defs/Item"},
+                    ]
+                }
+            },
+        }
+        result = clean_json_schema(schema)
+
+        assert result["properties"]["tasks"]["anyOf"] == [{"type": "array", "items": item}, item]
+
+    def test_ref_siblings_override_definition(self):
+        """Keywords beside $ref take precedence over the definition's."""
+        schema = {
+            "type": "object",
+            "$defs": {"Mode": {"type": "string", "description": "A mode", "enum": ["a", "b"]}},
+            "properties": {"mode": {"$ref": "#/$defs/Mode", "description": "Run mode"}},
+        }
+        result = clean_json_schema(schema)
+
+        assert result["properties"]["mode"] == {
+            "type": "string",
+            "description": "Run mode (Allowed: a, b)",
+            "enum": ["a", "b"],
+        }
+
+    def test_recursive_ref_becomes_hint(self):
+        """A recursive $ref is expanded once, then replaced by a hint."""
+        node = {
+            "type": "object",
+            "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/Node"}}},
+        }
+        schema = {
+            "type": "object",
+            "$defs": {"Node": node},
+            "properties": {"root": {"$ref": "#/$defs/Node"}},
+        }
+        result = clean_json_schema(schema)
+
+        children = result["properties"]["root"]["properties"]["children"]
+        assert children["items"] == {"type": "object", "description": "See: Node"}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            {"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}},
+            {"$ref": "#/$defs/A"},  # a recursive root model
+        ],
+        ids=["property", "root"],
+    )
+    def test_only_the_reference_back_into_a_cycle_becomes_a_hint(self, entry):
+        """Along A → B → C → A, C is inlined in full; only its reference back to A is a hint."""
+        schema = {**entry, "$defs": _cycle_definitions()}
+        original = copy.deepcopy(schema)
+
+        result = clean_json_schema(schema)
+
+        a = result["properties"]["a"] if "properties" in entry else result
+        b = a["properties"]["b"]
+        assert (a["required"], b["required"]) == (["b", "name"], ["c", "size"])
+        assert b["properties"]["c"] == {
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "description": "See: A"},
+                "flag": {"type": "boolean"},
+            },
+            "required": ["a", "flag"],
+        }
+        assert json.dumps(result).count("See: ") == 1
+        assert schema == original
+        assert json.dumps(clean_json_schema(result)) == json.dumps(result)
+
+    def test_mutually_recursive_refs_are_unrolled_only_as_deep_as_the_budget_allows(self):
+        """Definitions that all refer to each other are cut where the recursive budget runs out."""
+        names = [f"T{i}" for i in range(8)]
+        schema = {
+            "type": "object",
+            "$defs": {
+                name: {
+                    "type": "object",
+                    "properties": {
+                        other.lower(): {"$ref": f"#/$defs/{other}"}
+                        for other in names
+                        if other != name
+                    },
+                }
+                for name in names
+            },
+            "properties": {"root": {"$ref": "#/$defs/T0"}},
+        }
+        original = copy.deepcopy(schema)
+
+        result = clean_json_schema(schema)
+
+        # Inlining every path through the group produced about 5 MB here.
+        assert len(json.dumps(result)) < 2 * len(json.dumps(schema))
+        # Every member keeps its fields under T0. Below it, T1's reference back
+        # to T0 is a hint, and so is its reference to T2, which the budget cuts.
+        root = result["properties"]["root"]
+        for name in names[1:]:
+            member = root["properties"][name.lower()]
+            assert list(member["properties"]) == [other.lower() for other in names if other != name]
+        t1 = root["properties"]["t1"]
+        assert t1["properties"]["t0"] == {"type": "object", "description": "See: T0"}
+        assert t1["properties"]["t2"] == {"type": "object", "description": "See: T2"}
+        # Every path is cut at its third member: T0 and the 7 members it names
+        # fit the recursive budget, and the 7 * 6 members those name do not.
+        cut_depths = {depth for depth, back in _group_hints(root, ("T0",)) if not back}
+        assert cut_depths == {3}
+        body = len(json.dumps(schema["$defs"]["T0"]))
+        recursive_budget = max(_RECURSIVE_INLINE_MIN_BYTES, len(json.dumps(schema)))
+        assert (1 + 7) * body <= recursive_budget < (1 + 7 + 7 * 6) * body
+        assert schema == original
+        assert json.dumps(clean_json_schema(result)) == json.dumps(result)
+
+    def test_cutting_a_recursive_group_keeps_its_acyclic_references(self):
+        """Over budget, only references within the recursive group become hints."""
+        names = [f"T{i}" for i in range(8)]
+        acyclic = ["Audit", "Actor", "Profile", "Config", "Section", "Group", "Field", "Option"]
+        schema = {
+            "type": "object",
+            "$defs": {
+                **{
+                    name: {
+                        "type": "object",
+                        "properties": {
+                            "audit": {"$ref": "#/$defs/Audit"},
+                            **{
+                                other.lower(): {"$ref": f"#/$defs/{other}"}
+                                for other in names
+                                if other != name
+                            },
+                        },
+                    }
+                    for name in names
+                },
+                **_chain(acyclic[:3]),
+                **_chain(acyclic[3:]),
+            },
+            "properties": {"tree": {"$ref": "#/$defs/T0"}, "config": {"$ref": "#/$defs/Config"}},
+        }
+        original = copy.deepcopy(schema)
+
+        result = clean_json_schema(schema)
+
+        # The budget cuts the group: T2 is not on the path T0 → T1.
+        t1 = result["properties"]["tree"]["properties"]["t1"]
+        assert t1["properties"]["t2"] == {"type": "object", "description": "See: T2"}
+        # The chain inside each member and the chain beside the group stay whole.
+        serialized = json.dumps(result)
+        assert [name for name in acyclic if f"See: {name}" in serialized] == []
+        leaf = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        assert t1["properties"]["audit"]["properties"]["actor"]["properties"]["profile"] == leaf
+        node = result["properties"]["config"]
+        for name in acyclic[4:]:
+            assert node["required"] == ["id", name.lower()]
+            node = node["properties"][name.lower()]
+        assert node == leaf
+        assert schema == original
+        assert json.dumps(clean_json_schema(result)) == json.dumps(result)
+
+    @pytest.mark.parametrize(
+        ("link", "follow"),
+        [
+            (lambda ref: ref, lambda field: field),
+            (_optional_list, lambda field: field["anyOf"][0]["items"]),
+        ],
+        ids=["direct", "optional-list"],
+    )
+    def test_long_recursive_chain_is_inlined_only_as_deep_as_the_stack_allows(self, link, follow):
+        """A ring of 250 definitions is cut at the depth limit, even deep in the call stack."""
+        schema = _ring(250, link)
+
+        # Inlining every member of the path recursed past Python's stack limit.
+        result = _call_below(200, clean_json_schema, schema)
+
+        node = result["properties"]["root"]
+        for _ in range(_INLINE_MAX_DEPTH):
+            assert node["required"] == ["name", "next"]
+            node = follow(node["properties"]["next"])
+        assert node == {"type": "object", "description": f"See: A{_INLINE_MAX_DEPTH}"}
+        assert json.dumps(clean_json_schema(result)) == json.dumps(result)
+
+    def test_recursive_union_members_keep_their_fields(self):
+        """Each member of a recursive union is inlined once, so its fields stay visible."""
+        schema = {
+            "type": "object",
+            "$defs": {
+                "Expr": {"anyOf": [{"$ref": "#/$defs/BinOp"}, {"$ref": "#/$defs/Num"}]},
+                "BinOp": {
+                    "type": "object",
+                    "properties": {
+                        "left": {"$ref": "#/$defs/Expr"},
+                        "right": {"$ref": "#/$defs/Expr"},
+                    },
+                },
+                "Num": {"type": "number"},
+            },
+            "properties": {"expression": {"$ref": "#/$defs/Expr"}},
+        }
+
+        result = clean_json_schema(schema)
+
+        bin_op, num = result["properties"]["expression"]["anyOf"]
+        assert list(bin_op["properties"]) == ["left", "right"]
+        assert bin_op["properties"]["left"] == {"type": "object", "description": "See: Expr"}
+        assert num == {"type": "number"}
+
+    def test_shared_definitions_within_the_budget_are_inlined_at_every_depth(self):
+        """Deep acyclic sharing that fits the budget is inlined down to the leaves."""
+        levels = 6
+        schema = _shared_ladder(levels)
+
+        result = clean_json_schema(schema)
+
+        serialized = json.dumps(result)
+        assert "See: " not in serialized
+        # Each of the 2**(levels - 1) copies of the last definition keeps both leaves.
+        assert serialized.count('"type": "string"') == 2**levels
+
+    def test_shared_definitions_are_inlined_only_as_deep_as_the_budget_allows(self):
+        """Definitions shared at every level would double the inlined schema per level."""
+        levels = 16
+        schema = _shared_ladder(levels)
+
+        result = clean_json_schema(schema)
+
+        # Inlining every use would copy the last definition 2**15 times (megabytes).
+        assert len(json.dumps(result)) < 64 * 1024
+        cut_depths = set()
+
+        def walk(node, depth):
+            if "properties" not in node:
+                assert node == {"type": "object", "description": f"See: D{depth}"}
+                cut_depths.add(depth)
+                return
+            for child in node["properties"].values():
+                walk(child, depth + 1)
+
+        walk(result["properties"]["root"], 0)
+        # Every branch is cut at the same depth, below several inlined levels.
+        assert len(cut_depths) == 1
+        cut = cut_depths.pop()
+        assert cut > 3
+        # That depth is the deepest the budget allows; level d holds 2**d copies of D{d}.
+        budget = max(_INLINE_MIN_BYTES, _INLINE_GROWTH_LIMIT * len(json.dumps(schema)))
+        level_bytes = [2**d * len(json.dumps(schema["$defs"][f"D{d}"])) for d in range(levels)]
+        assert sum(level_bytes[:cut]) <= budget < sum(level_bytes[: cut + 1])
+        assert json.dumps(clean_json_schema(result)) == json.dumps(result)
+
+    def test_keeps_properties_named_like_keywords(self):
+        """Property names are data, not schema keywords."""
+        names = ["pattern", "format", "default", "title", "const", "examples", "$ref"]
+        schema = {
+            "type": "object",
+            "properties": {name: {"type": "string"} for name in names},
+            "required": names,
+        }
+        result = clean_json_schema(schema)
+
+        assert result["properties"] == {name: {"type": "string"} for name in names}
+        assert result["required"] == names
+
+    def test_is_idempotent_and_does_not_mutate_input(self):
+        """Hints are appended once; a second pass returns the same schema."""
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "color": {"type": "string", "enum": ["red", "green"], "description": "Color"},
+                "mode": {"type": "string", "enum": ["a", "b"], "minLength": 1},
+            },
+            "required": ["color", "mode"],
+        }
+        original = copy.deepcopy(schema)
+
+        once = clean_json_schema(schema)
+        twice = clean_json_schema(once)
+
+        assert schema == original
+        assert json.dumps(twice) == json.dumps(once)
+        assert once["properties"]["color"]["description"] == "Color (Allowed: red, green)"
+        assert once["properties"]["mode"]["description"] == "Allowed: a, b (minLength: 1)"
+
+    def test_result_shares_no_values_with_input(self):
+        """Mutating a cleaned schema cannot reach the caller's schema."""
+        schema = {"type": "object", "properties": {"c": {"type": "string", "enum": ["x", "y"]}}}
+        result = clean_json_schema(schema)
+
+        result["properties"]["c"]["enum"].append("z")
+
+        assert schema["properties"]["c"]["enum"] == ["x", "y"]
+
+    def test_merged_all_of_required_keeps_first_seen_order(self):
+        """allOf merging deduplicates required without reordering it."""
+        schema = {
+            "type": "object",
+            "properties": {"z": {"type": "string"}},
+            "required": ["z"],
+            "allOf": [
+                {"properties": {"b": {"type": "string"}}, "required": ["b", "z"]},
+                {"properties": {"a": {"type": "string"}}, "required": ["a", "b"]},
+            ],
+        }
+
+        assert clean_json_schema(schema)["required"] == ["z", "b", "a"]
 
     def test_converts_const_to_enum(self):
         """Should convert const values to enum arrays."""

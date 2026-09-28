@@ -69,6 +69,40 @@ async def test_fork_inherits_active_parent_database(tmp_path, monkeypatch, backg
 
 
 @pytest.mark.asyncio
+async def test_fork_copies_parent_items_in_order_without_moving_system_items(tmp_path, monkeypatch):
+    seen = []
+
+    async def execute(**kwargs):
+        seen.append(kwargs["seed_items"])
+        return "synthetic child result"
+
+    monkeypatch.setattr("koder_agent.harness.agents.service._execute_agent_run", execute)
+    scheduler = AgentScheduler(session_id="ordered-parent", streaming=False)
+    service = AgentService.for_test(tmp_path)
+    scheduler._agent_service = service
+    scheduler.session.close()
+    scheduler.session = EnhancedSQLiteSession("ordered-parent", str(tmp_path / "parent.db"))
+    # Compaction re-reads files into system items after the summary.
+    history = [
+        {"role": "user", "content": "summary of the earlier conversation"},
+        {"role": "system", "content": "Re-read after compaction: notes.md"},
+        {"role": "user", "content": "continue"},
+        {"role": "assistant", "content": "continuing"},
+    ]
+    await scheduler.session.add_items(history)
+    try:
+        async with _GoalTurnLifecycle(scheduler):
+            result = json.loads(
+                await _agent_tool_impl(description="Fork", prompt="Check", context="fork")
+            )
+        assert result["status"] == "completed"
+        assert seen == [history]
+    finally:
+        await scheduler.cleanup()
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 async def test_fork_without_active_parent_does_not_launch(tmp_path, monkeypatch):
     seen = []
 

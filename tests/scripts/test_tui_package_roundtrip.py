@@ -624,9 +624,19 @@ class HistoryTests(TempCase):
             f"Context:\nWorking directory: {self.repo}\n\nUser request: {reference.MAIN_PROMPT}"
         )
         helper.reference_history(events, reference, self.repo, self.issued)
-        events[0]["text"] = events[0]["text"].replace(
-            "\n\nUser request:", "\nextra instructions\n\nUser request:"
-        )
+        structured = f"Context:\nWorking directory: {self.repo}\n\n{reference.MAIN_PROMPT}"
+        events[0]["text"] = structured
+        helper.reference_history(events, reference, self.repo, self.issued)
+        for wrong in (
+            structured.replace(str(self.repo), "/other"),
+            structured.replace("\n\n", "\nextra instructions\n\n", 1),
+        ):
+            events[0]["text"] = wrong
+            with self.subTest(text=wrong), self.assertRaises(helper.RoundtripError):
+                helper.reference_history(events, reference, self.repo, self.issued)
+        events[0]["text"] = (
+            f"Context:\nWorking directory: {self.repo}\n\nUser request: {reference.MAIN_PROMPT}"
+        ).replace("\n\nUser request:", "\nextra instructions\n\nUser request:")
         with self.assertRaises(helper.RoundtripError):
             helper.reference_history(events, reference, self.repo, self.issued)
 
