@@ -225,6 +225,8 @@ class TestOutputTruncation:
         class FakeServer:
             name = "fake"
             use_structured_content = False
+            tool_input_guardrails = None
+            tool_output_guardrails = None
 
             def __init__(self):
                 self.received_meta = None

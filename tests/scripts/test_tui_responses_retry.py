@@ -1720,7 +1720,13 @@ class ResponsesMocks(unittest.TestCase):
                 self.assertTrue(all(call.args[0] == 11001 for call in groups.call_args_list))
 
     def test_review_r1_owned_native_zero_status_is_required_positive_evidence(self):
-        repo = self.root / "normal-exit"
+        self._assert_native_zero_status("11001")
+
+    def test_native_zero_status_accepts_reaped_pane_with_empty_pid(self):
+        self._assert_native_zero_status("")
+
+    def _assert_native_zero_status(self, dead_pid):
+        repo = self.root / f"normal-exit-{dead_pid}"
         repo.mkdir()
         self.pane_owner_record(repo)
         state = {"running": True, "session": True, "snapshots": 0}
@@ -1732,7 +1738,7 @@ class ResponsesMocks(unittest.TestCase):
                     text = "%7\t11001\t0\t\t\n"
                 else:
                     state["running"] = False
-                    text = "%7\t11001\t1\t0\t\n"
+                    text = f"%7\t{dead_pid}\t1\t0\t\n"
                 return subprocess.CompletedProcess(args, 0, text, "")
             if args[0] == "kill-session":
                 state["session"] = False

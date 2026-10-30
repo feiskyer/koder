@@ -13,11 +13,13 @@ import inspect
 import ipaddress
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 from functools import lru_cache
 from pathlib import Path, PurePath, PureWindowsPath
+from types import ModuleType
 from urllib.parse import unquote, urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -229,6 +231,11 @@ def install_child_guards(configurations, bootstrap: str, runtime: dict[str, str]
     """
     state = getattr(sys, _STATE_ATTRIBUTE, None)
     if state is None:
+        # HTTPX2 imports truststore, which loads Security.framework on macOS.
+        # Isolated tests use explicit test CAs, never the user's native trust store.
+        truststore = ModuleType("truststore")
+        truststore.SSLContext = ssl.SSLContext
+        sys.modules["truststore"] = truststore
         state = {"configurations": [], "bootstrap": bootstrap, "runtime": runtime}
         setattr(sys, _STATE_ATTRIBUTE, state)
         sys.addaudithook(lambda event, arguments: _audit(event, arguments, state))

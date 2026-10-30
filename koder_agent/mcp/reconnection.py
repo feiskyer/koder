@@ -402,6 +402,18 @@ class LiveMCPServer:
         return bool(server is not None and getattr(server, "use_structured_content", False))
 
     @property
+    def tool_input_guardrails(self) -> list[Any] | None:
+        server = self._current
+        guards = None if server is None else getattr(server, "tool_input_guardrails", None)
+        return None if guards is None else list(guards)
+
+    @property
+    def tool_output_guardrails(self) -> list[Any] | None:
+        server = self._current
+        guards = None if server is None else getattr(server, "tool_output_guardrails", None)
+        return None if guards is None else list(guards)
+
+    @property
     def server_initialize_result(self) -> Any:
         """Expose only the protocol initialization result used for capability checks."""
         server = self._current

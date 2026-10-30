@@ -64,6 +64,8 @@ class _Server:
         self.cleanup_count = 0
         self.calls = []
         self.use_structured_content = False
+        self.tool_input_guardrails = None
+        self.tool_output_guardrails = None
 
     async def list_tools(self, *args, **kwargs):
         return [
@@ -117,7 +119,9 @@ def test_live_server_public_attributes_never_expose_concrete_transport():
         "replace",
         "server_initialize_result",
         "session",
+        "tool_input_guardrails",
         "tool_meta_resolver",
+        "tool_output_guardrails",
         "use_structured_content",
     }
     for name in public_attributes:
@@ -195,6 +199,23 @@ def _configured_list_payload(
             }
         ]
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attribute", ["tool_input_guardrails", "tool_output_guardrails"])
+async def test_sdk_guardrail_lists_follow_reconnection_without_exposing_mutable_state(attribute):
+    old, new = _Server("srv", "old"), _Server("srv", "new")
+    old_guard, new_guard = object(), object()
+    setattr(old, attribute, [old_guard])
+    setattr(new, attribute, [new_guard])
+    handle = LiveMCPServer("srv", old)
+    assert getattr(handle, attribute) == [old_guard]
+    getattr(handle, attribute).clear()
+    assert getattr(old, attribute) == [old_guard]
+    await handle.replace(new)
+    assert getattr(handle, attribute) == [new_guard]
+    await handle.cleanup()
+    assert getattr(handle, attribute) is None
 
 
 @pytest.mark.asyncio

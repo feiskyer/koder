@@ -483,6 +483,8 @@ class _FixtureMCPServer:
         self.name = "fixture"
         self.fail = fail
         self.use_structured_content = False
+        self.tool_input_guardrails = None
+        self.tool_output_guardrails = None
 
     async def list_tools(self, *args, **kwargs):
         from mcp.types import Tool as MCPTool

@@ -145,7 +145,8 @@ async def test_skill_stat_failure_does_not_serve_previously_cached_instructions(
     monkeypatch.setattr(Path, "stat", unavailable)
     result = await _load()
     assert "cached instructions" not in result
-    assert "synthetic unavailable skill" in result
+    assert result == "An error occurred while running the tool. Please try again."
+    assert "synthetic unavailable skill" not in result
 
 
 @pytest.mark.asyncio

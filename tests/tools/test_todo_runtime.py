@@ -63,7 +63,10 @@ async def test_unscoped_concurrent_tool_callers_fail_closed_without_shared_state
         invoke(todo_write, _payload("caller-b")),
         invoke(todo_read, "{}"),
     )
-    assert all("explicit runtime identity" in result for result in results)
+    assert all(
+        result == "An error occurred while running the tool. Please try again."
+        for result in results
+    )
 
     with pytest.raises(RuntimeError, match="explicit runtime identity"):
         get_todo_store()

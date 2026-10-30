@@ -21,6 +21,8 @@ class _FakeMCPServer:
         self.name = name
         self._tools = tools
         self.use_structured_content = False
+        self.tool_input_guardrails = None
+        self.tool_output_guardrails = None
 
     async def list_tools(self, *args, **kwargs):
         return list(self._tools)

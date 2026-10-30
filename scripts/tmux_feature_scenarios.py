@@ -2096,15 +2096,17 @@ def _responses_pane_state(target: str) -> dict[str, Any]:
         len(raw.encode()) > 1024
         or len(parts) != 5
         or re.fullmatch(r"%\d+", parts[0]) is None
-        or not parts[1].isdecimal()
-        or int(parts[1]) <= 1
+        or not (
+            (parts[1].isdecimal() and int(parts[1]) > 1) or (parts[1] == "" and parts[2] == "1")
+        )
         or parts[2] not in {"0", "1"}
     ):
         raise ValueError("Responses pane status lacks native identity/status fields")
     return {
         "source": "tmux-pane-status",
         "pane_id": parts[0],
-        "pane_pid": int(parts[1]),
+        # tmux clears pane_pid after reaping the retained pane's process.
+        "pane_pid": int(parts[1]) if parts[1] else None,
         "dead": parts[2] == "1",
         "exit_status": int(parts[3]) if parts[3].isdecimal() else None,
         "raw_exit_status": parts[3],
@@ -2119,8 +2121,11 @@ def _responses_successful_exit(owner: Any, status: Any) -> bool:
         and isinstance(status, dict)
         and status.get("source") == "tmux-pane-status"
         and status.get("pane_id") == owner.get("pane_id")
-        and type(status.get("pane_pid")) is int
-        and status["pane_pid"] == owner.get("pane_pid")
+        and "pane_pid" in status
+        and (
+            status["pane_pid"] is None
+            or (type(status["pane_pid"]) is int and status["pane_pid"] == owner.get("pane_pid"))
+        )
         and status.get("dead") is True
         and type(status.get("exit_status")) is int
         and status["exit_status"] == 0
@@ -2253,7 +2258,10 @@ def _retire_responses_application(
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 exit_state = _responses_pane_state(owner["pane_id"])
-                if exit_state["pane_id"] != owner["pane_id"] or exit_state["pane_pid"] != group:
+                if exit_state["pane_id"] != owner["pane_id"] or (
+                    exit_state["pane_pid"] != group
+                    and not (exit_state["dead"] and exit_state["pane_pid"] is None)
+                ):
                     raise RuntimeError("Responses exit status belongs to a different pane/process")
                 if exit_state["dead"]:
                     break

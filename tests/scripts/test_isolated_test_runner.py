@@ -210,6 +210,37 @@ def test_guards_cover_sqlite_and_network_without_contacting_a_remote_service(tmp
     assert not (ambient / ".koder/private.db").exists()
 
 
+@pytest.mark.parametrize("in_child", [False, True])
+def test_httpx2_initializes_without_native_trust_store_access(tmp_path, in_child):
+    source = textwrap.dedent("""\
+        import ctypes
+        import httpx2
+
+        with httpx2.Client() as client:
+            assert not client.is_closed
+        try:
+            ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("native Keychain guard was disabled")
+        """)
+    probe = _write(
+        tmp_path / "test_httpx2.py",
+        "import subprocess, sys\n"
+        "def test_httpx2():\n"
+        f"    source = {source!r}\n"
+        f"    if {in_child!r}:\n"
+        "        result = subprocess.run([sys.executable, '-c', source], env={},\n"
+        "                                capture_output=True, text=True, timeout=10)\n"
+        "        assert result.returncode == 0, result.stdout + result.stderr\n"
+        "    else:\n"
+        "        exec(source)\n",
+    )
+    completed = _invoke(tmp_path, probe, "-q")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
 def test_failing_tests_preserve_exit_status_and_requested_artifacts(tmp_path):
     proof = tmp_path / "failure-proof.json"
     junit = tmp_path / "failure.xml"

@@ -74,6 +74,12 @@ We use automated tooling to maintain consistent code quality:
 
 ### Isolated Test Validation
 
+The current lock uses a version-scoped uv override for LiteLLM 1.106.6's
+OpenAI dependency so Agents SDK 0.24 can use OpenAI 3. Use `uv sync --locked`
+from this checkout; ordinary package installs do not inherit the override.
+`uv pip check` still reports LiteLLM's original `openai<3` metadata conflict.
+Remove the override when a stable LiteLLM release declares OpenAI 3 support.
+
 Run primary unit and non-E2E integration tests against the Python/dependencies
 behind your installed `koder` command, not a historical locked environment:
 
@@ -107,6 +113,11 @@ temporary HOME, working directory and cache. Nested `uv` calls reuse the running
 interpreter with synchronization and dotenv loading disabled. Python child
 processes started through `subprocess` retain the guards even when a test passes
 an explicit environment. Tests may still inject synthetic provider settings.
+
+HTTPX2's native trust-store integration is replaced with the standard-library
+SSL context inside isolated tests and their Python children. Tests can load
+explicit test CAs; the native Keychain and remote-network guards remain active.
+These tests do not validate platform certificate-store integration.
 
 For subprocess tests, use the `python_child_environment` fixture and a temporary
 `cwd` such as `tmp_path`. Changing HOME alone does not prevent dependencies from

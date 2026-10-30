@@ -15,23 +15,22 @@ keywords = [
     "litellm",
 ]
 dependencies = [
-    # Agents >=0.21 requires OpenAI 3; LiteLLM still requires OpenAI <3.
-    "openai-agents[litellm]>=0.20.0,<0.21",
-    "litellm>=1.105.1",
+    "openai-agents[litellm]>=0.24.0,<0.25",
+    "litellm==1.106.6",
     "tiktoken>=0.14.0",
-    "boto3>=1.43.114",
+    "boto3>=1.43.122",
     "requests>=2.34.2",
     "beautifulsoup4>=4.15.0",
-    "ddgs>=9.16.0",
+    "ddgs>=9.16.1",
     "aiosqlite>=0.22.1",
-    "pydantic>=2.14.1",
+    "pydantic>=2.14.2",
     "httpx[socks]>=0.28.1",
-    "openai>=2.54.0,<3",
+    "openai>=3.41.0,<4",
     "rich>=15.0.0",
-    "google-cloud-aiplatform>=2.5.0",
+    "google-cloud-aiplatform>=2.7.0",
     "prompt-toolkit>=3.0.53",
     "tenacity>=9.1.4,<9.2", # google-genai requires tenacity <9.2.
-    "fastapi>=0.143.3",
+    "fastapi>=0.162.0",
     "orjson>=3.13.0",
     "apscheduler>=3.11.3",
     "fastapi-sso>=0.23.0",
@@ -45,12 +44,12 @@ dependencies = [
     "jsonschema>=4.26.0",
     "sounddevice>=0.5.6",
     "whatthepatch>=1.0.7",
-    "anthropic>=1.15.0",
+    "anthropic>=2.3.0",
     "docker>=7.2.0",
-    "modal>=1.6.2",
-    "vercel>=0.12.0",
-    "e2b>=2.56.0",
-    "e2b-code-interpreter>=2.11.0",
+    "modal>=1.6.3",
+    "vercel>=0.12.1",
+    "e2b>=2.62.0",
+    "e2b-code-interpreter>=2.11.6",
 ]
 
 [project.urls]
@@ -68,13 +67,18 @@ build-backend = "hatchling.build"
 [tool.uv]
 python-preference = "only-managed"
 prerelease = "disallow"
+# Temporary SDK 3 compatibility override; remove when a stable LiteLLM allows OpenAI 3.
+# https://github.com/BerriAI/litellm/pull/44927
+override-dependencies = [
+    { package = { name = "litellm", version = "1.106.6" }, dependencies = ["openai>=2.20.0,<4"] },
+]
 
 [dependency-groups]
 dev = [
-    "pytest>=9.0.3",
-    "pytest-asyncio>=1.3.0",
-    "ruff>=0.15.14",
-    "mypy>=2.1.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.4.1",
+    "ruff>=0.17.3",
+    "mypy>=2.4.1",
 ]
 
 [tool.ruff]

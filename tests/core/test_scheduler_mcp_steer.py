@@ -18,6 +18,8 @@ class _FakeMCPServer:
     def __init__(self, name: str = "fixture"):
         self.name = name
         self.use_structured_content = False
+        self.tool_input_guardrails = None
+        self.tool_output_guardrails = None
         self.calls: list[tuple[str, object]] = []
 
     async def list_tools(self, *args, **kwargs):

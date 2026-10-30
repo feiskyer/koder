@@ -550,9 +550,9 @@ def test_mcp_server_crash_mid_call_fails_the_call_not_the_session(tmp_path):
         ready(terminal)
         terminal.submit("call the crashing MCP tool")
         terminal.wait_text("MCP_TOOL_RESULT[", timeout=60)
-        # The crash is reported to the model as a failed call, not a success.
+        # The SDK reports the failed call without exposing the transport exception.
         first = next(tool_results(body) for body in provider.requests if tool_results(body))
-        assert "Connection closed" in first[-1]
+        assert first[-1] == "An error occurred while running the tool. Please try again."
         # Settle first: legacy's ESC listener discards keys typed while the
         # failed turn is still finishing, which is not what this test is about.
         terminal.wait_idle()
@@ -766,7 +766,7 @@ def test_headless_mcp_crash_fails_the_call_not_the_run(tmp_path, output_format):
         code, stdout, stderr, _ = run_headless(tmp_path, provider, output_format, "call crash")
         first = next(tool_results(body) for body in provider.requests if tool_results(body))
     assert code == 0, (stdout, stderr)
-    assert "Connection closed" in first[-1]
+    assert first[-1] == "An error occurred while running the tool. Please try again."
     assert "MCP_TOOL_RESULT[" in headless_result(output_format, stdout)
     assert (tmp_path / "repo" / "mcp-called.marker").exists()
 
