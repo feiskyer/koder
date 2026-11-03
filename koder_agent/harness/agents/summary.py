@@ -48,6 +48,8 @@ def summarize_agent_record(record: AgentRecord, *, output_text: str | None = Non
     if record.state == "cancelled":
         detail = label or record.profile
         return _truncate(f"Cancelled: {detail}")
+    if record.state == "awaiting_approval":
+        return _truncate(f"Awaiting approval: {output_line or label or record.profile}")
     if record.state == "delayed":
         detail = label or record.profile
         return _truncate(f"Delayed: {detail}")

@@ -2,19 +2,12 @@
 
 import json
 import sys
-import types
-from unittest.mock import MagicMock, patch
-
-import pytest
-
-# Stub litellm before importing koder_agent to avoid optional dependency issues
-if "litellm" not in sys.modules:
-    litellm_stub = types.ModuleType("litellm")
-    litellm_stub.model_cost = {}
-    sys.modules["litellm"] = litellm_stub
 
 # Ensure project root is on sys.path when running tests directly
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 project_root = Path(__file__).resolve().parents[1]
 if str(project_root) not in sys.path:

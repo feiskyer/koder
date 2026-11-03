@@ -37,6 +37,7 @@ class AgentRecord:
     inflight_messages: tuple[str, ...] = ()
     runtime_owner: str | None = None
     execution_id: str | None = None
+    settings_origin: str | None = None
 
     @classmethod
     def create(
@@ -58,6 +59,7 @@ class AgentRecord:
         model_config: dict[str, Any] | None = None,
         origin_cwd: str | None = None,
         definition_provenance: dict[str, Any] | None = None,
+        settings_origin: str | None = None,
     ) -> "AgentRecord":
         timestamp = _utc_now_iso()
         return cls(
@@ -79,6 +81,7 @@ class AgentRecord:
             model_config=model_config,
             origin_cwd=origin_cwd,
             definition_provenance=definition_provenance,
+            settings_origin=settings_origin,
         )
 
 

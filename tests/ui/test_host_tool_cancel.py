@@ -130,6 +130,8 @@ def message(text: str) -> list:
 
 
 def make_scheduler(agent: Agent):
+    from agents.memory.session import Session
+
     from koder_agent.core.scheduler import AgentScheduler
 
     with (
@@ -138,11 +140,13 @@ def make_scheduler(agent: Agent):
         patch("koder_agent.core.scheduler.ApprovalHooks"),
         patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as session_cls,
     ):
-        session = AsyncMock()
+        # A spec prevents AsyncMock from inventing optional SDK generation APIs.
+        session = AsyncMock(spec=Session)
         session.session_id = "j08"
         session.db_path = ":memory:"
         session.get_items = AsyncMock(return_value=[])
-        session.add_items = AsyncMock()
+        session.add_items = AsyncMock(return_value=None)
+        session.pop_item = AsyncMock(return_value=None)
         session_cls.return_value = session
         scheduler = AgentScheduler(session_id="j08")
     scheduler.dev_agent = agent
@@ -211,7 +215,12 @@ async def test_escape_during_shell_tool_kills_tree_and_settles_turn(terminal, tm
     try:
         async with capture_stream(prompt, queue) as stream:
             turn = asyncio.create_task(scheduler._handle_streaming("go", streaming_ui=stream))
-            await asyncio.wait_for(tool_started.wait(), 5)
+            try:
+                await asyncio.wait_for(tool_started.wait(), 5)
+            except asyncio.TimeoutError:
+                if turn.done():
+                    pytest.fail(f"Turn ended before the tool started: {turn.result()}")
+                raise
             await until(
                 lambda: (
                     len(read_pids(pid_file)) >= count

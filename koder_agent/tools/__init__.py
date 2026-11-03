@@ -99,12 +99,14 @@ from .worktree import (
 )
 
 
-def get_all_tools() -> List[Tool]:
+def get_all_tools(*, sandbox=None, base_tools: list[Tool] | None = None) -> List[Tool]:
     """Get all registered tools as a list.
 
     Each FunctionTool is configured with the skill_restriction_guardrail
     to enforce skill-based tool restrictions when skills are active.
     """
+    if base_tools is not None:
+        return sandbox.select_tools(base_tools) if sandbox is not None else list(base_tools)
     refresh_task_delegate_schema_limit(strict=False)
 
     # Collect all @function_tool decorated functions directly
@@ -191,7 +193,7 @@ def get_all_tools() -> List[Tool]:
                         if guardrail not in tool.tool_input_guardrails:
                             tool.tool_input_guardrails.append(guardrail)
             result.append(tool)
-    return result
+    return sandbox.select_tools(result) if sandbox is not None else result
 
 
 __all__ = [

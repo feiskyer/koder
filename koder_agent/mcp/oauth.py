@@ -46,6 +46,7 @@ _AUTH_DIR_NAME = "mcp-auth"
 _CACHE_VERSION = 4
 _SERVER_BINDING_KEY = "_oauth_server_binding"
 _TOKEN_FILE_NAME = "tokens.json"
+_VAULT_ROUTE_NAME = "vault-route.json"
 _TOKEN_LOCK_NAME = "tokens.lock"
 _REFRESH_LOCK_NAME = "refresh.lock"
 _TEMP_FILE_PREFIX = f".{_TOKEN_FILE_NAME}."
@@ -423,6 +424,10 @@ class _RefreshRecordSnapshot:
     record_digest: str
 
 
+class OAuthVaultRequiredError(RuntimeError):
+    """This cache identity requires its explicitly selected, unlocked Vault."""
+
+
 class _LockUnavailableError(RuntimeError):
     """Raised when a verified nonblocking cache-lock attempt would block."""
 
@@ -697,26 +702,32 @@ def _open_posix_lock_file(
     parent_fd: int,
     lock_name: str,
     capabilities: _SecureStorageCapabilities,
+    *,
+    lock_create: bool = True,
 ) -> int:
     """Create or open a lock with a verified winner inode and bounded retries."""
     base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | capabilities.nofollow_flag
     for _ in range(_LOCK_OPEN_ATTEMPTS):
-        try:
-            fd = os.open(
-                lock_name,
-                base_flags | os.O_CREAT | os.O_EXCL,
-                0o600,
-                dir_fd=parent_fd,
-            )
-        except FileExistsError:
+        if lock_create:
             try:
-                fd = os.open(lock_name, base_flags, dir_fd=parent_fd)
+                fd = os.open(
+                    lock_name,
+                    base_flags | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+            except FileExistsError:
+                try:
+                    fd = os.open(lock_name, base_flags, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    continue
             except FileNotFoundError:
                 continue
-        except FileNotFoundError:
-            continue
+        else:
+            fd = os.open(lock_name, base_flags, dir_fd=parent_fd)
         try:
-            os.fchmod(fd, 0o600)
+            if lock_create:
+                os.fchmod(fd, 0o600)
             opened_stat = os.fstat(fd)
             try:
                 path_stat = os.stat(
@@ -745,21 +756,26 @@ def _open_non_posix_lock_file(
     parent_path: Path,
     parent_stat: os.stat_result,
     lock_name: str,
+    *,
+    lock_create: bool = True,
 ) -> int:
     """Non-POSIX equivalent of verified create-or-open lock acquisition."""
     lock_path = parent_path / lock_name
     base_flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     for _ in range(_LOCK_OPEN_ATTEMPTS):
         _validate_non_posix_chain(identity, expected_parent=parent_stat)
-        try:
-            fd = os.open(lock_path, base_flags | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
+        if lock_create:
             try:
-                fd = os.open(lock_path, base_flags)
+                fd = os.open(lock_path, base_flags | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                try:
+                    fd = os.open(lock_path, base_flags)
+                except FileNotFoundError:
+                    continue
             except FileNotFoundError:
                 continue
-        except FileNotFoundError:
-            continue
+        else:
+            fd = os.open(lock_path, base_flags)
         try:
             opened_stat = os.fstat(fd)
             try:
@@ -788,6 +804,14 @@ class _TokenStore:
     parent_fd: int | None = None
     parent_path: Path | None = None
     parent_stat: os.stat_result | None = None
+
+    def require_legacy(self) -> None:
+        """A pending, active or malformed route forbids all legacy access."""
+        try:
+            self._path_stat(_VAULT_ROUTE_NAME)
+        except FileNotFoundError:
+            return
+        raise OAuthVaultRequiredError("MCP OAuth record requires its Vault storage adapter")
 
     def _validate_non_posix_parent(self) -> None:
         if self.parent_stat is not None:
@@ -1138,11 +1162,21 @@ async def _locked_refresh_grant(
         await _await_thread_cleanup(exit_task)
 
 
+def _require_legacy_cache(identity: OAuthCacheIdentity) -> None:
+    with _locked_token_store(identity, create=False) as store:
+        if store is not None:
+            store.require_legacy()
+
+
 def load_tokens(identity: OAuthCacheIdentity) -> Dict[str, Any] | None:
     """Load tokens from the exact regular file opened below a trusted parent."""
     try:
         with _locked_token_store(identity, create=False) as store:
+            if store is not None:
+                store.require_legacy()
             return store.load() if store is not None else None
+    except OAuthVaultRequiredError:
+        raise
     except Exception:
         logger.debug("Failed to read MCP OAuth token file")
         return None
@@ -1152,6 +1186,7 @@ def save_tokens(identity: OAuthCacheIdentity, tokens: Dict[str, Any]) -> None:
     """Atomically persist *tokens* while holding the cross-process cache lock."""
     with _locked_token_store(identity, create=True) as store:
         assert store is not None
+        store.require_legacy()
         store.save(tokens)
 
 
@@ -1159,6 +1194,7 @@ def clear_tokens(identity: OAuthCacheIdentity) -> None:
     """Remove persisted tokens for an exact cache *identity*."""
     with _locked_token_store(identity, create=False) as store:
         if store is not None:
+            store.require_legacy()
             store.clear()
 
 
@@ -1169,6 +1205,7 @@ def _update_tokens(
     """Serialize a token-record read-modify-write across processes."""
     with _locked_token_store(identity, create=True) as store:
         assert store is not None
+        store.require_legacy()
         try:
             latest = store.load() or {}
         except (OSError, ValueError, json.JSONDecodeError):
@@ -1189,6 +1226,7 @@ def _load_bound_tokens(
     with _locked_token_store(identity, create=False) as store:
         if store is None:
             return None
+        store.require_legacy()
         try:
             cached = store.load()
         except (OSError, ValueError, json.JSONDecodeError):
@@ -1229,6 +1267,7 @@ def _commit_refreshed_tokens(
     with _locked_token_store(identity, create=False) as store:
         if store is None:
             raise _OAuthStaleStateError(stale_error)
+        store.require_legacy()
         try:
             latest = store.load()
         except (OSError, ValueError, json.JSONDecodeError):
@@ -1442,10 +1481,15 @@ class MCPOAuthFlow:
         server_name: str,
         server_url: str,
         config: MCPOAuthConfig,
+        *,
+        http_client_factory: Callable[..., Any] | None = None,
+        authorization_server_validator: Callable[[str], None] | None = None,
     ) -> None:
         self.server_name = server_name
         self.server_url = server_url
         self.config = config
+        self._http_client_factory = http_client_factory
+        self._authorization_server_validator = authorization_server_validator
         self._client_secret = config.client_secret or os.environ.get("MCP_CLIENT_SECRET")
         self._callback_port = (
             config.callback_port or int(os.environ.get("MCP_OAUTH_CALLBACK_PORT", "0")) or None
@@ -1468,6 +1512,7 @@ class MCPOAuthFlow:
         If valid cached tokens exist they are reused.  Expired tokens are
         refreshed automatically when a refresh token is available.
         """
+        await run_sync_owned(_require_legacy_cache, self.cache_identity)
         # Discovery must precede every credential reuse. The protected
         # resource may delegate to a different authorization server over time,
         # and cached access/refresh/DCR credentials must never follow it.
@@ -1485,12 +1530,36 @@ class MCPOAuthFlow:
                         cached=cached,
                         binding=binding,
                     )
-                except _OAuthStaleStateError:
+                except (_OAuthStaleStateError, OAuthVaultRequiredError):
                     logger.debug("OAuth state changed during refresh; aborting stale flow")
                     raise
                 except Exception:
                     logger.debug("Token refresh failed; starting new flow")
 
+        tokens = await self._acquire_authorization(metadata, self._ensure_client)
+        _merge_bound_tokens(self.cache_identity, tokens, binding)
+        return {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    async def acquire_tokens(self, metadata: Dict[str, Any], *, cached=None) -> Dict[str, Any]:
+        """Acquire explicit new authorization without reading or writing a token cache."""
+        binding = self._server_binding(metadata)
+
+        async def client_for_callback(metadata, redirect_uri):
+            if self.config.client_id:
+                return self.config.client_id, self._client_secret
+            if (
+                cached
+                and cached.get("client_id")
+                and cached.get("redirect_uri") == redirect_uri
+                and _binding_matches(cached, binding)
+            ):
+                return cached["client_id"], cached.get("client_secret")
+            return await self._register_client(metadata, redirect_uri)
+
+        tokens = await self._acquire_authorization(metadata, client_for_callback)
+        return _bound_tokens(tokens, binding)
+
+    async def _acquire_authorization(self, metadata, select_client):
         # Start the local callback server first so dynamic client
         #    registration can use the real redirect URI. Servers that
         #    enforce exact redirect_uri matching (RFC 8252) reject
@@ -1501,7 +1570,7 @@ class MCPOAuthFlow:
 
         primary_error: BaseException | None = None
         try:
-            client_id, client_secret = await self._ensure_client(metadata, redirect_uri)
+            client_id, client_secret = await select_client(metadata, redirect_uri)
 
             tokens = await self._authorization_code_flow(
                 metadata, client_id, client_secret, server=server, redirect_uri=redirect_uri
@@ -1516,8 +1585,7 @@ class MCPOAuthFlow:
                 if primary_error is None:
                     raise
                 logger.debug("OAuth callback cleanup failed (%s)", type(exc).__name__)
-        _merge_bound_tokens(self.cache_identity, tokens, binding)
-        return {"Authorization": f"Bearer {tokens['access_token']}"}
+        return tokens
 
     async def refresh_token(
         self,
@@ -1527,6 +1595,7 @@ class MCPOAuthFlow:
         binding: _OAuthServerBinding | None = None,
     ) -> Dict[str, str]:
         """Refresh an expired access token and return new headers."""
+        await run_sync_owned(_require_legacy_cache, self.cache_identity)
         if metadata is None:
             metadata = await self._discover_fresh_metadata()
         if binding is None:
@@ -1629,7 +1698,8 @@ class MCPOAuthFlow:
         if self.config.auth_server_metadata_url:
             urls_to_try.append(self.config.auth_server_metadata_url)
 
-        async with httpx.AsyncClient(follow_redirects=True) as client:
+        client_factory = self._http_client_factory or httpx.AsyncClient
+        async with client_factory(follow_redirects=True) as client:
             for url in urls_to_try:
                 try:
                     resp = await client.get(url, timeout=10)
@@ -1650,6 +1720,8 @@ class MCPOAuthFlow:
                             if not isinstance(auth_server_url, str):
                                 continue
                             self._validated_oauth_url(auth_server_url, "authorization server")
+                            if self._authorization_server_validator is not None:
+                                self._authorization_server_validator(auth_server_url)
                             meta_resp = await client.get(
                                 f"{auth_server_url.rstrip('/')}/.well-known/oauth-authorization-server",
                                 timeout=10,
@@ -1663,6 +1735,8 @@ class MCPOAuthFlow:
                             self._discovered_authorization_server = discovered_authorization_server
                         self._metadata = data
                         return data
+                except _OAuthBindingMismatchError:
+                    raise
                 except Exception as exc:
                     logger.debug(
                         "OAuth metadata discovery attempt failed (%s)",
@@ -1798,40 +1872,7 @@ class MCPOAuthFlow:
         ):
             return cached["client_id"], cached.get("client_secret")
 
-        registration_value = metadata.get("registration_endpoint")
-        if not registration_value:
-            raise RuntimeError(
-                "No client_id configured and server does not advertise a "
-                "registration_endpoint for dynamic client registration."
-            )
-        registration_endpoint = str(
-            self._validated_oauth_url(registration_value, "registration_endpoint")
-        )
-
-        reg_payload: Dict[str, Any] = {
-            "client_name": f"koder-mcp-{self.server_name}",
-            "redirect_uris": [redirect_uri],
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "token_endpoint_auth_method": "none",
-        }
-        if self.config.scopes:
-            reg_payload["scope"] = " ".join(self.config.scopes)
-
-        try:
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    registration_endpoint,
-                    json=reg_payload,
-                    timeout=15,
-                )
-                resp.raise_for_status()
-                reg_data = resp.json()
-        except httpx.HTTPError:
-            raise RuntimeError("OAuth dynamic client registration request failed") from None
-
-        registered_id = reg_data["client_id"]
-        registered_secret = reg_data.get("client_secret")
+        registered_id, registered_secret = await self._register_client(metadata, redirect_uri)
 
         # Reacquire the cross-process lock after the network request and merge
         # registration fields into the latest record. A concurrent successful
@@ -1858,6 +1899,41 @@ class MCPOAuthFlow:
 
         _update_tokens(self.cache_identity, merge_registration)
         return str(selected["client_id"]), selected.get("client_secret")
+
+    async def _register_client(self, metadata, redirect_uri):
+        registration_value = metadata.get("registration_endpoint")
+        if not registration_value:
+            raise RuntimeError(
+                "No client_id configured and server does not advertise a "
+                "registration_endpoint for dynamic client registration."
+            )
+        registration_endpoint = str(
+            self._validated_oauth_url(registration_value, "registration_endpoint")
+        )
+
+        reg_payload: Dict[str, Any] = {
+            "client_name": f"koder-mcp-{self.server_name}",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+        if self.config.scopes:
+            reg_payload["scope"] = " ".join(self.config.scopes)
+
+        try:
+            client_factory = self._http_client_factory or httpx.AsyncClient
+            async with client_factory() as client:
+                resp = await client.post(
+                    registration_endpoint,
+                    json=reg_payload,
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                reg_data = resp.json()
+        except httpx.HTTPError:
+            raise RuntimeError("OAuth dynamic client registration request failed") from None
+        return reg_data["client_id"], reg_data.get("client_secret")
 
     async def _authorization_code_flow(
         self,
@@ -1923,7 +1999,8 @@ class MCPOAuthFlow:
             token_payload["client_secret"] = client_secret
 
         try:
-            async with httpx.AsyncClient() as http_client:
+            client_factory = self._http_client_factory or httpx.AsyncClient
+            async with client_factory() as http_client:
                 resp = await http_client.post(token_endpoint, data=token_payload, timeout=15)
                 resp.raise_for_status()
                 token_data = resp.json()

@@ -16,7 +16,8 @@ def session_env_file(session_id: str) -> Path:
     """Return the persisted session env file path."""
     path = harness_home_dir() / "session-env" / f"{session_id}.sh"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.touch(exist_ok=True)
+    path.touch(mode=0o600, exist_ok=True)
+    path.chmod(0o600)
     return path
 
 
@@ -123,6 +124,11 @@ SANDBOX_ENV_ALLOWLIST = frozenset(
     }
 )
 
+# These values describe the host machine, not a container or hosted sandbox.
+SANDBOX_HOST_LOCATION_VARS = frozenset(
+    {"PATH", "HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "SHELL", "PWD", "HOSTNAME"}
+)
+
 # Case-insensitive substrings/prefixes that mark a variable as a likely secret.
 # Any host var matching these is scrubbed from the sandbox env even if it would
 # otherwise slip through (defense in depth on top of the allowlist).
@@ -202,6 +208,7 @@ def build_sandbox_env(
     session_id: str | None = None,
     *,
     extra_allow: frozenset[str] | set[str] | None = None,
+    backend_id: str = "unix-local",
 ) -> dict[str, str]:
     """Build a scrubbed environment for the SANDBOXED execution path.
 
@@ -211,8 +218,13 @@ def build_sandbox_env(
     that looks like a secret (``*_API_KEY``, ``*_TOKEN``, ``*_SECRET``, ``AWS_*``,
     ``ANTHROPIC_*``, ``OPENAI_*``, ``GITHUB_TOKEN`` …). Explicit session-scoped
     vars are always forwarded — the user set those on purpose for this session.
+    Remote backends keep their own paths and OS identity instead of inheriting
+    the host's PATH, HOME and related location variables. Explicit overrides
+    still take precedence.
     """
     allowlist = set(SANDBOX_ENV_ALLOWLIST)
+    if backend_id != "unix-local":
+        allowlist.difference_update(SANDBOX_HOST_LOCATION_VARS)
     if extra_allow:
         allowlist.update(extra_allow)
 

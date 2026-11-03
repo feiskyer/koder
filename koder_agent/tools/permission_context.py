@@ -31,6 +31,7 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from koder_agent.harness.execution_context import get_execution_cwd
@@ -62,6 +63,10 @@ GUARDED_TOOLS: frozenset[str] = frozenset(
         "notebook_edit",
         "web_fetch",
         "read_mcp_resource",
+        "exec_command",
+        "write_stdin",
+        "apply_patch",
+        "view_image",
     }
 )
 
@@ -105,6 +110,7 @@ class ToolPermissionContext:
     permission_service: "PermissionService | None"
     approver: Optional[Approver] = None
     denied_tools: Mapping[str, str] = field(default_factory=dict)
+    hook_cwd: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +161,7 @@ def set_tool_permission_context(
     *,
     approver: Optional[Approver] = None,
     denied_tools: Mapping[str, str] | None = None,
+    hook_cwd: Path | None = None,
 ) -> Token:
     """Publish the active permission context; returns a token for :func:`reset`.
 
@@ -167,6 +174,7 @@ def set_tool_permission_context(
             permission_service=permission_service,
             approver=approver,
             denied_tools=dict(denied_tools or {}),
+            hook_cwd=hook_cwd,
         )
         if permission_service is not None or denied_tools
         else None
@@ -321,7 +329,9 @@ def _denial_message(tool_name: str, reason: str) -> str:
     return f"{base}: {reason}" if reason else base
 
 
-def _dispatch_permission_hooks(event_name: str, tool_name: str, payload: dict) -> object | None:
+async def _dispatch_permission_hooks(
+    event_name: str, tool_name: str, payload: dict
+) -> object | None:
     """Best-effort hook dispatch for permission events on the main tool chain.
 
     Returns the hook result (for ``PermissionRequest`` decision inspection) or
@@ -329,10 +339,15 @@ def _dispatch_permission_hooks(event_name: str, tool_name: str, payload: dict) -
     tool call.
     """
     try:
-        from koder_agent.harness.hooks.runtime import dispatch_command_hooks
+        from koder_agent.harness.hooks.runtime import dispatch_command_hooks_async
 
-        return dispatch_command_hooks(
-            cwd=get_execution_cwd(),
+        context = _tool_permission_ctx.get()
+        return await dispatch_command_hooks_async(
+            cwd=(
+                context.hook_cwd
+                if context and context.hook_cwd is not None
+                else get_execution_cwd()
+            ),
             event_name=event_name,
             match_value=tool_name,
             payload=payload,
@@ -342,7 +357,9 @@ def _dispatch_permission_hooks(event_name: str, tool_name: str, payload: dict) -
         return None
 
 
-async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[str]:
+async def enforce_tool_permission(
+    tool_name: str, input_json: str, *, force: bool = False
+) -> Optional[str]:
     """Return a denial message if the call is blocked, else ``None`` to allow.
 
     A tool the active scope denies (``denied_tools``) is refused first, guarded
@@ -365,7 +382,7 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
             tool_input = json.loads(input_json) if input_json else {}
         except (TypeError, ValueError):
             tool_input = {}
-        _dispatch_permission_hooks(
+        await _dispatch_permission_hooks(
             "PermissionDenied",
             tool_name,
             {
@@ -377,7 +394,7 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
         )
         return _denial_message(tool_name, scope_denial)
 
-    if tool_name not in GUARDED_TOOLS:
+    if tool_name not in GUARDED_TOOLS and not force:
         return None
 
     if ctx is None or ctx.permission_service is None:
@@ -394,7 +411,7 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
         arguments = normalize_tool_arguments(tool_name, arguments)
     except ToolArgumentError as exc:
         reason = f"invalid tool arguments: {exc}"
-        _dispatch_permission_hooks(
+        await _dispatch_permission_hooks(
             "PermissionDenied",
             tool_name,
             {
@@ -406,8 +423,8 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
         )
         return _denial_message(tool_name, reason)
 
-    def _deny(reason: str) -> str:
-        _dispatch_permission_hooks(
+    async def _deny(reason: str) -> str:
+        await _dispatch_permission_hooks(
             "PermissionDenied",
             tool_name,
             {
@@ -425,10 +442,10 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
         # A local command guard does not implement the user's permission rules.
         # An unavailable evaluator therefore cannot authorize an invocation.
         logger.warning("Permission evaluation failed for %s (%s)", tool_name, type(exc).__name__)
-        return _deny("permission evaluation failed; tool was not executed")
+        return await _deny("permission evaluation failed; tool was not executed")
 
     if decision.requires_approval:
-        request_result = _dispatch_permission_hooks(
+        request_result = await _dispatch_permission_hooks(
             "PermissionRequest",
             tool_name,
             {
@@ -438,7 +455,7 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
                 "reason": decision.reason,
             },
         )
-        _dispatch_permission_hooks(
+        await _dispatch_permission_hooks(
             "Notification",
             "permission_prompt",
             {
@@ -454,7 +471,7 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
             if behavior == "allow":
                 return None
             if behavior == "deny":
-                return _deny(hook_decision.get("message") or decision.reason)
+                return await _deny(hook_decision.get("message") or decision.reason)
         if ctx.approver is not None:
             # Bind the session the request is shown for before awaiting: a
             # session answer applies to that session only, whatever happens
@@ -495,10 +512,10 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
                 return None
             if verdict in _ALLOW_ONCE_RESULTS:
                 return None
-            return _deny(decision.reason)
+            return await _deny(decision.reason)
         # No interactive approver available.
         if _enforce_approval_when_unattended():
-            return _deny(
+            return await _deny(
                 f"{decision.reason}. No approver is available (non-interactive run); "
                 "set KODER_ENFORCE_TOOL_APPROVAL=0 to opt out, or use acceptEdits/"
                 "bypass mode or an allow rule to permit this call"
@@ -513,7 +530,7 @@ async def enforce_tool_permission(tool_name: str, input_json: str) -> Optional[s
         return None
 
     if not decision.allowed:
-        return _deny(decision.reason)
+        return await _deny(decision.reason)
 
     sandbox_backend = getattr(decision, "sandbox_backend", None)
     if sandbox_backend is not None:
@@ -576,7 +593,7 @@ async def approve_sandbox_degradation(
         tool_name=tool_name,
         reason=warning,
     )
-    request_result = _dispatch_permission_hooks(
+    request_result = await _dispatch_permission_hooks(
         "PermissionRequest",
         tool_name,
         {
@@ -587,7 +604,7 @@ async def approve_sandbox_degradation(
             "sandbox_degradation": True,
         },
     )
-    _dispatch_permission_hooks(
+    await _dispatch_permission_hooks(
         "Notification",
         "permission_prompt",
         {

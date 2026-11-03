@@ -264,7 +264,9 @@ koder /sandbox status
 
 Managed settings are local files. Koder does not fetch a hosted managed-settings service; the policy is read from the local file currently present on disk and surfaces in `/hooks` and `/sandbox status`.
 
-See the [Sandbox Guide](sandbox.md) for sandbox backend selection, enable/disable commands, and status fields.
+See the [Sandbox Guide](sandbox.md) for backend selection, persistent workspaces,
+recovery, and status fields. [Sandbox files and storage](sandbox-storage.md) covers
+the optional `snapshotStore`, `snapshot`, and Manifest mount settings.
 
 ## Provider Setup
 

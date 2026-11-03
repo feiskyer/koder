@@ -2,6 +2,7 @@
 
 import argparse
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -21,6 +22,9 @@ async def test_human_status_does_not_print_even_short_tokens(monkeypatch, capsys
         models_fetched_at=int(time.time() * 1000),
     )
     storage = Mock(load=Mock(return_value=tokens))
+    storage.vault_route_path = lambda provider: (
+        Path.home() / ".koder/tokens" / f".{provider}.vault.json"
+    )
     monkeypatch.setattr(commands, "get_token_storage", lambda: storage)
     monkeypatch.setattr(commands, "get_provider", Mock(side_effect=AssertionError("no network")))
 
@@ -70,6 +74,8 @@ async def test_auth_command_storage_keeps_event_loop_responsive(
     storage = Mock(
         load=wrap(lambda _provider: tokens),
         get_all_tokens=wrap(lambda: {"google": tokens}),
+        list_providers=wrap(lambda: ["google"]),
+        vault_route_path=lambda provider: Path.home() / ".koder/tokens" / f".{provider}.vault.json",
         save=wrap(lambda _tokens: None),
         delete=wrap(lambda _provider: True),
     )

@@ -96,6 +96,10 @@ class PermissionService:
     # "Yes, for this session" approvals (§13.2). Memory only: never merged into
     # ``rules`` (which ``add_rule`` saves), so they can never reach disk.
     session_rules: SessionRuleStore = field(default_factory=SessionRuleStore)
+    # A persistent SDK workspace already owns backend, path and network policy.
+    # Its virtual permission service evaluates user rules without re-entering
+    # the legacy command-scoped sandbox adapter's preflight.
+    _workspace_owned: bool = False
 
     def __post_init__(self) -> None:
         # Load rules from hierarchy if provided
@@ -185,7 +189,9 @@ class PermissionService:
           * ``run_shell`` / ``run_powershell`` / ``git_command`` — a clearly safe
             verb widens to ``<prefix>:*`` (``npm test`` -> ``npm test:*``), so
             ``npm test --watch`` reuses it. Destructive/privileged/chained
-            commands are NOT widened; they persist the exact command string.
+            single commands are NOT widened; they persist the exact command string.
+            Forms the evaluator cannot reuse (including chains, substitutions,
+            redirections and failed parsing) offer only one-time approval.
           * file tools — a per-directory rule (``/proj/src/``) is persisted so a
             sibling edit in the same directory is auto-allowed while a file in a
             different directory still prompts.
@@ -210,14 +216,23 @@ class PermissionService:
 
         rule_content: str | None = None
         if tool_name in {"run_shell", "run_powershell", "git_command"}:
+            # Offer persistence only when the same rule can pass the evaluator's
+            # parsing, substitution and redirection gates on a later request.
+            segments = self._shell_segment_targets(target)
+            if (
+                segments is None
+                or len(segments) != 1
+                or _contains_command_substitution(target)
+                or WRITE_REDIRECTION_PATTERN.search(target)
+            ):
+                return None
             # git_command's target is normalized to a leading "git " token by
             # _extract_rule_target, so the shell derivation sees a real command.
             rule_content = derive_shell_prefix_rule(target)
         elif tool_name in ({"read_file"} | FILE_WRITE_TOOLS):
             rule_content = derive_path_prefix_rule(target)
 
-        # Fall back to the exact target when no safe prefix could be derived, so
-        # the decision is still remembered (just not widened).
+        # Reusable targets without a safe prefix retain an exact rule.
         return rule_content or target
 
     def add_session_rule(
@@ -628,14 +643,16 @@ class PermissionService:
             if tool_name == "git_command":
                 classify_command = _normalize_git_command(command)
             current_cwd = get_execution_cwd()
-            state = resolve_sandbox_settings(current_cwd)
-            excluded_from_sandbox = is_excluded_command(classify_command, cwd=current_cwd)
+            state = None if self._workspace_owned else resolve_sandbox_settings(current_cwd)
+            excluded_from_sandbox = self._workspace_owned or is_excluded_command(
+                classify_command, cwd=current_cwd
+            )
             decision = (
                 classify_powershell_command(command)
                 if tool_name == "run_powershell"
                 else classify_shell_command(classify_command)
             )
-            if state.enabled and not excluded_from_sandbox:
+            if state is not None and state.enabled and not excluded_from_sandbox:
                 if tool_name == "run_powershell":
                     reason = (
                         "sandbox protection is unavailable for PowerShell; unsandboxed fallback "

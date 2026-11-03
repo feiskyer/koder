@@ -31,6 +31,12 @@ _TARGET_SPECS: dict[str, ToolTargetSpec] = {
     "notebook_edit": ToolTargetSpec("notebook_path"),
     "web_fetch": ToolTargetSpec("url"),
     "read_mcp_resource": ToolTargetSpec("uri"),
+    "sandbox_artifact_capture": ToolTargetSpec("id"),
+    "sandbox_artifact_save": ToolTargetSpec("id"),
+    "sandbox_artifact_reconcile": ToolTargetSpec("id"),
+    "sandbox_artifact_read_saved": ToolTargetSpec("id"),
+    "sandbox_artifact_transfer": ToolTargetSpec("id"),
+    "sandbox_artifact_receive": ToolTargetSpec("id"),
 }
 
 _PATH_TARGET_FIELDS = frozenset({"path", "file_path", "notebook_path"})

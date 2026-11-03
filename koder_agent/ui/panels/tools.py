@@ -49,6 +49,10 @@ VERBS = {
     "glob_search": "Searched",
     "grep_search": "Searched",
     "run_shell": "Ran",
+    "exec_command": "Ran",
+    "write_stdin": "Polled",
+    "apply_patch": "Patched",
+    "view_image": "Viewed",
     "run_powershell": "Ran",
     "git_command": "Ran",
     "web_search": "Searched web",
@@ -59,7 +63,9 @@ VERBS = {
     "todo_read": "Read plan",
 }
 READ_ONLY_TOOLS = frozenset({"read_file", "list_directory", "glob_search", "grep_search"})
-SHELL_TOOLS = frozenset({"run_shell", "run_powershell", "git_command"})
+SHELL_TOOLS = frozenset(
+    {"run_shell", "run_powershell", "git_command", "exec_command", "write_stdin"}
+)
 FILE_EDIT_TOOLS = frozenset({"write_file", "edit_file", "append_file", "notebook_edit"})
 TODO_TOOLS = frozenset({"todo_write", "todo_read"})
 
@@ -73,6 +79,7 @@ _STATUS_TOKENS = {
     "blocked": "warning",
     "awaiting approval": "warning",
     "awaiting_approval": "warning",
+    "rejected": "warning",
     "idle": "muted",
 }
 _STATUS_NOTES = {
@@ -81,6 +88,7 @@ _STATUS_NOTES = {
     "blocked": "Blocked",
     "awaiting approval": "Waiting for approval",
     "awaiting_approval": "Waiting for approval",
+    "rejected": "Rejected by user",
 }
 _CLIPPED_HINT = "… (ctrl+o)"
 _DETAIL_CLIPPED = "… shortened in this view"
@@ -364,7 +372,9 @@ def tool_target(name: str, inputs: Mapping | None, *, cwd: str | None = None) ->
             return f"{pattern} in {relative_path(where, cwd)}".strip()
         return pattern
     if name in SHELL_TOOLS:
-        command = _single_line(_string(inputs, "command", "args"))
+        if name == "write_stdin":
+            return f"session {inputs.get('session_id', '')}".rstrip()
+        command = _single_line(_string(inputs, "command", "cmd", "args"))
         if name == "git_command" and command and not command.startswith("git"):
             command = f"git {command}"
         return command
@@ -615,7 +625,17 @@ def render_tool(
     if elapsed:
         suffix_parts.append(("· " if suffix_parts else "· ") + elapsed)
     view.add_row(
-        _header(tool_verb(name), target, status, width, suffix=" ".join(suffix_parts).strip())
+        _header(
+            "Awaiting approval"
+            if status == "awaiting_approval"
+            else "Rejected"
+            if status == "rejected"
+            else tool_verb(name),
+            target,
+            status,
+            width,
+            suffix=" ".join(suffix_parts).strip(),
+        )
     )
     muted = _token("muted")
     if status == "failed":

@@ -62,13 +62,16 @@ class HarnessRuntime:
 
     async def run(self) -> int:
         from koder_agent.harness.channels.state import channel_state_scope
+        from koder_agent.harness.sandbox.control import SandboxControlRuntime
         from koder_agent.mcp.elicitation import elicitation_handler_scope
         from koder_agent.mcp.notifications import notification_handler_scope
 
+        self.sandbox_runtime = SandboxControlRuntime()
         with channel_state_scope(), notification_handler_scope(), elicitation_handler_scope():
             try:
                 return await self._run()
             finally:
+                await self.sandbox_runtime.aclose()
                 from koder_agent.mcp import drain_orphaned_mcp_owners
                 from koder_agent.mcp.reconnection import drain_orphaned_retirements
 
@@ -105,6 +108,10 @@ class HarnessRuntime:
             return 0
         if first_arg == "config":
             return await run_harness_session_flow(first_arg=first_arg, argv=argv)
+        if first_arg == "vault":
+            return await run_harness_session_flow(
+                first_arg=first_arg, argv=argv, sandbox_runtime=self.sandbox_runtime
+            )
 
         # Create permission hierarchy and AI classifier
         rule_hierarchy = _load_permission_hierarchy()
@@ -141,6 +148,7 @@ class HarnessRuntime:
                 first_arg=None,
                 argv=argv,
                 permission_service=permission_service,
+                sandbox_runtime=self.sandbox_runtime,
             )
 
         if mode in {"prompt", "subcommand", "auth_passthrough"}:
@@ -148,5 +156,6 @@ class HarnessRuntime:
                 first_arg=first_arg,
                 argv=argv,
                 permission_service=permission_service,
+                sandbox_runtime=self.sandbox_runtime,
             )
         return 0

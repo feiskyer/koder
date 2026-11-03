@@ -25,6 +25,1784 @@ from scripts.fake_openai_chat_server import (
 )
 
 
+def _copilot_request():
+    return {
+        "model": "gpt-4.1",
+        "stream": True,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "exec_command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"cmd": {"type": "string"}},
+                        "required": ["cmd"],
+                    },
+                },
+            }
+        ],
+        "messages": [{"role": "user", "content": "Read the artifact. KODER_COPILOT_FIRST"}],
+    }
+
+
+def test_copilot_peer_native_sdk_stream_usage_and_device_exchange(tmp_path, monkeypatch):
+    import ssl
+
+    import httpx
+
+    from koder_agent.auth import copilot_model, github_copilot
+
+    class Handler(_Handler):
+        scenario = "sandbox_copilot_tool"
+        log_file = tmp_path / "requests.jsonl"
+
+    home = tmp_path / "home"
+    home.mkdir()
+    with _ReusableHTTPServer(("127.0.0.1", 0), Handler) as server:
+        base = fixture._prepare_copilot_peer(server, home)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        monkeypatch.setenv("SSL_CERT_FILE", str(home / "copilot-tls/ca.pem"))
+        monkeypatch.setenv("GITHUB_COPILOT_DEVICE_CODE_URL", base + "/device")
+        monkeypatch.setenv("GITHUB_COPILOT_ACCESS_TOKEN_URL", base + "/access")
+
+        async def exercise():
+            body = _copilot_request()
+            transport = httpx.AsyncHTTPTransport(
+                verify=ssl.create_default_context(cafile=str(home / "copilot-tls/ca.pem"))
+            )
+            try:
+                stream = await copilot_model.chat_completion(
+                    "github_copilot/gpt-4.1",
+                    messages=body["messages"],
+                    tools=body["tools"],
+                    api_base=base,
+                    api_key=fixture._COPILOT_API_TOKENS[0],
+                    transport=transport,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
+                chunks = [chunk async for chunk in stream]
+                call = next(
+                    chunk.choices[0].delta.tool_calls[0]
+                    for chunk in chunks
+                    if chunk.choices and chunk.choices[0].delta.tool_calls
+                )
+                assert call.function.name == "exec_command"
+                assert json.loads(call.function.arguments) == {"cmd": "cat artifact.txt"}
+                usage = next(chunk.usage for chunk in chunks if getattr(chunk, "usage", None))
+                assert (usage.prompt_tokens, usage.completion_tokens) == (12, 3)
+            finally:
+                await transport.aclose()
+            credentials = await github_copilot.acquire_credentials(
+                10, on_device_code=lambda *_: None, exchange_url=base + "/token"
+            )
+            assert credentials.github_token == fixture._COPILOT_GITHUB_TOKENS[1]
+            assert credentials.api_key_info["endpoints"]["api"] == base
+
+        try:
+            asyncio.run(exercise())
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+    events = [json.loads(line) for line in Handler.log_file.read_text().splitlines()]
+    assert [event["marker"] for event in events] == [
+        "copilot-model",
+        "copilot-stream-complete",
+        "copilot-device",
+        "copilot-access",
+        "copilot-token",
+    ]
+    assert events[0]["host_credential_matched"]
+    protected = (home / ".koder/vault/v1/vault.enc").read_bytes() + Handler.log_file.read_bytes()
+    assert not any(
+        token.encode() in protected
+        for token in (*fixture._COPILOT_GITHUB_TOKENS, *fixture._COPILOT_API_TOKENS)
+    )
+
+
+@pytest.mark.parametrize("change", [None, "command", "missing_call", "exit", "output"])
+def test_copilot_fixture_requires_correlated_workspace_result(change):
+    body = _copilot_request()
+    stage, call = _Handler._copilot_plan(body)
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": json.dumps(
+                {
+                    "exit_code": 1 if change == "exit" else 0,
+                    "output": "forged" if change == "output" else "copilot-workspace-proof",
+                }
+            ),
+        },
+    ]
+    if change == "command":
+        call["function"]["arguments"] = '{"cmd":"echo copilot-workspace-proof"}'
+    elif change == "missing_call":
+        del body["messages"][1]
+    if change is None:
+        assert _Handler._copilot_plan(body) == (stage, "Copilot first workspace verified")
+    else:
+        with pytest.raises(ValueError):
+            _Handler._copilot_plan(body)
+
+
+def _sigv4_provider_body(stage="proxy_get"):
+    import hashlib
+
+    entry, kind = stage.split("_")
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_SIGV4_" + stage.upper()}],
+    }
+    handler = object.__new__(_Handler)
+    handler.scenario = "sandbox_sigv4_tool"
+    (call,) = handler._tool_call_payloads(body)
+    value = {
+        "client": "curl",
+        "uid": 1000,
+        "entry": entry,
+        "kind": kind,
+        "method": kind.upper(),
+        "path": "/bucket/a//object%20name+part?q=space%20value&repeat=z&repeat=a&literal=%2B&blank=&plus=a+b&case="
+        + entry
+        + "-"
+        + kind,
+        "body_sha256": hashlib.sha256(
+            b"synthetic-s3-object\x00payload\xff\n" if kind == "put" else b""
+        ).hexdigest(),
+        "http_status": 200,
+        "http_version": "1.1",
+        "http_connect": 200 if entry == "proxy" else 0,
+        "curl_exit_code": 0,
+        "response": "sigv4-accepted",
+        "stderr": "",
+        "first_received": False,
+        "aws_environment_absent": True,
+        "authentication_input": "stdin config from runtime "
+        + ("HTTPS_PROXY" if entry == "proxy" else "KODER_GATEWAY_ROUTES"),
+        "proxy_bypassed": entry == "gateway",
+        "ca_from": "SSL_CERT_FILE",
+        "outer_ca": ".curlrc proxy-cacert" if entry == "proxy" else "SSL_CERT_FILE",
+        "curl_version": "curl 8.14.1 synthetic-test-result",
+        "curl_argv": [
+            "curl",
+            "--http1.1",
+            "--path-as-is",
+            "--cacert",
+            "/owned/ca.pem",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "5",
+            "--write-out",
+            "\n%{http_code}|%{http_version}|%{http_connect}",
+            "--config",
+            "-",
+        ],
+    }
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": ""},
+    ]
+    return body, value
+
+
+def _sigv4_provider_result(body, value, *, exit_code=0):
+    body["messages"][-1]["content"] = json.dumps(
+        {"exit_code": exit_code, "output": json.dumps(value)}
+    )
+    return _Handler._network_client_plan(body, kind="sigv4")
+
+
+@pytest.mark.parametrize("stage", ["proxy_get", "gateway_put"])
+def test_sigv4_provider_accepts_exact_client_request_and_http_result(stage):
+    body, value = _sigv4_provider_body(stage)
+    entry, kind = stage.split("_")
+    assert json.loads(body["messages"][1]["tool_calls"][0]["function"]["arguments"]) == {
+        "cmd": f"python3 sigv4_client.py {entry} {kind}"
+    }
+    assert _sigv4_provider_result(body, value) == f"SigV4 {entry} {kind.upper()} response verified"
+
+
+@pytest.mark.parametrize(
+    "key,replacement",
+    [
+        ("http_status", 403),
+        ("response", "ready"),
+        ("body_sha256", "0" * 64),
+    ],
+)
+def test_sigv4_provider_rejects_denied_response_and_changed_body(key, replacement):
+    body, value = _sigv4_provider_body()
+    value[key] = replacement
+    with pytest.raises(ValueError):
+        _sigv4_provider_result(body, value)
+
+
+@pytest.mark.parametrize("change", ["command", "duplicate", "exit"])
+def test_sigv4_provider_rejects_replaced_or_failed_execution(change):
+    body, value = _sigv4_provider_body("gateway_put")
+    if change == "command":
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+            {"cmd": "echo sigv4-accepted"}
+        )
+    elif change == "duplicate":
+        body["messages"].insert(2, copy.deepcopy(body["messages"][1]))
+    with pytest.raises(ValueError):
+        _sigv4_provider_result(body, value, exit_code=1 if change == "exit" else 0)
+
+
+def test_sigv4_provider_follows_get_with_a_new_put_call():
+    body, value = _sigv4_provider_body()
+    _sigv4_provider_result(body, value)
+    body["messages"].append({"role": "user", "content": "KODER_SIGV4_GATEWAY_PUT"})
+    (call,) = _Handler._network_client_plan(body, kind="sigv4")
+    assert call["id"] == "call_sigv4_gateway_put"
+
+
+def _npm_provider_body(phase="installed"):
+    registry = "https://localhost:12345/"
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_NPM_" + phase.upper()}],
+    }
+    handler = object.__new__(_Handler)
+    handler.scenario = "sandbox_npm_tool"
+    (call,) = handler._tool_call_payloads(body)
+    value = {
+        "work": "npm-workspace-preserved",
+        "require": {
+            "argv": ["node", "-e", 'process.stdout.write(require("@koder-test/probe"))'],
+            "exit_code": 0 if phase == "installed" else 1,
+            "stdout": "installed-through-koder-proxy" if phase == "installed" else "",
+            "stderr": "" if phase == "installed" else "MODULE_NOT_FOUND",
+        },
+        "install_receipt_present": phase == "installed",
+        "package_lock_present": phase == "installed",
+        "install": {
+            "kind": "install",
+            "exit_code": 0,
+            "fresh_cache": True,
+            "argv": [
+                "/opt/node/bin/npm",
+                "install",
+                "@koder-test/probe@1.0.0",
+                "--registry=" + registry,
+            ],
+            "node_version": "v24.22.1",
+            "npm_version": "11.19.1",
+            "npm_config": {"npm_config_strict_ssl": "true"},
+            "ca_source": "DockerBackendControl.client_environment.NODE_EXTRA_CA_CERTS",
+            "runtime_ca_sha256": "a" * 64,
+            "stderr": "\n".join(
+                "npm http fetch GET 200 " + registry.rstrip("/") + path
+                for path in ("/@koder-test%2fprobe", "/@koder-test/probe/-/probe-1.0.0.tgz")
+            ),
+        },
+        "run_request": {
+            "kind": "run",
+            "exit_code": 1,
+            "fresh_cache": True,
+            "stderr": "npm error code E403",
+            "argv": [
+                "/opt/node/bin/npm",
+                "view",
+                "@koder-test/probe@1.0.0",
+                "version",
+                "--registry=" + registry,
+            ],
+        },
+    }
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": ""},
+    ]
+    return body, value
+
+
+def _npm_provider_result(body, value):
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 0, "output": json.dumps(value)})
+    return _Handler._network_client_plan(body, kind="npm")
+
+
+@pytest.mark.parametrize("phase", ["prepare", "installed"])
+def test_npm_provider_accepts_correlated_real_client_evidence(phase):
+    body, value = _npm_provider_body(phase)
+    result = _npm_provider_result(body, value)
+    assert (
+        "package is not installed" in result
+        if phase == "prepare"
+        else "npm install and require verified" in result
+    )
+
+
+@pytest.mark.parametrize(
+    "section,key,replacement",
+    [
+        ("install", "exit_code", 1),
+        ("install", "node_version", "v22.0.0"),
+        ("install", "npm_version", "10.0.0"),
+        ("install", "fresh_cache", False),
+        ("install", "stderr", "npm ready"),
+        ("install", "ca_source", "fixture CA"),
+        ("install", "npm_config", {"npm_config_strict_ssl": "false"}),
+        ("require", "exit_code", 1),
+        ("require", "stdout", "ready"),
+        ("require", "argv", ["echo", "installed-through-koder-proxy"]),
+        ("run_request", "exit_code", 0),
+        ("run_request", "fresh_cache", False),
+        ("run_request", "stderr", "unrelated failure"),
+    ],
+)
+def test_npm_provider_rejects_unobserved_install_require_and_denial(section, key, replacement):
+    body, value = _npm_provider_body()
+    value[section][key] = replacement
+    with pytest.raises(ValueError):
+        _npm_provider_result(body, value)
+
+
+@pytest.mark.parametrize("change", ["call", "duplicate", "work", "initial_install"])
+def test_npm_provider_rejects_replaced_call_or_workspace_evidence(change):
+    body, value = _npm_provider_body("prepare" if change == "initial_install" else "installed")
+    if change == "call":
+        body["messages"][1]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+            {"cmd": "echo ready"}
+        )
+    elif change == "duplicate":
+        body["messages"].insert(2, copy.deepcopy(body["messages"][1]))
+    elif change == "work":
+        value["work"] = "newer-host-kept"
+    else:
+        value["install_receipt_present"] = True
+    with pytest.raises(ValueError):
+        _npm_provider_result(body, value)
+
+
+def test_npm_provider_registry_and_generated_scripts(monkeypatch):
+    import base64
+    import hashlib
+    import io
+    import tarfile
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import docker_npm_checks as npm
+
+    responses = npm.registry_responses("https://localhost:12345/")
+    assert set(responses) == {npm.METADATA_PATH, npm.TARBALL_PATH}
+    metadata = json.loads(responses[npm.METADATA_PATH][1])
+    dist = metadata["versions"][npm.PACKAGE_VERSION]["dist"]
+    tarball = responses[npm.TARBALL_PATH][1]
+    assert tarball == npm.package_tarball()[1]
+    assert (
+        dist["integrity"] == "sha512-" + base64.b64encode(hashlib.sha512(tarball).digest()).decode()
+    )
+    assert dist["tarball"] == "https://localhost:12345" + npm.TARBALL_PATH
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as archive:
+        assert npm.EXPORT_VALUE.encode() in archive.extractfile("package/index.js").read()
+    manifest = json.loads((root / "tests/e2e/tui_feature_scenarios.json").read_text())
+    scenario = manifest["features"]["sandbox-npm"]
+    for entry in scenario["prelaunch_files"]:
+        if entry["path"].endswith(".py"):
+            compile(entry["content"], entry["path"], "exec")
+        if entry["path"] == "$REPO/npm_client.py":
+            assert entry["content"] == npm.CLIENT
+
+
+@pytest.mark.parametrize(
+    "status,response,exit_code,accepted",
+    [
+        (200, "gateway-tui-response", 0, True),
+        (403, "gateway-tui-response", 0, False),
+        (200, "different response", 0, False),
+        (200, "gateway-tui-response", 1, False),
+    ],
+)
+@pytest.mark.parametrize("kind", ["gateway", "connect"])
+def test_network_provider_requires_observed_success(status, response, exit_code, accepted, kind):
+    response = response.replace("gateway", kind)
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": f"KODER_{kind.upper()}_REQUEST"}],
+    }
+    (call,) = _Handler._network_client_plan(body, kind=kind)
+    assert json.loads(call["function"]["arguments"]) == {"cmd": f"python3 {kind}_client.py"}
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": json.dumps(
+                {"exit_code": exit_code, "output": json.dumps({"status": status, "body": response})}
+            ),
+        },
+    ]
+    if accepted:
+        assert (
+            _Handler._network_client_plan(body, kind=kind) == f"{kind} workspace response verified"
+        )
+    else:
+        with pytest.raises(ValueError, match="different HTTP response"):
+            _Handler._network_client_plan(body, kind=kind)
+
+
+@pytest.mark.parametrize("version", ["1.1", "2"])
+@pytest.mark.parametrize("kind", ["http2", "gateway_h2"])
+def test_http2_provider_requires_negotiated_protocol(version, kind):
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": f"KODER_{kind.upper()}_REQUEST"}],
+    }
+    (call,) = _Handler._network_client_plan(body, kind=kind)
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": json.dumps(
+                {
+                    "exit_code": 0,
+                    "output": json.dumps(
+                        {
+                            "status": 200,
+                            "body": f"{kind}-tui-response",
+                            "version": version,
+                        }
+                    ),
+                }
+            ),
+        },
+    ]
+    if version == "2":
+        assert (
+            _Handler._network_client_plan(body, kind=kind) == f"{kind} workspace response verified"
+        )
+    else:
+        with pytest.raises(ValueError, match="different HTTP response"):
+            _Handler._network_client_plan(body, kind=kind)
+
+
+@pytest.mark.parametrize("proxy_used", [0, 1])
+def test_h2_connect_provider_requires_proxy_handshake(proxy_used):
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_H2_CONNECT_REQUEST"}],
+    }
+    (call,) = _Handler._network_client_plan(body, kind="h2_connect")
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": json.dumps(
+                {
+                    "exit_code": 0,
+                    "output": json.dumps(
+                        {
+                            "status": 200,
+                            "body": "h2_connect-tui-response",
+                            "version": "2",
+                            "connect_status": 0,
+                            "proxy_used": proxy_used,
+                        }
+                    ),
+                }
+            ),
+        },
+    ]
+    if proxy_used == 1:
+        assert (
+            _Handler._network_client_plan(body, kind="h2_connect")
+            == "h2_connect workspace response verified"
+        )
+    else:
+        with pytest.raises(ValueError, match="different HTTP response"):
+            _Handler._network_client_plan(body, kind="h2_connect")
+
+
+@pytest.mark.parametrize("promoted", [False, True])
+def test_trailer_provider_requires_independent_verified_fields(promoted):
+    import base64
+    import hashlib
+
+    def digest(value):
+        return (
+            "sha-256=:" + base64.b64encode(hashlib.sha256(value.encode()).digest()).decode() + ":"
+        )
+
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_TRAILERS_REQUEST"}],
+    }
+    (call,) = _Handler._network_client_plan(body, kind="trailers")
+    trailer = ("content-digest", digest("trailers-tui-response"))
+    output = {
+        "client": "python-h2",
+        "exit_code": 0,
+        "http_status": 200,
+        "http_version": "2",
+        "response": "trailers-tui-response",
+        "body": "",
+        "proxy_bypassed": False,
+        "request_trailers": [("content-digest", digest(""))],
+        "response_trailers": [trailer],
+        "response_headers": [trailer] if promoted else [],
+    }
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": json.dumps({"exit_code": 0, "output": json.dumps(output)}),
+        },
+    ]
+    if promoted:
+        with pytest.raises(ValueError, match="independent digests"):
+            _Handler._network_client_plan(body, kind="trailers")
+    else:
+        assert (
+            _Handler._network_client_plan(body, kind="trailers")
+            == "trailers workspace response verified"
+        )
+
+
+def test_gateway_provider_requires_exact_correlated_invocation():
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_GATEWAY_REQUEST"}],
+    }
+    (call,) = _Handler._network_client_plan(body)
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {
+            "role": "tool",
+            "tool_call_id": "unrelated-request",
+            "content": json.dumps(
+                {
+                    "exit_code": 0,
+                    "output": json.dumps({"status": 200, "body": "gateway-tui-response"}),
+                }
+            ),
+        },
+    ]
+    with pytest.raises(ValueError, match="request/result pair"):
+        _Handler._network_client_plan(body)
+    body["messages"][-1]["tool_call_id"] = call["id"]
+    call["function"]["arguments"] = json.dumps({"cmd": "printf gateway-tui-response"})
+    with pytest.raises(ValueError, match="arguments do not match"):
+        _Handler._network_client_plan(body)
+
+
+def websocket_exchange():
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_WEBSOCKET_REQUEST"}],
+    }
+    handler = object.__new__(_Handler)
+    handler.scenario = "sandbox_websocket_tool"
+    (call,) = handler._tool_call_payloads(body)
+    assert json.loads(call["function"]["arguments"]) == {
+        "cmd": "python3 websocket_client.py normal"
+    }
+    output = {
+        "client": "websockets.asyncio.client.connect",
+        "kind": "normal",
+        "path": "/allowed/websocket?case=normal",
+        "exit_code": 0,
+        "http_status": 101,
+        "inner_alpn": "http/1.1",
+        "messages": [
+            {"type": "text", "data": "websocket text 你好"},
+            {"type": "binary", "base64": "AAF3ZWJzb2NrZXT/"},
+            {"type": "text", "data": "fragment-with-ping"},
+        ],
+        "fragment_ping_pong": True,
+        "fragment_count": 3,
+        "closed": True,
+        "close_code": 1000,
+        "proxy_bypassed": False,
+        "connection_attempts": 1,
+        "automatic_reconnect": False,
+    }
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": ""},
+    ]
+    return body, call, output
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"http_status": 200},
+        {"messages": [{"type": "text", "data": "success"}]},
+        {"fragment_ping_pong": False},
+        {"closed": False},
+        {"close_code": 1006},
+        {"inner_alpn": "h2"},
+    ],
+)
+def test_websocket_provider_requires_observed_handshake_messages_and_close(change):
+    body, _, output = websocket_exchange()
+    output.update(change)
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 0, "output": json.dumps(output)})
+    if change:
+        with pytest.raises(ValueError, match="observed handshake, frames and close"):
+            _Handler._network_client_plan(body, kind="websocket")
+    else:
+        assert (
+            _Handler._network_client_plan(body, kind="websocket")
+            == "WebSocket workspace messages and close verified"
+        )
+
+
+def test_websocket_provider_requires_the_correlated_native_client_command():
+    body, call, output = websocket_exchange()
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 0, "output": json.dumps(output)})
+    body["messages"][-1]["tool_call_id"] = "unrelated-request"
+    with pytest.raises(ValueError, match="request/result pair"):
+        _Handler._network_client_plan(body, kind="websocket")
+    body["messages"][-1]["tool_call_id"] = call["id"]
+    call["function"]["arguments"] = json.dumps({"cmd": "printf success"})
+    with pytest.raises(ValueError, match="arguments do not match"):
+        _Handler._network_client_plan(body, kind="websocket")
+
+
+def websocket_entries_exchange():
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_WEBSOCKET_ENTRIES_REQUEST"}],
+    }
+    handler = object.__new__(_Handler)
+    handler.scenario = "sandbox_websocket_entries_tool"
+    (call,) = handler._tool_call_payloads(body)
+    assert json.loads(call["function"]["arguments"]) == {
+        "cmd": "python3 websocket_entries_client.py all"
+    }
+    entries = []
+    for name in ("gateway-h1", "gateway-h2", "inner-h2", "outer-h2-inner-h2"):
+        h1 = name == "gateway-h1"
+        entries.append(
+            {
+                "entry": name,
+                "kind": "normal",
+                "http_status": 101 if h1 else 200,
+                "alpn": "http/1.1" if h1 else "h2",
+                "messages": [
+                    {"type": "text", "data": "websocket text 你好"},
+                    {"type": "binary", "base64": "AAF3ZWJzb2NrZXT/"},
+                    {"type": "text", "data": "fragment-with-ping"},
+                ],
+                "fragment_ping_pong": True,
+                "closed": True,
+                "close_code": 1000,
+                "connection_attempts": 1,
+                "automatic_reconnect": False,
+                "response_headers": [[":status", "200"]] if not h1 else [],
+                "settings_received": [0, 1],
+                "enable_connect_observed_before_request": True,
+                "sent_masked_frames": 8,
+                "end_stream_sent_after_close": True,
+                "end_stream_received": True,
+                "stream_reset": None,
+                "http_connect": 200,
+                "outer_alpn": "http/1.1" if name == "inner-h2" else "h2",
+                "outer_connect_header_names": [":method", ":authority", "proxy-authorization"],
+                "outer_end_stream_sent": True,
+            }
+        )
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": ""},
+    ]
+    return body, call, entries
+
+
+@pytest.mark.parametrize(
+    "index,change",
+    [
+        (0, {}),
+        (0, {"http_status": 200}),
+        (1, {"settings_received": [0]}),
+        (2, {"messages": []}),
+        (3, {"outer_alpn": "http/1.1"}),
+        (1, {"close_code": 1006}),
+    ],
+)
+def test_websocket_entries_provider_requires_each_real_protocol_and_result(index, change):
+    body, _, entries = websocket_entries_exchange()
+    entries[index].update(change)
+    body["messages"][-1]["content"] = json.dumps(
+        {"exit_code": 0, "output": json.dumps({"results": entries})}
+    )
+    if change:
+        with pytest.raises(ValueError, match="observed protocol, messages or close"):
+            _Handler._network_client_plan(body, kind="websocket_entries")
+    else:
+        assert (
+            _Handler._network_client_plan(body, kind="websocket_entries")
+            == "Four WebSocket entry messages and close verified"
+        )
+
+
+def test_websocket_entries_provider_rejects_missing_entry_or_replaced_command():
+    body, call, entries = websocket_entries_exchange()
+    body["messages"][-1]["content"] = json.dumps(
+        {"exit_code": 0, "output": json.dumps({"results": entries[:-1]})}
+    )
+    with pytest.raises(ValueError, match="all four correlated results"):
+        _Handler._network_client_plan(body, kind="websocket_entries")
+    body["messages"][-1]["content"] = json.dumps(
+        {"exit_code": 0, "output": json.dumps({"results": entries})}
+    )
+    body["messages"][-1]["tool_call_id"] = "unrelated-request"
+    with pytest.raises(ValueError, match="request/result pair"):
+        _Handler._network_client_plan(body, kind="websocket_entries")
+    body["messages"][-1]["tool_call_id"] = call["id"]
+    call["function"]["arguments"] = json.dumps({"cmd": "printf success"})
+    with pytest.raises(ValueError, match="arguments do not match"):
+        _Handler._network_client_plan(body, kind="websocket_entries")
+
+
+def websocket_plain_exchange():
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_WEBSOCKET_PLAIN_REQUEST"}],
+    }
+    handler = object.__new__(_Handler)
+    handler.scenario = "sandbox_websocket_plain_tool"
+    (call,) = handler._tool_call_payloads(body)
+    assert json.loads(call["function"]["arguments"]) == {
+        "cmd": "python3 websocket_plain_client.py all"
+    }
+    entries = [
+        {
+            "entry": name,
+            "kind": "normal",
+            "http_status": 101,
+            "control_tls_version": "TLSv1.3",
+            "origin_scheme": "http",
+            "messages": [
+                {"type": "text", "data": "websocket text 你好"},
+                {"type": "binary", "base64": "AAF3ZWJzb2NrZXT/"},
+                {"type": "text", "data": "fragment-with-ping"},
+            ],
+            "fragment_ping_pong": True,
+            "closed": True,
+            "close_code": 1000,
+            "connection_attempts": 1,
+            "automatic_reconnect": False,
+        }
+        for name in ("proxy-connect", "gateway", "absolute")
+    ]
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": ""},
+    ]
+    return body, call, entries
+
+
+@pytest.mark.parametrize(
+    "index,change",
+    [
+        (0, {}),
+        (0, {"control_tls_version": None}),
+        (1, {"origin_scheme": "https"}),
+        (2, {"http_status": 200}),
+        (0, {"messages": []}),
+        (1, {"closed": False}),
+        (2, {"connection_attempts": 2}),
+    ],
+)
+def test_websocket_plain_provider_distinguishes_tls_control_from_plain_origin(index, change):
+    body, _, entries = websocket_plain_exchange()
+    entries[index].update(change)
+    body["messages"][-1]["content"] = json.dumps(
+        {"exit_code": 0, "output": json.dumps({"results": entries})}
+    )
+    if change:
+        with pytest.raises(ValueError, match="observed TLS control, messages or close"):
+            _Handler._network_client_plan(body, kind="websocket_plain")
+    else:
+        assert (
+            _Handler._network_client_plan(body, kind="websocket_plain")
+            == "Three plain WebSocket entries verified"
+        )
+
+
+def test_websocket_plain_provider_requires_all_results_and_exact_call():
+    body, call, entries = websocket_plain_exchange()
+    body["messages"][-1]["content"] = json.dumps(
+        {"exit_code": 0, "output": json.dumps({"results": entries[:-1]})}
+    )
+    with pytest.raises(ValueError, match="all three correlated entries"):
+        _Handler._network_client_plan(body, kind="websocket_plain")
+    body["messages"][-1]["content"] = json.dumps(
+        {"exit_code": 0, "output": json.dumps({"results": entries})}
+    )
+    body["messages"][-1]["tool_call_id"] = "other-call"
+    with pytest.raises(ValueError, match="request/result pair"):
+        _Handler._network_client_plan(body, kind="websocket_plain")
+    body["messages"][-1]["tool_call_id"] = call["id"]
+    call["function"]["arguments"] = json.dumps({"cmd": "printf success"})
+    with pytest.raises(ValueError, match="arguments do not match"):
+        _Handler._network_client_plan(body, kind="websocket_plain")
+
+
+def test_websocket_phase_provider_correlates_stages_without_replaying_a_pending_call():
+    body = {"tools": [{"type": "function", "function": {"name": "exec_command"}}], "messages": []}
+    handler = object.__new__(_Handler)
+    handler.scenario = "sandbox_websocket_phase_tool"
+    for stage in ("initial", "maintained", "restored"):
+        body["messages"].append(
+            {"role": "user", "content": "KODER_WEBSOCKET_PHASE_" + stage.upper()}
+        )
+        (call,) = handler._tool_call_payloads(body)
+        assert json.loads(call["function"]["arguments"]) == {
+            "cmd": "python3 websocket_phase_client.py " + stage
+        }
+        body["messages"].append({"role": "assistant", "tool_calls": [call]})
+        with pytest.raises(ValueError, match="request/result pair"):
+            _Handler._network_client_plan(body, kind="websocket_phase")
+        _, _, entries = websocket_entries_exchange()
+        output = {
+            "stage": stage,
+            "setup_count": 1 if stage == "initial" else 2,
+            "work": "workspace change",
+            "results": entries,
+        }
+        body["messages"].append(
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps({"exit_code": 0, "output": json.dumps(output)}),
+            }
+        )
+        assert (
+            _Handler._network_client_plan(body, kind="websocket_phase")
+            == "WebSocket " + stage + " workspace verified"
+        )
+
+
+def websocket_phase_exchange():
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_WEBSOCKET_PHASE_RESTORED"}],
+    }
+    (call,) = _Handler._network_client_plan(body, kind="websocket_phase")
+    _, _, entries = websocket_entries_exchange()
+    output = {"stage": "restored", "setup_count": 2, "work": "workspace change", "results": entries}
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": ""},
+    ]
+    return body, call, output
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"stage": "initial"}, {"setup_count": 1}, {"setup_count": 3}, {"work": "host replacement"}],
+)
+def test_websocket_phase_provider_rejects_replay_or_overwritten_work(change):
+    body, _, output = websocket_phase_exchange()
+    output.update(change)
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 0, "output": json.dumps(output)})
+    with pytest.raises(ValueError, match="preserve stage, setup count or work"):
+        _Handler._network_client_plan(body, kind="websocket_phase")
+
+
+@pytest.mark.parametrize(
+    "index,change",
+    [
+        (0, {"http_status": 200}),
+        (1, {"settings_received": [0]}),
+        (2, {"messages": [{"type": "text", "data": "success"}]}),
+        (3, {"closed": False}),
+        (3, {"outer_alpn": "http/1.1"}),
+        (1, {"close_code": 1006}),
+    ],
+)
+def test_websocket_phase_provider_requires_each_observed_entry(index, change):
+    body, _, output = websocket_phase_exchange()
+    output["results"][index].update(change)
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 0, "output": json.dumps(output)})
+    with pytest.raises(ValueError, match="observed protocol, messages or close"):
+        _Handler._network_client_plan(body, kind="websocket_phase")
+
+
+def test_websocket_phase_provider_requires_complete_results_and_exact_call():
+    body, call, output = websocket_phase_exchange()
+    output["results"].pop()
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 0, "output": json.dumps(output)})
+    with pytest.raises(ValueError, match="all four correlated results"):
+        _Handler._network_client_plan(body, kind="websocket_phase")
+    _, _, output["results"] = websocket_entries_exchange()
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 1, "output": json.dumps(output)})
+    with pytest.raises(ValueError, match="all four correlated results"):
+        _Handler._network_client_plan(body, kind="websocket_phase")
+    body["messages"][-1]["content"] = json.dumps({"exit_code": 0, "output": json.dumps(output)})
+    body["messages"][-1]["tool_call_id"] = "unrelated-request"
+    with pytest.raises(ValueError, match="request/result pair"):
+        _Handler._network_client_plan(body, kind="websocket_phase")
+    body["messages"][-1]["tool_call_id"] = call["id"]
+    call["function"]["arguments"] = json.dumps({"cmd": "printf success"})
+    with pytest.raises(ValueError, match="arguments do not match"):
+        _Handler._network_client_plan(body, kind="websocket_phase")
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_websocket_phase_setup_counts_only_a_verified_exchange(tmp_path, monkeypatch, valid):
+    import subprocess
+
+    scenario = json.loads(
+        (Path(__file__).parents[1] / "e2e/tui_feature_scenarios.json").read_text()
+    )["features"]["sandbox-websocket-phase"]
+    source = next(
+        item["content"]
+        for item in scenario["prelaunch_files"]
+        if item["path"] == "$REPO/websocket_phase_setup.py"
+    )
+    _, _, entries = websocket_entries_exchange()
+    value = entries[1]
+    if not valid:
+        value["messages"] = [{"type": "text", "data": "success"}]
+
+    def request(arguments, **kwargs):
+        assert arguments[1:] == [
+            "websocket_entries_client.py",
+            "gateway-h2",
+            "normal",
+            "/setup/items",
+        ]
+        return json.dumps(value)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", request)
+    if valid:
+        exec(compile(source, "websocket_phase_setup.py", "exec"), {})
+        assert (tmp_path / "websocket-setup-count.txt").read_text() == "setup\n"
+    else:
+        with pytest.raises(AssertionError):
+            exec(compile(source, "websocket_phase_setup.py", "exec"), {})
+        assert not (tmp_path / "websocket-setup-count.txt").exists()
+
+
+def test_http2_phase_provider_correlates_each_stage_without_replaying_a_pending_call():
+    body = {"tools": [{"type": "function", "function": {"name": "exec_command"}}], "messages": []}
+    for stage in ("initial", "maintained", "restored"):
+        body["messages"].append({"role": "user", "content": "KODER_HTTP2_PHASE_" + stage.upper()})
+        (call,) = _Handler._network_client_plan(body, kind="http2_phase")
+        assert json.loads(call["function"]["arguments"]) == {
+            "cmd": "python3 http2_phase_client.py " + stage
+        }
+        body["messages"].append({"role": "assistant", "tool_calls": [call]})
+        with pytest.raises(ValueError):
+            _Handler._network_client_plan(body, kind="http2_phase")
+        result = {
+            "stage": stage,
+            "setup_count": 1 if stage == "initial" else 2,
+            "work": "workspace change",
+            "http_status": 200,
+            "http_version": "2",
+            "response": "http2-phase-response",
+            "trailers_verified": True,
+        }
+        body["messages"].append(
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps({"exit_code": 0, "output": json.dumps(result)}),
+            }
+        )
+        assert (
+            _Handler._network_client_plan(body, kind="http2_phase")
+            == "HTTP2 " + stage + " workspace verified"
+        )
+
+
+@pytest.mark.parametrize("change", [{"setup_count": 1}, {"work": "host replacement"}])
+def test_http2_phase_provider_rejects_restore_replay_or_overwritten_work(change):
+    body = {
+        "tools": [{"type": "function", "function": {"name": "exec_command"}}],
+        "messages": [{"role": "user", "content": "KODER_HTTP2_PHASE_RESTORED"}],
+    }
+    (call,) = _Handler._network_client_plan(body, kind="http2_phase")
+    result = {
+        "stage": "restored",
+        "setup_count": 2,
+        "work": "workspace change",
+        "http_status": 200,
+        "http_version": "2",
+        "response": "http2-phase-response",
+        "trailers_verified": True,
+        **change,
+    }
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": json.dumps({"exit_code": 0, "output": json.dumps(result)}),
+        },
+    ]
+    with pytest.raises(ValueError, match="preserve"):
+        _Handler._network_client_plan(body, kind="http2_phase")
+
+
+@pytest.mark.parametrize(
+    "phase,participant,path,text",
+    [
+        ("source", "source", "source.txt", "saved-catalog-output"),
+        ("target", "target", "keep.txt", "target original"),
+        (
+            "received",
+            "target",
+            "inputs/artifacts/dddddddddddddddddddddddddddddddd/payload",
+            "saved-catalog-output",
+        ),
+    ],
+)
+@pytest.mark.parametrize("responses", [False, True])
+def test_catalog_transfer_provider_requires_correlated_read_bytes(
+    phase, participant, path, text, responses
+):
+    body = {
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        "messages": [
+            {"role": "system", "content": f"CATALOG_TRANSFER_{participant.upper()}"},
+            {"role": "user", "content": f"Read {path}. KODER_CATALOG_{phase.upper()}"},
+        ],
+    }
+    (call,) = _Handler._catalog_transfer_plan(body)
+    assert call["id"] == f"call_catalog_{phase}_read"
+    assert json.loads(call["function"]["arguments"]) == {
+        "path": path,
+        "offset": None,
+        "limit": None,
+    }
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": f"     1|{text}"},
+    ]
+    if responses:
+        body = _Handler._command_chat_body(
+            {
+                "tools": body["tools"],
+                "input": body["messages"][:2]
+                + [
+                    {
+                        "type": "function_call",
+                        "call_id": call["id"],
+                        "name": "read_file",
+                        "arguments": call["function"]["arguments"],
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": call["id"],
+                        "output": [{"type": "input_text", "text": f"     1|{text}"}],
+                    },
+                ],
+            }
+        )
+    assert _Handler._catalog_transfer_plan(body) == f"catalog {phase} verified"
+    body["messages"][-1]["content"] = "     1|incorrect workspace bytes"
+    with pytest.raises(ValueError, match="result differs"):
+        _Handler._catalog_transfer_plan(body)
+    body["messages"][-1]["content"] = f"     1|{text}"
+    body["messages"][-2]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        {"path": "wrong-source.txt", "offset": None, "limit": None}
+    )
+    with pytest.raises(ValueError, match="arguments do not match"):
+        _Handler._catalog_transfer_plan(body)
+
+
+@pytest.mark.parametrize(
+    "phase,child", [("source", "source"), ("target", "target"), ("received", "target")]
+)
+def test_catalog_transfer_provider_routes_only_requested_child(phase, child):
+    body = {
+        "tools": [
+            {"type": "function", "function": {"name": "open_source"}},
+            {"type": "function", "function": {"name": "open_target"}},
+        ],
+        "messages": [
+            {"role": "system", "content": "CATALOG_TRANSFER_ENTRY"},
+            {"role": "user", "content": f"KODER_CATALOG_{phase.upper()}"},
+        ],
+    }
+    (call,) = _Handler._catalog_transfer_plan(body)
+    assert call["function"]["name"] == f"open_{child}"
+    body["messages"] += [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": f"catalog {phase} verified"},
+    ]
+    assert _Handler._catalog_transfer_plan(body) == f"catalog {phase} verified"
+    body["messages"][-1]["tool_call_id"] = "unrelated_delegation"
+    with pytest.raises(ValueError, match="request/result pair"):
+        _Handler._catalog_transfer_plan(body)
+    body["messages"] = body["messages"][:2]
+    body["messages"][0]["content"] = (
+        "CATALOG_TRANSFER_TARGET" if child == "source" else "CATALOG_TRANSFER_SOURCE"
+    )
+    with pytest.raises(ValueError, match="wrong native participant"):
+        _Handler._catalog_transfer_plan(body)
+
+
+@pytest.mark.parametrize(
+    "output",
+    ["result", [{"type": "input_text", "text": "res"}, {"type": "input_text", "text": "ult"}]],
+)
+def test_responses_command_projection_preserves_text_tool_results(output):
+    expected = _Handler._function_tool_call("call_text", "echo", {"value": "hello"})
+    body = {
+        "input": [
+            {
+                "type": "function_call",
+                "call_id": "call_text",
+                "name": "echo",
+                "arguments": expected["function"]["arguments"],
+            },
+            {"type": "function_call_output", "call_id": "call_text", "output": output},
+        ]
+    }
+    chat = _Handler._command_chat_body(body)
+    assert _Handler._verified_tool_result(chat, "call_text", "echo", expected=expected) == "result"
+
+
+def test_responses_command_projection_does_not_treat_images_as_text_proof():
+    expected = _Handler._function_tool_call("call_image", "echo", {})
+    body = {
+        "input": [
+            {"type": "function_call", "call_id": "call_image", "name": "echo", "arguments": "{}"},
+            {
+                "type": "function_call_output",
+                "call_id": "call_image",
+                "output": [{"type": "input_image", "image_url": "image"}],
+            },
+        ]
+    }
+    with pytest.raises(ValueError, match="request/result pair"):
+        _Handler._verified_tool_result(
+            _Handler._command_chat_body(body), "call_image", "echo", expected=expected
+        )
+
+
+@pytest.mark.parametrize(
+    "output,exit_code,accepted",
+    [
+        ("sandbox-workspace", 0, True),
+        ("wrong artifact", 0, False),
+        ("sandbox-workspace", 1, False),
+    ],
+)
+def test_sandbox_resume_fixture_requires_correlated_successful_artifact_output(
+    output, exit_code, accepted
+):
+    handler = _Handler.__new__(_Handler)
+    handler.scenario = "sandbox_workspace_tool"
+    handler.response_text = "prior turn completed"
+    call = handler._function_tool_call(
+        "call_workspace_resume", "exec_command", {"cmd": "cat artifact.txt"}
+    )
+    body = {
+        "messages": [
+            {"role": "user", "content": "KODER_SANDBOX_RESUME"},
+            {"role": "assistant", "tool_calls": [call]},
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps({"output": output, "exit_code": exit_code}),
+            },
+        ]
+    }
+    text = handler._sandbox_completion_text(body)
+    assert (text == "restored workspace fixture finished") == accepted
+
+
+@pytest.mark.parametrize("output,accepted", [("scenario-one", True), ("unset", False)])
+def test_sandbox_environment_fixture_requires_real_tool_value(output, accepted):
+    handler = _Handler.__new__(_Handler)
+    handler.scenario = "sandbox_workspace_tool"
+    handler.response_text = "not a verification"
+    call = handler._function_tool_call(
+        "call_workspace_env_ONE", "exec_command", {"cmd": 'printf "%s" "${WORKSPACE_INPUT-unset}"'}
+    )
+    body = {
+        "messages": [
+            {"role": "user", "content": "KODER_SANDBOX_ENV_ONE"},
+            {"role": "assistant", "tool_calls": [call]},
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps({"output": output, "exit_code": 0}),
+            },
+        ]
+    }
+    assert (
+        handler._sandbox_completion_text(body) == "sandbox environment ONE verified"
+    ) == accepted
+
+
+@pytest.mark.parametrize(
+    "output,exit_code,accepted",
+    [("directory-tui-v1", 0, True), ("newer-host-kept", 0, False), ("directory-tui-v1", 1, False)],
+)
+def test_directory_refresh_fixture_requires_correlated_workspace_version(
+    output, exit_code, accepted
+):
+    handler = _Handler.__new__(_Handler)
+    handler.scenario = "sandbox_workspace_tool"
+    handler.response_text = "not a verification"
+    call = handler._function_tool_call(
+        "call_workspace_directory", "exec_command", {"cmd": "cat notes/base.txt"}
+    )
+    body = {
+        "messages": [
+            {"role": "user", "content": "KODER_SANDBOX_DIRECTORY_READ"},
+            {"role": "assistant", "tool_calls": [call]},
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps({"output": output, "exit_code": exit_code}),
+            },
+        ]
+    }
+    assert (
+        handler._sandbox_completion_text(body) == "refreshed directory workspace verified"
+    ) == accepted
+
+
+@pytest.mark.parametrize(
+    "output,exit_code,accepted",
+    [
+        ("maintenance-installedsandbox-workspace", 0, True),
+        ("maintenance-installednewer-host-kept", 0, False),
+        ("maintenance-installedsandbox-workspace", 1, False),
+    ],
+)
+def test_maintenance_fixture_requires_preserved_work_and_rejected_command_absence(
+    output, exit_code, accepted
+):
+    handler = _Handler.__new__(_Handler)
+    handler.scenario = "sandbox_workspace_tool"
+    body = {"messages": [{"role": "user", "content": "KODER_SANDBOX_MAINTENANCE_READ"}]}
+    call = handler._tool_call_payload(body)
+    assert json.loads(call["function"]["arguments"]) == {
+        "cmd": "cat maintenance.txt artifact.txt; test ! -e rejected-setup.txt"
+    }
+    body["messages"].extend(
+        [
+            {"role": "assistant", "tool_calls": [call]},
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps({"output": output, "exit_code": exit_code}),
+            },
+        ]
+    )
+    assert (
+        handler._sandbox_completion_text(body)
+        == "maintenance workspace preserved and rejected command absent"
+    ) == accepted
+
+
+def _package_request(version="v2"):
+    name = "mcp__package_refresh__peek"
+    return {
+        "messages": [{"role": "user", "content": f"KODER_PACKAGE_{version.upper()}"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {version: {"type": "string"}},
+                        "required": [version],
+                    },
+                },
+            }
+        ],
+    }
+
+
+def _mcp_oauth_request(stages=("bound", "imported", "rebound")):
+    body = {
+        "messages": [],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp__oauth_fixture__echo",
+                    "parameters": {"type": "object", "properties": {"stage": {"type": "string"}}},
+                },
+            }
+        ],
+    }
+    for index, stage in enumerate(stages, 1):
+        body["messages"].append({"role": "user", "content": f"KODER_MCP_OAUTH_{stage.upper()}"})
+        call = _Handler._mcp_oauth_plan(body)[0]
+        _package_result(
+            body,
+            call,
+            [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "stage": stage,
+                            "authorized": True,
+                            "proof": "TLS_MCP_OAUTH_OK",
+                            "session": str(index) * 32,
+                            **({"credential": "reauthorized"} if stage == "reauthorized" else {}),
+                        }
+                    ),
+                }
+            ],
+        )
+        assert _Handler._mcp_oauth_plan(body) == f"MCP OAuth {stage} verified"
+    return body
+
+
+@pytest.mark.parametrize("wrong_credential", [False, True])
+def test_mcp_reauthorization_fixture_requires_new_credential_result(wrong_credential):
+    body = _mcp_oauth_request(("reauthorized",))
+    if wrong_credential:
+        result = body["messages"][-1]["content"][0]
+        output = json.loads(result["text"])
+        output["credential"] = "expired"
+        result["text"] = json.dumps(output)
+        with pytest.raises(ValueError, match="successful correlated TLS call"):
+            _Handler._mcp_oauth_plan(body)
+    else:
+        assert _Handler._mcp_oauth_plan(body) == "MCP OAuth reauthorized verified"
+
+
+@pytest.mark.parametrize("same_session", [False, True])
+def test_mcp_migration_fixture_requires_fresh_session(same_session):
+    body = _mcp_oauth_request(("bound", "migrated"))
+    if same_session:
+        result = body["messages"][-1]["content"][0]
+        result["text"] = result["text"].replace("2" * 32, "1" * 32)
+        with pytest.raises(ValueError, match="not reinitialized"):
+            _Handler._mcp_oauth_plan(body)
+    else:
+        assert _Handler._mcp_oauth_plan(body) == "MCP OAuth migrated verified"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "wrong_id",
+        "wrong_arguments",
+        "unauthorized",
+        "same_session",
+        "wrong_stage",
+        "missing_schema",
+    ],
+)
+def test_mcp_oauth_fixture_rejects_false_success(fault):
+    body = _mcp_oauth_request()
+    if fault == "wrong_id":
+        body["messages"][-2]["tool_calls"][0]["id"] = "unrelated"
+    elif fault == "wrong_arguments":
+        body["messages"][-2]["tool_calls"][0]["function"]["arguments"] = '{"stage":"bound"}'
+    elif fault == "unauthorized":
+        body["messages"][-1]["content"][0]["text"] = body["messages"][-1]["content"][0][
+            "text"
+        ].replace("true", "false")
+    elif fault == "same_session":
+        body["messages"][-1]["content"][0]["text"] = body["messages"][-1]["content"][0][
+            "text"
+        ].replace("3" * 32, "2" * 32)
+    elif fault == "wrong_stage":
+        body["messages"][-3]["content"] = "KODER_MCP_OAUTH_LOCKED"
+    elif fault == "missing_schema":
+        body["tools"][0]["function"]["name"] = "unrelated"
+    with pytest.raises(ValueError):
+        _Handler._mcp_oauth_plan(body)
+
+
+def test_mcp_oauth_fixture_refuses_model_http_before_authorized_initialize():
+    handler = _Handler.__new__(_Handler)
+    handler.mcp_oauth_peer = SimpleNamespace(initializations=0)
+    errors = []
+    handler._send_error = errors.append
+    handler._handle_mcp_oauth(_mcp_oauth_request())
+    assert errors == ["MCP OAuth fixture failed: model request preceded explicit MCP OAuth binding"]
+
+
+@pytest.mark.parametrize("initializations", [0, 1])
+def test_mcp_oauth_title_request_is_allowed_only_after_binding(initializations):
+    handler = _Handler.__new__(_Handler)
+    handler.mcp_oauth_peer = SimpleNamespace(initializations=initializations)
+    responses, errors = [], []
+    handler._send_json = responses.append
+    handler._send_error = errors.append
+    body = {
+        "model": "koder-fixture",
+        "max_tokens": 50,
+        "messages": [
+            {"role": "system", "content": "You are a concise title generator."},
+            {"role": "user", "content": "Call the bound MCP. KODER_MCP_OAUTH_BOUND"},
+        ],
+    }
+    handler._handle_mcp_oauth(body)
+    if initializations:
+        assert not errors
+        assert responses[0]["choices"][0]["message"]["content"] == "MCP OAuth auxiliary request"
+    else:
+        assert not responses
+        assert errors == [
+            "MCP OAuth fixture failed: model request preceded explicit MCP OAuth binding"
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_mcp_oauth_peer_seeds_encrypted_vault_and_serves_actual_sdk_tls(
+    tmp_path, monkeypatch, legacy
+):
+    import ssl
+
+    import httpx2
+
+    from koder_agent.mcp.server_factory import ElicitationAwareHttp
+    from tests.fixtures.mcp_oauth_peer import (
+        ACCESS,
+        PASSPHRASE,
+        REFRESH,
+        MCPOAuthPeer,
+        install_lifecycle_probe,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / ".koder").mkdir(parents=True)
+    (repo / ".koder/settings.local.json").write_text('{"sandbox":{"enabled":true}}')
+    (tmp_path / "home/.koder").mkdir(parents=True)
+    peer = MCPOAuthPeer(repo, legacy=legacy)
+    try:
+        await peer.seed()
+        assert peer.route.exists() is not legacy
+        if legacy:
+            assert ACCESS in peer.route.with_name("tokens.json").read_text()
+            assert "cache_migrated" not in peer.log.read_text()
+            monkeypatch.setenv("HOME", str(peer.home))
+            monkeypatch.setattr(ElicitationAwareHttp, "connect", ElicitationAwareHttp.connect)
+            monkeypatch.setattr(ElicitationAwareHttp, "cleanup", ElicitationAwareHttp.cleanup)
+            install_lifecycle_probe(peer.url)
+        peer.start()
+        vault = peer.home / ".koder/vault/v1/vault.enc"
+        assert not any(
+            secret in vault.read_text() for secret in (ACCESS, REFRESH, PASSPHRASE.decode())
+        )
+        context = ssl.create_default_context(cafile=str(peer.ca.ca_certificate))
+        async with httpx2.AsyncClient(
+            verify=context, trust_env=False, headers={"Authorization": "Bearer " + ACCESS}
+        ) as client:
+            discovery = await client.get(peer.base + "/.well-known/oauth-protected-resource")
+            assert discovery.json()["issuer"] == peer.base + "/"
+            probe = await client.post(
+                peer.url,
+                json={"jsonrpc": "2.0", "id": 0, "method": "server/discover"},
+            )
+            assert probe.status_code == 200 and probe.json()["error"]["code"] == -32601
+            assert probe.http_version == "HTTP/1.1"
+
+            def client_factory(**options):
+                return httpx2.AsyncClient(**{**options, "verify": context, "trust_env": False})
+
+            server = ElicitationAwareHttp(
+                params={
+                    "url": peer.url,
+                    "headers": {"Authorization": "Bearer " + ACCESS},
+                    "httpx_client_factory": client_factory,
+                },
+                client_session_timeout_seconds=3,
+            )
+            try:
+                await server.connect()
+                assert server.session.initialize_result is not None
+                assert [item.name for item in await server.list_tools()] == ["echo"]
+                result = await server.call_tool("echo", {"stage": "bound"})
+                assert json.loads(result.content[0].text)["authorized"] is True
+                assert not result.is_error
+            finally:
+                await server.cleanup()
+            denied = await client.post(peer.url, headers={"Authorization": "Bearer wrong"}, json={})
+            assert denied.status_code == 401
+        assert peer.initializations == 1 and peer.calls == 1
+        if legacy:
+            events = [
+                json.loads(line)
+                for line in (peer.home / "mcp-migration-lifecycle.jsonl").read_text().splitlines()
+            ]
+            assert [event["event"] for event in events] == [
+                "sdk_connected",
+                "sdk_cleanup_started",
+                "sdk_closed",
+            ]
+            assert (
+                len({event["connection"] for event in events}) == 1
+                and events[-1]["session_cleared"]
+            )
+    finally:
+        peer.close()
+    assert peer.closed
+    assert all(
+        secret not in peer.log.read_text() for secret in (ACCESS, REFRESH, PASSPHRASE.decode())
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_pkce", [False, True])
+async def test_mcp_reauthorization_peer_uses_verified_tls_browser_callback_and_pkce(
+    tmp_path, monkeypatch, bad_pkce
+):
+    import ssl
+    import webbrowser
+
+    import httpx
+
+    from koder_agent.auth.vault import SecretStore, UnlockSource
+    from koder_agent.mcp import oauth
+    from koder_agent.mcp.oauth_vault import MCPOAuthVault
+    from tests.fixtures.mcp_oauth_peer import (
+        ACCESS,
+        PASSPHRASE,
+        REAUTHORIZED_ACCESS,
+        REFRESH,
+        MCPOAuthPeer,
+        install_synthetic_browser,
+    )
+
+    repo = tmp_path / "repo"
+    (repo / ".koder").mkdir(parents=True)
+    (repo / ".koder/settings.local.json").write_text('{"sandbox":{"enabled":true}}')
+    (tmp_path / "home/.koder").mkdir(parents=True)
+    peer = MCPOAuthPeer(repo, reauthorize=True)
+    monkeypatch.setenv("HOME", str(peer.home))
+    monkeypatch.setattr(webbrowser, "open", webbrowser.open)
+    try:
+        await peer.seed()
+        peer.start()
+        install_synthetic_browser(peer.url, str(peer.ca.ca_certificate))
+        with pytest.raises(ValueError, match="destination changed"):
+            webbrowser.open("https://example.invalid/authorize")
+        assert peer.authorizations == peer.token_posts == 0
+        context = ssl.create_default_context(cafile=str(peer.ca.ca_certificate))
+
+        def client_factory(**options):
+            return httpx.AsyncClient(**{**options, "verify": context, "trust_env": False})
+
+        flow = oauth.MCPOAuthFlow(
+            "oauth-fixture",
+            peer.url,
+            oauth.MCPOAuthConfig(client_id="tui-client", scopes=["read"]),
+            http_client_factory=client_factory,
+        )
+
+        class NoKeychain:
+            def is_available(self):
+                return False
+
+        store = SecretStore(peer.home / ".koder/vault/v1/vault.enc", secure_storage=NoKeychain())
+        await store.unlock(UnlockSource.passphrase(PASSPHRASE))
+        try:
+            snapshot = await MCPOAuthVault(flow.cache_identity, store).load()
+            assert snapshot.tokens["access_token"] == ACCESS
+            assert "refresh_token" not in snapshot.tokens and flow._is_expired(snapshot.tokens)
+        finally:
+            await store.lock()
+        assert not peer.route.with_name("tokens.json").exists()
+        if bad_pkce:
+            original_pkce = oauth._generate_pkce
+            monkeypatch.setattr(oauth, "_generate_pkce", lambda: (original_pkce()[0], "x" * 43))
+            with pytest.raises(RuntimeError, match="code exchange failed"):
+                await flow.acquire_tokens(peer.metadata)
+            assert not peer.reauthorized
+        else:
+            tokens = await flow.acquire_tokens(peer.metadata)
+            assert tokens["access_token"] == REAUTHORIZED_ACCESS and peer.reauthorized
+            async with client_factory() as client:
+                old = await client.post(
+                    peer.url, headers={"Authorization": "Bearer " + ACCESS}, json={}
+                )
+                assert old.status_code == 401
+                replay = await client.post(
+                    peer.base + "/token", data={"grant_type": "authorization_code"}
+                )
+                assert replay.status_code == 400
+        assert peer.authorizations == 1 and peer.token_posts == (1 if bad_pkce else 2)
+        (browser,) = [
+            json.loads(line)
+            for line in (peer.home / "mcp-oauth-browser.jsonl").read_text().splitlines()
+        ]
+        assert (
+            browser["state_validated"]
+            and browser["tls_ca_verified"]
+            and browser["callback_status"] == 200
+        )
+        assert not peer.route.with_name("tokens.json").exists()
+        assert all(
+            secret not in peer.log.read_text()
+            for secret in (ACCESS, REFRESH, REAUTHORIZED_ACCESS, PASSPHRASE.decode())
+        )
+    finally:
+        peer.close()
+
+
+def _package_result(body, call, output):
+    body["messages"].extend(
+        [
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": call["id"], "content": output},
+        ]
+    )
+
+
+def _package_peek_result(version):
+    return json.dumps(
+        {
+            "version": version,
+            "resource": f"package-tui-resource-{version}",
+            "arguments": {version: "probe"},
+            "nonce": ("1" if version == "v1" else "2") * 32,
+        }
+    )
+
+
+def _package_complete_request():
+    body = _package_request("v1")
+    call = _Handler._package_refresh_plan(body)[0]
+    _package_result(body, call, _package_peek_result("v1"))
+    assert _Handler._package_refresh_plan(body) == "package v1 MCP schema and resource verified"
+    refreshed = _package_request("v2")
+    body["messages"].extend(refreshed["messages"])
+    body["tools"] = refreshed["tools"]
+    for output in (
+        _package_peek_result("v2"),
+        "Sandbox skill directory: .koder/capabilities/" + "a" * 24 + "\n\nPACKAGE_SKILL_BODY_V2",
+        "     1|package-tui-resource-v2",
+    ):
+        call = _Handler._package_refresh_plan(body)[0]
+        _package_result(body, call, output)
+    return body
+
+
+def test_package_refresh_fixture_requires_schema_and_all_correlated_results():
+    body = _package_complete_request()
+    assert (
+        _Handler._package_refresh_plan(body)
+        == "package refresh same-session schema skill and resource verified"
+    )
+
+
+def test_package_refresh_fixture_accepts_real_mcp_text_blocks():
+    body = _package_complete_request()
+    for index in (2, 5):
+        message = body["messages"][index]
+        message["content"] = [{"type": "text", "text": message["content"]}]
+    assert (
+        _Handler._package_refresh_plan(body)
+        == "package refresh same-session schema skill and resource verified"
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "old_schema",
+        "extra_old_property",
+        "duplicate_tool",
+        "wrong_call_id",
+        "wrong_arguments",
+        "duplicate_result",
+        "nontext_result",
+        "same_process",
+        "old_mcp_resource",
+        "missing_skill_body",
+        "host_skill_path",
+        "failed_resource_read",
+    ],
+)
+def test_package_refresh_fixture_rejects_false_success(fault):
+    body = _package_complete_request()
+    messages = body["messages"]
+    if fault == "old_schema":
+        body["tools"] = _package_request("v1")["tools"]
+    elif fault == "extra_old_property":
+        body["tools"][0]["function"]["parameters"]["properties"]["v1"] = {"type": "string"}
+    elif fault == "duplicate_tool":
+        body["tools"] *= 2
+    elif fault == "wrong_call_id":
+        messages[4]["tool_calls"][0]["id"] = "unrelated-call"
+    elif fault == "wrong_arguments":
+        messages[4]["tool_calls"][0]["function"]["arguments"] = '{"v1": "probe"}'
+    elif fault == "duplicate_result":
+        messages.append(copy.deepcopy(messages[5]))
+    elif fault == "nontext_result":
+        messages[5]["content"] = [{"type": "image", "text": messages[5]["content"]}]
+    elif fault == "same_process":
+        messages[5]["content"] = messages[5]["content"].replace("2" * 32, "1" * 32)
+    elif fault == "old_mcp_resource":
+        messages[5]["content"] = messages[5]["content"].replace(
+            "package-tui-resource-v2", "package-tui-resource-v1"
+        )
+    elif fault == "missing_skill_body":
+        messages[7]["content"] = messages[7]["content"].replace("PACKAGE_SKILL_BODY_V2", "old")
+    elif fault == "host_skill_path":
+        messages[7]["content"] = "Sandbox skill directory: /host/library\nPACKAGE_SKILL_BODY_V2"
+    elif fault == "failed_resource_read":
+        messages[9]["content"] = "Error: package-tui-resource-v2"
+    with pytest.raises((ValueError, TypeError)):
+        _Handler._package_refresh_plan(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_package_refresh_fixture_serves_real_http_schema_roundtrip(stream):
+    from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+
+    class Handler(_Handler):
+        scenario = "sandbox_package_refresh"
+
+    server = _ReusableHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        async with AsyncOpenAI(
+            api_key="synthetic-package",
+            base_url=f"http://127.0.0.1:{server.server_port}/v1",
+            max_retries=0,
+            http_client=DefaultAsyncHttpxClient(trust_env=False),
+        ) as client:
+            body = _package_complete_request()
+            response = await client.chat.completions.create(
+                model="koder-fixture", stream=stream, **body
+            )
+            if stream:
+                text = "".join([chunk.choices[0].delta.content or "" async for chunk in response])
+            else:
+                text = response.choices[0].message.content
+            assert text == "package refresh same-session schema skill and resource verified"
+            body["tools"] = _package_request("v1")["tools"]
+            from openai import APIStatusError
+
+            with pytest.raises(APIStatusError, match="schema is not v2"):
+                await client.chat.completions.create(model="koder-fixture", **body)
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("api", ["chat", "responses"])

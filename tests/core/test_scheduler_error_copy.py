@@ -26,6 +26,17 @@ def _status_error(status: int, message: str) -> Exception:
     return error
 
 
+def test_workspace_oauth_error_names_vault_recovery_instead_of_server_retry():
+    from koder_agent.auth.token_storage import OAuthVaultRequiredError
+
+    error = _status_error(500, "SDK wrapper")
+    error.original_exception = OAuthVaultRequiredError("explicit binding required")
+    result = _execution_error_copy(error)
+    assert result.headline == "Provider OAuth binding required"
+    assert "/vault unlock" in result.hint and "/vault bind-provider" in result.hint
+    assert "Try again" not in result.hint
+
+
 def _litellm_rate_limit() -> Exception:
     response = httpx.Response(
         429, request=httpx.Request("POST", "http://fixture.invalid/v1/chat/completions")

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, List, Union
@@ -257,16 +258,23 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                 permission_token = None
                 todo_token = None
                 primary_error: BaseException | None = None
+                sandbox = None
+                composition = None
+                workflow = None
+                sandbox_settings_token = None
                 had_handled_error = False
 
                 def bounded_outcome(value) -> tuple[str, str]:
+                    from ..harness.sandbox.run_state import PausedSandboxRun
+
+                    text = _bounded_report_text(value, result_budget, label="task result")
+                    if isinstance(value, PausedSandboxRun):
+                        text = PausedSandboxRun(
+                            text, session_id=value.session_id, resumable=value.resumable
+                        )
                     return (
                         description,
-                        _bounded_report_text(
-                            value,
-                            result_budget,
-                            label="task result",
-                        ),
+                        text,
                     )
 
                 try:
@@ -320,15 +328,44 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                                     label="task result",
                                 )
 
+                        native_edges = selected_agent is not None and bool(
+                            selected_agent.handoffs or selected_agent.agent_tools
+                        )
+
                         tools = [tool for tool in get_all_tools() if tool.name != "task_delegate"]
                         if selected_agent is not None:
                             tools = filter_tools_for_agent_definition(selected_agent, tools)
+
+                        from ..harness.sandbox_settings import (
+                            agent_sandbox_options,
+                            create_sandbox_for_agent,
+                            inherited_settings_origin,
+                            reset_sandbox_settings_context,
+                            set_sandbox_settings_context,
+                        )
+
+                        settings_origin = inherited_settings_origin(get_execution_cwd())
+                        sandbox_settings_token = set_sandbox_settings_context(
+                            get_execution_cwd(),
+                            settings_origin=settings_origin,
+                            overrides=getattr(selected_agent, "sandbox", None),
+                        )
+
+                        sandbox = await create_sandbox_for_agent(
+                            origin=get_execution_cwd(),
+                            history=None,
+                            tools=tools,
+                            **agent_sandbox_options(selected_agent),
+                        )
+                        workflow = sandbox
 
                         delegated_agent = await create_dev_agent(
                             tools,
                             name=(
                                 selected_agent.agent_type
                                 if selected_agent
+                                else "general-purpose"
+                                if sandbox is not None
                                 else f"Delegated Agent - {task.description[:30]}..."
                             ),
                             instructions_override=(
@@ -347,14 +384,27 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                                 if selected_agent is not None
                                 else None
                             ),
+                            **({"sandbox": sandbox} if sandbox is not None else {}),
                         )
                         # Each delegate starts a fresh model conversation. Its
                         # file-read evidence must belong to that conversation,
                         # never the parent binding inherited by asyncio tasks.
                         delegated_session = EnhancedSQLiteSession(
                             session_id=f"task-{uuid.uuid4().hex}",
-                            db_path=":memory:",
+                            db_path=None if sandbox is not None or native_edges else ":memory:",
                         )
+                        if sandbox is not None:
+                            sandbox.bind_history(delegated_session)
+                            await EnhancedSQLiteSession.record_session_cwd(
+                                delegated_session.session_id,
+                                str(get_execution_cwd()),
+                                db_path=delegated_session.db_path,
+                            )
+                            await EnhancedSQLiteSession.record_session_agent(
+                                delegated_session.session_id,
+                                selected_agent.agent_type if selected_agent else "general-purpose",
+                                db_path=delegated_session.db_path,
+                            )
                         # Shares no history with the parent: its own session key
                         # (design 4.4, D2), never the parent's.
                         prompt_cache = build_request_context(
@@ -386,6 +436,30 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                             )
                         )
                         try:
+                            if native_edges:
+                                from ..harness.agents.native_graph import create_native_graph
+
+                                composition = await create_native_graph(
+                                    definition=selected_agent,
+                                    root_agent=delegated_agent,
+                                    root_sandbox=sandbox,
+                                    origin=get_execution_cwd(),
+                                    settings_origin=settings_origin,
+                                    history=delegated_session,
+                                    definitions=agent_definitions,
+                                )
+                                workflow = composition
+                                delegated_agent = composition.active_agent
+                                await EnhancedSQLiteSession.record_session_cwd(
+                                    delegated_session.session_id,
+                                    str(get_execution_cwd()),
+                                    db_path=delegated_session.db_path,
+                                )
+                                await EnhancedSQLiteSession.record_session_agent(
+                                    delegated_session.session_id,
+                                    selected_agent.agent_type,
+                                    db_path=delegated_session.db_path,
+                                )
                             if selected_agent is not None and selected_agent.max_turns:
                                 max_turns = selected_agent.max_turns
                             else:
@@ -397,7 +471,12 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                                 skill_run_scope(display_hooks) as run_hooks,
                                 usage_operation(SUBAGENT, agent_run=True),
                                 request_context_scope(prompt_cache),
+                                composition.invocation()
+                                if composition is not None
+                                else nullcontext(),
                             ):
+                                if composition is not None:
+                                    run_hooks = composition.runner_hooks(run_hooks)
                                 result = await Runner.run(
                                     delegated_agent,
                                     (
@@ -407,10 +486,28 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                                     ),
                                     session=delegated_session,
                                     max_turns=max_turns,
-                                    run_config=RunConfig(),
+                                    run_config=await workflow.run_config()
+                                    if workflow is not None
+                                    else RunConfig(),
                                     hooks=run_hooks,
                                 )
-                            display_status = "completed"
+                                notice = (
+                                    await workflow.capture_result(result, agent=delegated_agent)
+                                    if workflow is not None
+                                    else None
+                                )
+                            if notice:
+                                from ..harness.sandbox.run_state import PausedSandboxRun
+
+                                task_result = PausedSandboxRun(
+                                    f"Sandbox child paused; resume with /resume {delegated_session.session_id}\n"
+                                    + notice,
+                                    session_id=delegated_session.session_id,
+                                )
+                                display_status = "awaiting_approval"
+                            else:
+                                task_result = result.final_output
+                                display_status = "completed"
                         finally:
                             if todo_token is not None:
                                 reset_todo_context(todo_token)
@@ -420,13 +517,17 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                                 permission_token = None
                             forget_prompt_cache_owner(delegated_session.session_id)
 
-                        outcome = bounded_outcome(result.final_output)
+                        outcome = bounded_outcome(task_result)
 
                     except Exception as exc:
+                        if workflow is not None:
+                            await workflow.capture_failure(exc)
                         had_handled_error = True
                         display_detail = str(exc)
                         outcome = bounded_outcome(f"Error: {exc}")
                 except BaseException as exc:
+                    if workflow is not None:
+                        await workflow.capture_failure(exc)
                     primary_error = exc
                     display_status = (
                         "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
@@ -441,13 +542,19 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                                 reset_todo_context(todo_token)
                             if permission_token is not None:
                                 reset_tool_permission_context(permission_token)
-                            if delegated_agent is not None:
+                            if delegated_agent is not None and composition is None:
                                 await _cleanup_agent_mcp_servers(
                                     delegated_agent,
                                     propagate_cancellation=primary_error is None,
                                 )
                         except BaseException as exc:
                             cleanup_error = exc
+                        try:
+                            if workflow is not None:
+                                await workflow.aclose()
+                        except BaseException as exc:
+                            if cleanup_error is None:
+                                cleanup_error = exc
                         try:
                             if delegated_session is not None:
                                 await run_sync_owned(delegated_session.close)
@@ -488,6 +595,8 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                             display_detail = str(exc)
                             raise
                     finally:
+                        if sandbox_settings_token is not None:
+                            reset_sandbox_settings_context(sandbox_settings_token)
                         if display_hooks is not None:
                             display_hooks.finish(display_status, display_detail)
                 return outcome
@@ -530,6 +639,10 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
 
         if len(results) == 1:
             description, result = results[0]
+            from ..harness.sandbox.run_state import PausedSandboxRun
+
+            if isinstance(result, PausedSandboxRun):
+                return f"Delegated task '{description}' is awaiting approval:\n\n{result}"
             return f"Delegated task '{description}' completed successfully:\n\n{result}"
 
         report_parts = ["# Delegated Tasks Results\n\n"]

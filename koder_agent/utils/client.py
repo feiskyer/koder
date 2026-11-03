@@ -301,6 +301,17 @@ def _configured_model(config, env: Mapping[str, str | None] | None = None):
     return provider, raw_model, model_from_env
 
 
+def _uses_vault_oauth_route(provider: str) -> bool:
+    """Identify durable routing without granting a request or reading credentials."""
+    from ..auth.client_integration import get_token_storage, map_provider_to_oauth
+    from ..auth.oauth_session import uses_vault
+
+    oauth_provider = map_provider_to_oauth(provider)
+    if oauth_provider is None:
+        return False
+    return uses_vault(get_token_storage(), oauth_provider)
+
+
 def _get_provider_api_key(
     config,
     provider: str,
@@ -309,6 +320,9 @@ def _get_provider_api_key(
     """Get API key with priority: KODER_API_KEY > OAuth > ENV > Config."""
     provider = provider.lower()
     if provider == "github_copilot":
+        return None
+    if _uses_vault_oauth_route(provider):
+        # The OAuth handler resolves the current revision at the send boundary.
         return None
 
     koder_api_key = _read_environment_value("KODER_API_KEY", env)
@@ -320,6 +334,11 @@ def _get_provider_api_key(
 
         oauth_provider = map_provider_to_oauth(provider)
         if oauth_provider:
+            from ..auth.client_integration import has_oauth_credentials
+            from ..auth.legacy_session import enabled_workspace
+
+            if enabled_workspace() is not None and has_oauth_credentials(oauth_provider):
+                return None  # The owned async handler acquires/refreshes the actual credential.
             oauth_key = get_oauth_api_key(oauth_provider)
             if oauth_key:
                 return oauth_key
@@ -390,18 +409,7 @@ def _map_oauth_to_litellm_provider(provider: str) -> str:
 
 
 def _should_use_oauth_provider(provider: str) -> bool:
-    """Check if we should use OAuth custom handler for a provider.
-
-    Returns True if:
-    1. The provider is an OAuth provider (google, claude, chatgpt, antigravity)
-    2. A valid OAuth token exists for the provider
-
-    Args:
-        provider: Provider name to check
-
-    Returns:
-        True if OAuth custom handler should be used
-    """
+    """Select OAuth from durable routing or legacy credentials, without granting access."""
     try:
         from ..auth.client_integration import has_oauth_credentials, map_provider_to_oauth
         from ..auth.litellm_oauth import is_oauth_provider
@@ -409,6 +417,8 @@ def _should_use_oauth_provider(provider: str) -> bool:
         if not is_oauth_provider(provider):
             return False
 
+        if _uses_vault_oauth_route(provider):
+            return True
         oauth_provider = map_provider_to_oauth(provider)
         if oauth_provider and has_oauth_credentials(oauth_provider):
             return True
@@ -599,6 +609,13 @@ def resolve_auth_status(
             configured=True,
             credential_mode="provider_managed",
         )
+    if _uses_vault_oauth_route(provider):
+        return AuthResolutionStatus(
+            provider=provider,
+            configured=True,
+            oauth_provider=provider,
+            credential_mode="provider_managed",
+        )
     configured = bool(_get_provider_api_key(config, provider, env))
     oauth_provider = None
     try:
@@ -657,6 +674,12 @@ def _get_oauth_extra_headers(provider: str) -> Optional[dict]:
     Returns:
         Dict of extra headers or None
     """
+    if _uses_vault_oauth_route(provider):
+        return None
+    from ..auth.legacy_session import enabled_workspace
+
+    if enabled_workspace() is not None:
+        return None  # Workspace handlers build their own current OAuth headers.
     try:
         from ..auth.client_integration import (
             get_oauth_headers,
@@ -990,6 +1013,10 @@ async def _llm_completion_attempts(
 
     model_lower = str(model).lower()
     is_copilot = model_lower.startswith("github_copilot/")
+    from ..auth.copilot_native import native_call
+    from ..auth.copilot_session import call_copilot, uses_vault_copilot
+
+    managed_copilot = uses_vault_copilot(model)
     extra_headers = None
     if is_copilot:
         # Reuse the shared static header set and add a fresh per-request id.
@@ -1003,7 +1030,7 @@ async def _llm_completion_attempts(
         # Import lazily: agentic's package initializer imports this client module.
         from ..agentic.responses_compat import terminal_response_error
 
-        if not hasattr(litellm, "aresponses"):
+        if not managed_copilot and not hasattr(litellm, "aresponses"):
             raise RuntimeError(
                 "GitHub Copilot Codex models require LiteLLM Responses API support. "
                 "Please upgrade litellm to a version that provides `aresponses`."
@@ -1023,7 +1050,15 @@ async def _llm_completion_attempts(
             responses_kwargs["extra_headers"] = extra_headers
         observation.set_request(model=model, transport_kind="litellm_responses")
         observation.begin_attempt()
-        response = await await_with_turn_cancellation(litellm.aresponses(**responses_kwargs))
+        response = await await_with_turn_cancellation(
+            call_copilot("responses", **responses_kwargs)
+            if managed_copilot
+            else native_call(
+                model,
+                lambda: litellm.aresponses(**responses_kwargs),
+                request_kwargs=responses_kwargs,
+            )
+        )
         observation.observe_responses_usage(_response_field(response, "usage"))
         if failure := terminal_response_error(response):
             raise failure
@@ -1064,7 +1099,11 @@ async def _llm_completion_attempts(
         if observation.active:
             # One observer per provider request; routing hands it to the handler only.
             kwargs["koder_usage_observer"] = observation.oauth_observer()
-    response = await await_with_turn_cancellation(acompletion(**kwargs))
+    response = await await_with_turn_cancellation(
+        call_copilot("chat", **kwargs)
+        if managed_copilot
+        else native_call(model, lambda: acompletion(**kwargs), request_kwargs=kwargs)
+    )
     observation.observe_chat_usage(_response_field(response, "usage"))
     text = response.choices[0].message.content
     return LLMCompletionResult(text=text, truncation=truncation) if return_metadata else text

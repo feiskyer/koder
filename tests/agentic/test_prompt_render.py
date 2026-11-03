@@ -256,6 +256,10 @@ async def litellm_request(patch, model, rendered, **call):
 
     patch.setattr(litellm, "suppress_debug_info", True)
     patch.setattr(httpx.AsyncClient, "send", send)
+    if rendered.tools:
+        # Match Agents SDK / OAuthAwareLitellmModel plumbing: these function
+        # tools are already converted, so no proxy MCP discovery is needed.
+        call.setdefault("_skip_mcp_handler", True)
     with pytest.raises(litellm.BadRequestError):
         await litellm.acompletion(
             model=model,

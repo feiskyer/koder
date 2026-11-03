@@ -8,6 +8,7 @@ from typing import Dict, List
 
 # Supported OAuth providers
 SUPPORTED_PROVIDERS = ["google", "claude", "chatgpt", "antigravity"]
+VAULT_PROVIDERS = (*SUPPORTED_PROVIDERS, "github_copilot")
 
 # Token expiry buffer (refresh tokens 60s before they expire)
 TOKEN_EXPIRY_BUFFER_MS = 60 * 1000

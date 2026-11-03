@@ -4,6 +4,7 @@ import gc
 import importlib
 import logging
 import os
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,43 @@ from koder_agent.harness.tools.registry import (
     ToolSpec,
     UnmanagedToolModuleReloadError,
 )
+
+
+def test_thread_audit_survives_module_cleanup_without_losing_candidate_policy(
+    tmp_path, python_child_environment
+):
+    script = """
+import sys
+from types import SimpleNamespace
+from koder_agent.harness.tools import registry
+execution = registry._CANDIDATE_EXECUTION
+error_type = registry.CandidateThreadStartError
+execution.state = SimpleNamespace(qualified_name="shutdown-fixture")
+registry._active_candidate_name = None
+registry._CANDIDATE_EXECUTION = None
+registry._CANDIDATE_THREAD_START_EVENTS = None
+registry.CandidateThreadStartError = None
+try:
+    sys.audit("_thread.start_new_thread")
+except error_type:
+    print("candidate policy retained")
+else:
+    raise AssertionError("candidate thread start was allowed")
+execution.state = None
+sys.audit("koder.test.shutdown")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=python_child_environment,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "candidate policy retained" in result.stdout
+    assert "Exception ignored in audit hook" not in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 async def _invoke_old(_arguments):

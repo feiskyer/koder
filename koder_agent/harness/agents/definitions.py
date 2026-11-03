@@ -71,6 +71,9 @@ class AgentDefinition:
     color: str | None = None
     initial_prompt: str | None = None
     allowed_agent_types: list[str] | None = None
+    sandbox: dict[str, Any] | bool | None = None
+    handoffs: list[str] | None = None
+    agent_tools: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -237,6 +240,24 @@ def _parse_agent_values(frontmatter: dict[str, Any]) -> dict[str, Any]:
     effort = frontmatter.get("effort")
     if effort is not None and not isinstance(effort, (str, int)):
         effort = None
+    sandbox = frontmatter.get("sandbox")
+    if sandbox is not None and not isinstance(sandbox, (dict, bool)):
+        raise ValueError("agent sandbox must be an object or boolean")
+    handoffs = frontmatter.get("handoffs")
+    if handoffs is not None and (
+        not isinstance(handoffs, list)
+        or not all(isinstance(name, str) and name.strip() for name in handoffs)
+    ):
+        raise ValueError("agent handoffs must be an array of agent names")
+    agent_tools = frontmatter.get("agentTools")
+    if agent_tools is not None and (
+        not isinstance(agent_tools, dict)
+        or not all(
+            isinstance(name, str) and isinstance(target, str) and target.strip()
+            for name, target in agent_tools.items()
+        )
+    ):
+        raise ValueError("agentTools must map tool names to agent names")
 
     return {
         "tools": raw_tools,
@@ -260,6 +281,9 @@ def _parse_agent_values(frontmatter: dict[str, Any]) -> dict[str, Any]:
             else None
         ),
         "allowed_agent_types": allowed_agent_types,
+        "sandbox": sandbox,
+        "handoffs": handoffs,
+        "agent_tools": agent_tools,
     }
 
 
@@ -311,11 +335,20 @@ def parse_agent_markdown_file(
             else f"{plugin_name}:{agent_type}"
         )
 
-    values = _parse_agent_values(frontmatter)
+    values = _parse_agent_values(
+        {
+            key: value
+            for key, value in frontmatter.items()
+            if key not in {"sandbox", "handoffs", "agentTools"}
+        }
+        if source == "plugin"
+        else frontmatter
+    )
     if source == "plugin":
         values["hooks"] = None
         values["mcp_servers"] = None
         values["permission_mode"] = None
+        values["sandbox"] = None
     return AgentDefinition(
         agent_type=agent_type,
         when_to_use=description.strip().replace("\\n", "\n"),
@@ -346,7 +379,17 @@ def parse_agent_from_json(
     if not isinstance(prompt, str) or not prompt.strip():
         return None
 
-    values = _parse_agent_values(definition)
+    values = _parse_agent_values(
+        {
+            key: value
+            for key, value in definition.items()
+            if key not in {"sandbox", "handoffs", "agentTools"}
+        }
+        if source == "plugin"
+        else definition
+    )
+    if source == "plugin":
+        values.update(hooks=None, mcp_servers=None, permission_mode=None, sandbox=None)
     return AgentDefinition(
         agent_type=name,
         when_to_use=description.strip(),
@@ -433,6 +476,7 @@ def resolve_agent_mcp_server_configs(agent_definition: AgentDefinition) -> list[
                 headers=server.get("headers") or {},
                 headers_helper=server.get("headers_helper"),
                 oauth=server.get("oauth"),
+                execution=server.get("execution"),
                 cache_tools_list=bool(server.get("cache_tools_list", False)),
                 allowed_tools=server.get("allowed_tools"),
                 blocked_tools=server.get("blocked_tools"),
@@ -473,6 +517,8 @@ def resolve_agent_mcp_server_configs(agent_definition: AgentDefinition) -> list[
                         env_vars=env_vars if isinstance(env_vars, dict) else {},
                         url=value.get("url"),
                         headers=headers if isinstance(headers, dict) else {},
+                        oauth=value.get("oauth"),
+                        execution=value.get("execution"),
                         cache_tools_list=bool(value.get("cache_tools_list", False)),
                         allowed_tools=value.get("allowed_tools"),
                         blocked_tools=value.get("blocked_tools"),
@@ -648,6 +694,7 @@ def get_agent_definitions(
     cwd: str | Path,
     plugin_root: str | Path | None = None,
     cli_agents_json: dict[str, Any] | None = None,
+    settings_origin: str | Path | None = None,
 ) -> AgentDefinitionsResult:
     cwd_path = Path(cwd).resolve()
     plugin_root_path = (
@@ -662,27 +709,33 @@ def get_agent_definitions(
 
     project_agents: list[AgentDefinition] = []
     project_failed: list[dict[str, str]] = []
-    git_project_root = MCPServerManager.project_boundary(cwd_path)
-    has_git_project_root = (git_project_root / ".git").exists()
-    for directory in _project_agent_dirs(cwd_path):
-        project_root = (
-            git_project_root if has_git_project_root else directory.parent.parent.resolve()
-        )
-        agents, failed = _load_markdown_agents_from_dir(
-            directory,
-            source="projectSettings",
-            project_root=project_root,
-            execution_cwd=cwd_path,
-        )
-        project_agents.extend(agents)
-        project_failed.extend(failed)
+    scopes = []
+    if settings_origin is not None and Path(settings_origin).resolve() != cwd_path:
+        scopes.append(Path(settings_origin).resolve())
+    scopes.append(cwd_path)
+    loaded_directories = set()
+    for scope in scopes:
+        git_project_root = MCPServerManager.project_boundary(scope)
+        has_git_project_root = (git_project_root / ".git").exists()
+        for directory in _project_agent_dirs(scope):
+            if directory in loaded_directories:
+                continue
+            loaded_directories.add(directory)
+            project_root = (
+                git_project_root if has_git_project_root else directory.parent.parent.resolve()
+            )
+            agents, failed = _load_markdown_agents_from_dir(
+                directory, source="projectSettings", project_root=project_root, execution_cwd=scope
+            )
+            project_agents.extend(agents)
+            project_failed.extend(failed)
 
     plugin_agents, plugin_failed = _load_plugin_agents(plugin_root_path)
     flag_agents = parse_agents_from_json(cli_agents_json, source="flagSettings")
 
     all_agents = [*builtins, *plugin_agents, *user_agents, *project_agents, *flag_agents]
     active_agents = get_active_agents_from_list(all_agents)
-    denied_names = get_denied_agent_names(cwd_path)
+    denied_names = set().union(*(get_denied_agent_names(scope) for scope in scopes))
     if denied_names:
         active_agents = [agent for agent in active_agents if agent.agent_type not in denied_names]
     failed_files = user_failed + project_failed + plugin_failed
@@ -764,15 +817,34 @@ def filter_tools_for_agent_definition(agent_definition: AgentDefinition, tools) 
         filtered = tools.copy()
     else:
         allowed_names = names_for(allowed_specs)
-        filtered = [tool for tool in tools if tool.name in allowed_names]
+        # Host capabilities are replaced by these public tools in a workspace.
+        # Expand the allowlist only: a denied Write must not also deny permitted
+        # Edit operations sharing apply_patch. Canonical checks still apply there.
+        workspace_tools = {
+            "read_file": {"view_image", "list_directory"},
+            "run_shell": {"exec_command", "write_stdin", "preview_url"},
+            "write_file": {"apply_patch"},
+            "append_file": {"apply_patch"},
+            "edit_file": {"apply_patch"},
+        }
+        workspace_names = set()
+        for source, replacements in workspace_tools.items():
+            if source in allowed_names:
+                workspace_names.update(replacements)
+        filtered = [
+            tool
+            for tool in tools
+            if tool.name in allowed_names
+            or (getattr(tool, "_koder_workspace_tool", False) and tool.name in workspace_names)
+        ]
 
     if agent_definition.memory and filtered:
         names = {tool.name for tool in filtered}
         for tool in tools:
             if (
                 tool.name in {"read_file", "write_file", "append_file", "edit_file"}
-                and tool.name not in names
-            ):
+                or (getattr(tool, "_koder_workspace_tool", False) and tool.name == "apply_patch")
+            ) and tool.name not in names:
                 filtered.append(tool)
                 names.add(tool.name)
 
@@ -782,7 +854,9 @@ def filter_tools_for_agent_definition(agent_definition: AgentDefinition, tools) 
         return []
     filtered = [tool for tool in filtered if tool.name not in denied_names]
     if agent_definition.permission_mode == "plan":
-        filtered = [tool for tool in filtered if tool.name not in FILE_WRITE_TOOLS]
+        filtered = [
+            tool for tool in filtered if tool.name not in FILE_WRITE_TOOLS | {"apply_patch"}
+        ]
     return filtered
 
 

@@ -37,7 +37,9 @@ from koder_agent.harness.commands.interactive import HarnessInteractiveCommandHa
 from koder_agent.harness.commands.next_view import order_menu_commands
 from koder_agent.harness.hooks.runtime import (
     dispatch_command_hooks,
+    dispatch_command_hooks_async,
     poll_file_change_hooks,
+    poll_file_change_hooks_async,
     update_watch_paths,
 )
 from koder_agent.harness.plugins.session_root import build_session_plugin_root, default_plugin_root
@@ -82,6 +84,7 @@ class _SchedulerBuilder:
     agent_service: Any = None
     initial_queue_factory: Callable[[str], Any] | None = None
     load_project_context: bool = False
+    settings_origin: Path | None = None
 
     def build(self, session_id: str, *, target: "_SessionSwitchTarget | None" = None):
         if target is None:
@@ -107,6 +110,14 @@ class _SchedulerBuilder:
             "plugin_root": self.plugin_root,
             "agent_service": self.agent_service,
         }
+        settings_origin = (
+            self.settings_origin if target is None else getattr(target, "settings_origin", None)
+        )
+        if (
+            settings_origin is not None
+            and Path(settings_origin).resolve() != Path(project_root).resolve()
+        ):
+            constructor_kwargs["settings_origin"] = settings_origin
         if self.initial_queue_factory is not None:
             initial_queue = self.initial_queue_factory(session_id)
             if initial_queue is not None:
@@ -127,12 +138,13 @@ class _SchedulerBuilder:
         scheduler.agent_definitions = agent_definitions
         return scheduler
 
-    def load_agent_definitions(self, cwd: Path) -> Any:
+    def load_agent_definitions(self, cwd: Path, *, settings_origin=None) -> Any:
         """Load definitions from the target project without mutating process cwd."""
         return get_agent_definitions(
             cwd=cwd,
             plugin_root=self.plugin_root,
             cli_agents_json=self.cli_agents_json,
+            **({"settings_origin": settings_origin} if settings_origin is not None else {}),
         )
 
 
@@ -146,6 +158,7 @@ class _SessionSwitchTarget:
     agent_definitions: Any = None
     todo_store: Any = None
     todo_key: tuple[str, str] | None = None
+    settings_origin: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +257,7 @@ class _SchedulerState:
             if require_success and (
                 getattr(self._scheduler, "_last_turn_errored", False)
                 or getattr(self._scheduler, "_last_turn_cancelled", False)
+                or getattr(self._scheduler, "_last_turn_paused", False) is True
             ):
                 raise _UnsuccessfulTurnError(
                     cancelled=bool(getattr(self._scheduler, "_last_turn_cancelled", False))
@@ -277,6 +291,10 @@ class _SchedulerState:
         its scheduler.
         """
         load_project_context = getattr(self.builder, "load_project_context", None)
+        from koder_agent.harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+        if prompt == CONTINUE_SANDBOX_RUN:
+            return prompt, kwargs
         if task_text is None:
             if load_project_context is None:
                 return prompt, kwargs
@@ -334,6 +352,11 @@ class _SchedulerState:
             if self._closed:
                 raise RuntimeError("Scheduler state is closed")
             previous = self._scheduler
+            if (
+                session_id == previous.session.session_id
+                and getattr(previous, "_managed_session_owner", None) is not None
+            ):
+                return previous
             replacement = None
             try:
                 if prepare_target is None:
@@ -342,6 +365,7 @@ class _SchedulerState:
                         agent_name=None,
                         agent_definition=getattr(self.builder, "agent_definition", None),
                         agent_definitions=getattr(self.builder, "agent_definitions", None),
+                        settings_origin=getattr(previous, "settings_origin", None),
                     )
                 else:
                     target = await prepare_target()
@@ -349,6 +373,8 @@ class _SchedulerState:
                     replacement = self.builder.build(session_id, target=target)
                 else:
                     replacement = self.builder.build(session_id)
+                if callable(inspect.getattr_static(replacement, "_claim_managed_session", None)):
+                    replacement._claim_managed_session()
                 prepared = (
                     await prepare_commit(replacement, target)
                     if prepare_commit is not None
@@ -582,10 +608,15 @@ class _SessionCleanupOwner:
         if self.agent_service is not None:
             await self.agent_service.aclose()
 
-    def _dispatch_session_end(self) -> None:
+    async def _dispatch_session_end(self) -> None:
+        from koder_agent.harness.sandbox.control import workspace_authority_scope
+
         # Prompt and agent hooks record their model requests into the ending session.
-        with scheduler_usage_scope(self.scheduler_state.scheduler, HOOK):
-            dispatch_command_hooks(
+        with (
+            scheduler_usage_scope(self.scheduler_state.scheduler, HOOK),
+            workspace_authority_scope(getattr(self.scheduler_state.scheduler, "sandbox", None)),
+        ):
+            await dispatch_command_hooks_async(
                 cwd=Path.cwd(),
                 event_name="SessionEnd",
                 match_value="other",
@@ -803,8 +834,14 @@ async def _prepare_session_switch_target(
         target_cwd = Path.cwd().resolve()
 
     load_definitions = getattr(builder, "load_agent_definitions", None)
+    from koder_agent.harness.sandbox.profile import remembered_settings_origin
+
+    settings_origin = await run_sync_owned(remembered_settings_origin, target_cwd, session_id)
     if callable(load_definitions):
-        agent_definitions = load_definitions(target_cwd)
+        agent_definitions = load_definitions(
+            target_cwd,
+            **({"settings_origin": settings_origin} if settings_origin != target_cwd else {}),
+        )
     else:
         agent_definitions = getattr(builder, "agent_definitions", None)
 
@@ -837,6 +874,7 @@ async def _prepare_session_switch_target(
         agent_definitions=agent_definitions,
         todo_store=todo_store,
         todo_key=todo_key,
+        settings_origin=settings_origin if settings_origin != target_cwd else None,
     )
 
 
@@ -1598,6 +1636,61 @@ def _turn_exit_code(scheduler) -> int:
     return 0
 
 
+def _live_hook_workspace(scheduler):
+    graph = getattr(scheduler, "composition", None)
+    workspace = (
+        graph.active_node.sandbox if graph is not None else getattr(scheduler, "sandbox", None)
+    )
+    if workspace is not None and (
+        workspace.policy.enabled
+        and workspace.policy.enhancement is not None
+        and workspace.policy.raw.get("executionMode", "workspace") == "workspace"
+    ):
+        return workspace
+    return None
+
+
+async def _dispatch_live_session_hook(scheduler, **arguments):
+    from koder_agent.harness.sandbox.control import workspace_authority_scope
+
+    workspace = _live_hook_workspace(scheduler)
+    with scheduler_usage_scope(scheduler, HOOK):
+        if workspace is None:
+            return dispatch_command_hooks(**arguments)
+        with workspace_authority_scope(workspace):
+            return await dispatch_command_hooks_async(**arguments)
+
+
+async def _poll_live_file_change_hooks(scheduler, cwd: Path) -> int:
+    from koder_agent.harness.sandbox.control import workspace_authority_scope
+
+    workspace = _live_hook_workspace(scheduler)
+    with scheduler_usage_scope(scheduler, HOOK):
+        if workspace is None:
+            return poll_file_change_hooks(cwd)
+        with workspace_authority_scope(workspace):
+            return await poll_file_change_hooks_async(cwd)
+
+
+async def _finalize_sandbox_for_output(scheduler) -> bool:
+    from inspect import getattr_static
+
+    if (
+        getattr_static(scheduler, "sandbox", None) is not None
+        or getattr_static(scheduler, "composition", None) is not None
+    ):
+        try:
+            await scheduler.close_sandbox()
+        except Exception:
+            scheduler._last_turn_errored = True
+            print(
+                "Sandbox cleanup failed; recovery metadata remains in the sandbox state directory.",
+                file=sys.stderr,
+            )
+            return False
+    return True
+
+
 async def _print_json_output(
     *, scheduler, result: str, output_format: str, structured_output=None, exit_code: int = 0
 ) -> int:
@@ -1612,6 +1705,9 @@ async def _print_json_output(
         payload["usage"] = usage_payload
     if structured_output is not None:
         payload["structured_output"] = structured_output
+    if getattr(scheduler, "_last_turn_paused", False) is True:
+        payload["status"] = "paused"
+        payload["approvals"] = scheduler._last_sandbox_approvals
     if exit_code:
         payload["is_error"] = True
         payload["exit_code"] = exit_code
@@ -1660,6 +1756,7 @@ async def run_harness_session_flow(
     first_arg: Optional[str],
     argv: list[str],
     permission_service=None,
+    sandbox_runtime=None,
 ) -> int:
     from koder_agent.core.session import EnhancedSQLiteSession
     from koder_agent.ui.startup import current_startup_terminal
@@ -1671,10 +1768,24 @@ async def run_harness_session_flow(
     parser = _build_cli_parser(first_arg)
     args = parser.parse_args(argv)
     console = _session_output_console(getattr(args, "output_format", "text"))
+    if getattr(args, "command", None) == "vault":
+        from koder_agent.harness.auth.vault_commands import handle_vault_subcommand
+
+        return await handle_vault_subcommand(args, runtime=sandbox_runtime)
     if getattr(args, "command", None) == "config":
         from koder_agent.harness.config.commands import handle_config_subcommand
 
         return await handle_config_subcommand(args)
+
+    if (
+        getattr(args, "vault_unlock_fd", None) is not None
+        and getattr(args, "command", None) != "auth"
+    ):
+        from koder_agent.harness.auth.vault_commands import unlock_vault
+        from koder_agent.harness.sandbox.control import SandboxControlRuntime
+
+        sandbox_runtime = sandbox_runtime or SandboxControlRuntime()
+        await unlock_vault(sandbox_runtime.vault, descriptor=args.vault_unlock_fd)
 
     is_subcommand = first_arg in {
         "config",
@@ -1780,7 +1891,7 @@ async def run_harness_session_flow(
     if args.command == "auth":
         from koder_agent.harness.auth.commands import handle_auth_subcommand
 
-        return await handle_auth_subcommand(args)
+        return await handle_auth_subcommand(args, runtime=sandbox_runtime)
 
     if args.command == "agents":
         from koder_agent.harness.agents.commands import handle_agents_subcommand
@@ -1908,16 +2019,20 @@ async def run_harness_session_flow(
         target_cwd = recorded_path.resolve()
 
     selected_agent_name = getattr(args, "agent", None)
+    from koder_agent.harness.sandbox.profile import remembered_settings_origin
+
+    settings_origin = await run_sync_owned(remembered_settings_origin, target_cwd, args.session)
     if not selected_agent_name:
         selected_agent_name = recorded_agent_name
     if not selected_agent_name:
-        selected_agent_name = get_configured_agent_name(str(target_cwd))
+        selected_agent_name = get_configured_agent_name(str(settings_origin))
 
     selected_agent = None
     agent_definitions = get_agent_definitions(
         cwd=target_cwd,
         plugin_root=effective_plugin_root,
         cli_agents_json=cli_agents_json,
+        **({"settings_origin": settings_origin} if settings_origin != target_cwd else {}),
     )
     if selected_agent_name:
         selected_agent = resolve_agent_definition(selected_agent_name, agent_definitions)
@@ -2086,7 +2201,9 @@ async def run_harness_session_flow(
 
     from koder_agent.harness.agents.service import AgentService
 
-    app_agent_service = AgentService(permission_service=permission_service)
+    app_agent_service = AgentService(
+        permission_service=permission_service, sandbox_runtime=sandbox_runtime
+    )
     scheduler_builder = _SchedulerBuilder(
         scheduler_type=AgentScheduler,
         initial_queue_factory=(
@@ -2104,6 +2221,7 @@ async def run_harness_session_flow(
         wire_approver=_wire_interactive_approver,
         agent_service=app_agent_service,
         load_project_context=not bare_mode,
+        settings_origin=settings_origin if settings_origin != target_cwd else None,
     )
     scheduler_state = _SchedulerState.create(scheduler_builder, args.session)
     scheduler = scheduler_state.scheduler
@@ -2125,6 +2243,8 @@ async def run_harness_session_flow(
     # load_mcp_servers() runs (which happens lazily on first agent call).
     # load_mcp_servers() will pick up the existing router from the handler.
     try:
+        if callable(inspect.getattr_static(scheduler, "_claim_managed_session", None)):
+            scheduler._claim_managed_session()
         if channel_entries:
             from koder_agent.harness.channels.inbox import (
                 ChannelInbox,
@@ -2237,6 +2357,20 @@ async def run_harness_session_flow(
         cleanup_owner.teammate_runner = getattr(command_handler, "in_process_teammate_runner", None)
         if not bare_mode:
             session_start_source = "resume" if resume_value else "startup"
+            from koder_agent.harness.sandbox.coverage import require_covered_hooks
+            from koder_agent.harness.sandbox_settings import (
+                agent_sandbox_options,
+                resolve_sandbox_policy,
+            )
+
+            startup_policy = await run_sync_owned(
+                resolve_sandbox_policy,
+                Path.cwd(),
+                **agent_sandbox_options(
+                    selected_agent, origin=Path.cwd(), settings_origin=settings_origin
+                ),
+            )
+            await run_sync_owned(require_covered_hooks, startup_policy, Path.cwd())
             # Hook model requests outside a turn record into the live session.
             with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
                 session_start_result = dispatch_command_hooks(
@@ -2586,11 +2720,23 @@ async def run_harness_session_flow(
                             console, f"[dim]Switched to session: {new_session_id}[/dim]"
                         )
                     else:
+                        active_scheduler = scheduler_state.scheduler
+                        clean = await _finalize_sandbox_for_output(active_scheduler)
+                        command_exit_code = (
+                            (
+                                _turn_exit_code(active_scheduler)
+                                if prompt.strip() == "/sandbox continue"
+                                else 0
+                            )
+                            if clean
+                            else 1
+                        )
                         if getattr(args, "output_format", "text") in {"json", "stream-json"}:
                             return await _print_json_output(
                                 scheduler=scheduler,
                                 result=slash_response,
                                 output_format=getattr(args, "output_format", "text"),
+                                exit_code=command_exit_code,
                             )
                         print_reflowable(
                             console,
@@ -2600,6 +2746,8 @@ async def run_harness_session_flow(
                                 border_style="green",
                             ),
                         )
+                        if command_exit_code:
+                            return command_exit_code
             elif prompt.lstrip().startswith("!"):
                 shell_command = prompt.lstrip()[1:].strip()
                 run_in_background = False
@@ -2641,18 +2789,18 @@ async def run_harness_session_flow(
                 if json_schema is not None:
                     prompt = _augment_prompt_for_json_schema(prompt, json_schema)
                 # Hook model requests before the turn record into the live session.
-                with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
-                    poll_file_change_hooks(Path.cwd())
-                    submit_result = dispatch_command_hooks(
-                        cwd=Path.cwd(),
-                        event_name="UserPromptSubmit",
-                        match_value=None,
-                        payload={
-                            "event": "UserPromptSubmit",
-                            "prompt": prompt,
-                            "session_id": args.session,
-                        },
-                    )
+                await _poll_live_file_change_hooks(scheduler_state.scheduler, Path.cwd())
+                submit_result = await _dispatch_live_session_hook(
+                    scheduler_state.scheduler,
+                    cwd=Path.cwd(),
+                    event_name="UserPromptSubmit",
+                    match_value=None,
+                    payload={
+                        "event": "UserPromptSubmit",
+                        "prompt": prompt,
+                        "session_id": args.session,
+                    },
+                )
                 if submit_result.blocked:
                     print_reflowable(
                         console,
@@ -2761,21 +2909,27 @@ async def run_harness_session_flow(
                             task_text=request_text,
                         )
                     except Exception as exc:
-                        with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
-                            dispatch_command_hooks(
-                                cwd=Path.cwd(),
-                                event_name="StopFailure",
-                                match_value="unknown",
-                                payload={
-                                    "event": "StopFailure",
-                                    "last_assistant_message": str(exc),
-                                    "session_id": args.session,
-                                },
-                            )
+                        await _dispatch_live_session_hook(
+                            scheduler_state.scheduler,
+                            cwd=Path.cwd(),
+                            event_name="StopFailure",
+                            match_value="unknown",
+                            payload={
+                                "event": "StopFailure",
+                                "last_assistant_message": str(exc),
+                                "session_id": args.session,
+                            },
+                        )
                         raise
-                exit_code = _turn_exit_code(scheduler_state.scheduler)
+                active_scheduler = scheduler_state.scheduler
+                await _finalize_sandbox_for_output(active_scheduler)
+                exit_code = _turn_exit_code(active_scheduler)
                 structured_output = None
-                if json_schema is not None and exit_code == 0:
+                if (
+                    json_schema is not None
+                    and exit_code == 0
+                    and getattr(active_scheduler, "_last_turn_paused", False) is not True
+                ):
                     try:
                         structured_output = _extract_structured_output(response, json_schema)
                     except ValueError as exc:
@@ -2871,8 +3025,7 @@ async def run_harness_session_flow(
                     cleanup_owner.skip_auto_dream = True
                     break
                 _pr_poller.touch()
-                with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
-                    poll_file_change_hooks(Path.cwd())
+                await _poll_live_file_change_hooks(scheduler_state.scheduler, Path.cwd())
 
                 if user_input.strip().lower() in {"exit", "quit"}:
                     break
@@ -2998,17 +3151,17 @@ async def run_harness_session_flow(
                             print_reflowable(console, Text(result))
                             await interactive_prompt.refresh_prompt_suggestion(user_input, result)
                         else:
-                            with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
-                                submit_result = dispatch_command_hooks(
-                                    cwd=Path.cwd(),
-                                    event_name="UserPromptSubmit",
-                                    match_value=None,
-                                    payload={
-                                        "event": "UserPromptSubmit",
-                                        "prompt": user_input,
-                                        "session_id": args.session,
-                                    },
-                                )
+                            submit_result = await _dispatch_live_session_hook(
+                                scheduler_state.scheduler,
+                                cwd=Path.cwd(),
+                                event_name="UserPromptSubmit",
+                                match_value=None,
+                                payload={
+                                    "event": "UserPromptSubmit",
+                                    "prompt": user_input,
+                                    "session_id": args.session,
+                                },
+                            )
                             if submit_result.blocked:
                                 print_reflowable(
                                     console,
@@ -3046,17 +3199,17 @@ async def run_harness_session_flow(
                                     response,
                                 )
                             except Exception as exc:
-                                with scheduler_usage_scope(scheduler_state.scheduler, HOOK):
-                                    dispatch_command_hooks(
-                                        cwd=Path.cwd(),
-                                        event_name="StopFailure",
-                                        match_value="unknown",
-                                        payload={
-                                            "event": "StopFailure",
-                                            "last_assistant_message": str(exc),
-                                            "session_id": args.session,
-                                        },
-                                    )
+                                await _dispatch_live_session_hook(
+                                    scheduler_state.scheduler,
+                                    cwd=Path.cwd(),
+                                    event_name="StopFailure",
+                                    match_value="unknown",
+                                    payload={
+                                        "event": "StopFailure",
+                                        "last_assistant_message": str(exc),
+                                        "session_id": args.session,
+                                    },
+                                )
                                 print_reflowable(
                                     console,
                                     Panel(

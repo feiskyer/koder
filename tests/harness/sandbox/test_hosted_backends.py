@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import types
 from pathlib import Path
 
@@ -21,6 +23,8 @@ HOSTED_BACKENDS = (
     "e2b",
     "modal",
     "vercel",
+    "blaxel",
+    "daytona",
 )
 
 
@@ -49,6 +53,8 @@ def _patch_backend_module(monkeypatch, backend_id: str):
     )
 
     def fake_import_module(name: str):
+        if name in spec.dependency_modules:
+            return types.SimpleNamespace()
         if name == spec.module:
             return module
         if name == "docker":
@@ -69,6 +75,97 @@ def test_hosted_backend_status_reports_missing_credentials_without_secret_values
     assert status.available is False
     assert "CLOUDFLARE_SANDBOX_WORKER_URL" in rendered
     assert "secret-should-not-appear" not in rendered
+
+
+def test_backend_import_diagnostics_do_not_copy_sdk_exception_secrets(monkeypatch):
+    from koder_agent.harness.sandbox import registry
+
+    def fail(_name):
+        raise RuntimeError("malformed credential: synthetic-import-secret")
+
+    monkeypatch.setattr(registry.importlib, "import_module", fail)
+    status = get_backend_status("blaxel")
+    assert not status.available
+    assert "RuntimeError" in status.reason
+    assert "synthetic-import-secret" not in str(status)
+
+
+def test_blaxel_probe_accepts_the_published_core_sandbox_package_layout(
+    tmp_path, python_child_environment
+):
+    package = tmp_path / "blaxel"
+    for directory in (package, package / "core", package / "core" / "sandbox"):
+        directory.mkdir()
+        (directory / "__init__.py").write_text("")
+    code = """
+import os
+os.environ['BL_API_KEY'] = 'synthetic-key'
+os.environ['BL_WORKSPACE'] = 'synthetic-workspace'
+from koder_agent.harness.sandbox.registry import get_backend_status
+status = get_backend_status('blaxel')
+assert status.available, status.reason
+print('published layout accepted')
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=python_child_environment,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "published layout accepted" in result.stdout
+
+
+def test_cloudflare_worker_configuration_does_not_require_duplicate_environment_setting(
+    monkeypatch,
+):
+    _patch_backend_module(monkeypatch, "cloudflare")
+    monkeypatch.delenv("CLOUDFLARE_SANDBOX_WORKER_URL", raising=False)
+    monkeypatch.setenv("KODER_TEST_WORKER", "https://worker.example")
+    for value in ("https://worker.example", {"$env": "KODER_TEST_WORKER"}):
+        status = get_backend_status("cloudflare", client_options={"worker_url": value})
+        assert status.available
+        assert not status.credential_errors
+
+
+@pytest.mark.parametrize("auth", ["oidc", "access_token", "missing_scope"])
+def test_vercel_availability_uses_provider_credential_resolution(monkeypatch, auth):
+    import base64
+    import json
+
+    _patch_backend_module(monkeypatch, "vercel")
+    for name in (
+        "VERCEL_TOKEN",
+        "VERCEL_OIDC_TOKEN",
+        "VERCEL_PROJECT_ID",
+        "VERCEL_TEAM_ID",
+        "KODER_SANDBOX_VERCEL_PROJECT_ID",
+        "KODER_SANDBOX_VERCEL_TEAM_ID",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if auth == "oidc":
+        payload = (
+            base64.urlsafe_b64encode(
+                json.dumps({"project_id": "prj_fixture", "owner_id": "team_fixture"}).encode()
+            )
+            .decode()
+            .rstrip("=")
+        )
+        monkeypatch.setenv("VERCEL_OIDC_TOKEN", f"e30.{payload}.synthetic-signature")
+    else:
+        monkeypatch.setenv("VERCEL_TOKEN", "synthetic-access-token")
+        if auth == "access_token":
+            monkeypatch.setenv("VERCEL_PROJECT_ID", "prj_fixture")
+            monkeypatch.setenv("VERCEL_TEAM_ID", "team_fixture")
+    status = get_backend_status("vercel")
+    assert status.available is (auth != "missing_scope"), status.reason
+    assert "synthetic-access-token" not in str(status)
+    assert "synthetic-signature" not in str(status)
+    if auth == "access_token":
+        _, options = create_backend_client_and_options("vercel")
+        assert options.kwargs == {"project_id": "prj_fixture", "team_id": "team_fixture"}
 
 
 def test_modal_backend_status_requires_local_auth(monkeypatch):
@@ -176,6 +273,13 @@ def test_hosted_backend_status_reports_missing_credentials(backend_id, monkeypat
             {"token": "vercel-token"},
             {"project_id": "project-123", "team_id": "team-123"},
         ),
+        ("blaxel", {"BL_API_KEY": "synthetic-blaxel"}, {"token": "synthetic-blaxel"}, {}),
+        (
+            "daytona",
+            {"DAYTONA_API_KEY": "synthetic-daytona", "DAYTONA_API_URL": "https://daytona.example"},
+            {"api_key": "synthetic-daytona", "api_url": "https://daytona.example"},
+            {},
+        ),
     ),
 )
 def test_hosted_backend_options_are_constructed(
@@ -198,7 +302,47 @@ def test_docker_backend_options_are_constructed(monkeypatch):
     client, options = create_backend_client_and_options("docker")
 
     assert client.args == ("docker-client",)
-    assert options.kwargs == {"image": "python:test"}
+    assert options.kwargs == {"image": "python:test", "network_mode": None}
+
+
+@pytest.mark.parametrize("network_access", (False, True))
+def test_docker_network_access_is_wired_to_sdk_option(network_access, monkeypatch):
+    _patch_backend_module(monkeypatch, "docker")
+    policy = SandboxPolicy(mode="workspace-write", backend="docker", network_access=network_access)
+
+    _, options = create_backend_client_and_options("docker", policy=policy)
+
+    assert options.kwargs["network_mode"] == (None if network_access else "none")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("network_access", (False, True))
+async def test_real_docker_sdk_applies_network_policy_at_container_creation(
+    network_access, monkeypatch
+):
+    import docker
+    from agents.sandbox import Manifest
+
+    requests = []
+    container = types.SimpleNamespace(id="synthetic-container", start=lambda: None)
+
+    def create_container(**kwargs):
+        requests.append(kwargs)
+        return container
+
+    transport = types.SimpleNamespace(
+        images=types.SimpleNamespace(get=lambda _image: object()),
+        containers=types.SimpleNamespace(create=create_container),
+    )
+    monkeypatch.setattr(docker, "from_env", lambda: transport)
+    policy = SandboxPolicy(mode="workspace-write", backend="docker", network_access=network_access)
+    client, options = create_backend_client_and_options("docker", policy=policy)
+
+    session = await client.create(manifest=Manifest(), options=options)
+
+    assert len(requests) == 1
+    assert requests[0].get("network_mode") == (None if network_access else "none")
+    assert session.state.network_mode == (None if network_access else "none")
 
 
 @pytest.mark.parametrize(

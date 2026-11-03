@@ -44,3 +44,16 @@ def _isolated_user_home(tmp_path_factory, monkeypatch):
     theme.reset_theme()
     yield home
     theme.reset_theme()
+
+
+@pytest.fixture
+def color_terminal(monkeypatch):
+    """Color assertions opt into a colored terminal regardless of the runner."""
+    from koder_agent.ui import theme
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("KODER_UI_THEME", "dark")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    theme.reset_theme()
+    yield
+    theme.reset_theme()

@@ -407,14 +407,16 @@ async def test_edit_and_write_prompts_preview_a_diff(tmp_path, monkeypatch):
     broker.submit("n")
     await task
 
-    task, prompt = await _pending_prompt(
-        broker, "write_file", {"path": "exists.txt", "content": "new line\nkeep\n"}
-    )
-    assert prompt.action == "Write file"
-    assert prompt.preview.old == "old line\nkeep\n"
-    assert prompt.preview.new == "new line\nkeep\n"
-    broker.submit("n")
-    await task
+    for content in ("new line\nkeep\n", ""):
+        task, prompt = await _pending_prompt(
+            broker, "write_file", {"path": "exists.txt", "content": content}
+        )
+        assert prompt.action == "Write file"
+        assert prompt.preview.kind == "diff"
+        assert prompt.preview.old == "old line\nkeep\n"
+        assert prompt.preview.new == content
+        broker.submit("n")
+        await task
 
     task, prompt = await _pending_prompt(
         broker, "write_file", {"path": "fresh.txt", "content": "hello\n"}
@@ -422,6 +424,29 @@ async def test_edit_and_write_prompts_preview_a_diff(tmp_path, monkeypatch):
     assert (prompt.preview.old, prompt.preview.new) == ("", "hello\n")
     broker.submit("n")
     await task
+
+
+@pytest.mark.asyncio
+async def test_write_without_text_content_has_no_host_diff_preview(monkeypatch):
+    from koder_agent.harness.permissions import interactive_approver
+
+    def reject_host_read(_path):
+        pytest.fail("A request without text content must not read a host preview source")
+
+    monkeypatch.setattr(interactive_approver, "_existing_text", reject_host_read)
+    broker = ApprovalBroker()
+    broker.activate()
+    for fields in ({}, {"content": None}):
+        task, prompt = await _pending_prompt(
+            broker, "write_file", {"path": "authority/repo/fetched.bin", **fields}
+        )
+        assert prompt.target == "authority/repo/fetched.bin"
+        assert prompt.preview.kind == "text"
+        assert prompt.preview.text == (
+            "authority/repo/fetched.bin\nThis request does not include a text preview."
+        )
+        broker.submit("n")
+        assert await task == "deny"
 
 
 @pytest.mark.asyncio

@@ -371,9 +371,9 @@ for result artifacts and exact boundaries, and
 
 - API keys should live in environment variables or local user config, not project files.
 - OAuth tokens and cached provider model lists are stored under `~/.koder/tokens/`.
-- Sessions, transcripts, goals, memories, scheduled tasks, agents, and teams are stored locally under `~/.koder/` and project `.koder/` paths.
+- Conversation history, goals, scheduled tasks, agent definitions, teams, and host memory are stored locally under `~/.koder/` and project `.koder/` paths. Sandbox files and optional sandbox memory use the configured compute and snapshot storage.
 - Koder does not upload sessions to a Koder-hosted service. Model requests still go to the provider you configure.
-- Shell, file, MCP, and teammate operations are mediated by local permission and sandbox policy. Foreground shell commands can use a real sandbox backend when `/sandbox status` reports that backend as available.
+- Shell, file, MCP, and teammate operations use Koder's permission policy. In sandbox workspace mode, model file tools and commands share a persistent sandbox; MCP and orchestration stay on the host. `/sandbox status` reports the selected backend and its policy limits.
 
 Use these commands to inspect boundaries:
 
@@ -400,7 +400,8 @@ See [Sandbox Guide](docs/sandbox.md) and [Permissions and Privacy](docs/permissi
 - [Skills, Plugins, and MCP](docs/extensions.md) - extending Koder with skills, plugins, MCP servers, channels, and Magic Docs
 - [Permissions and Privacy](docs/permissions-and-privacy.md) - approvals, sandbox policy, managed settings, workspace roots, and data boundaries
 - [Hooks](docs/hooks.md) - run your own commands on session, tool, permission, and agent lifecycle events
-- [Sandbox Guide](docs/sandbox.md) - shell sandbox backends, status fields, configuration, and troubleshooting
+- [Sandbox Guide](docs/sandbox.md) - persistent workspaces, backends, recovery, and troubleshooting
+- [Sandbox Files and Storage](docs/sandbox-storage.md) - local files, snapshots, and optional cloud storage mounts
 - [Voice Mode](docs/voice-mode.md) - voice dictation setup and provider-specific notes
 - [Command Reference](docs/commands.md) - complete slash-command catalog
 

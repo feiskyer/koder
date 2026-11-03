@@ -345,6 +345,29 @@ def get_active_restrictions() -> Optional[SkillRestrictions]:
     return _active_restrictions.get()
 
 
+def snapshot_skill_restrictions() -> dict[str, Any] | None:
+    current = get_active_restrictions()
+    if current is None or not current.loaded_skills:
+        return None
+    return {
+        "loaded_skills": list(current.loaded_skills),
+        "allowed_tools": sorted(current.allowed_tools),
+    }
+
+
+def restore_skill_restrictions(snapshot: dict[str, Any] | None) -> None:
+    if snapshot is None:
+        return
+    current = get_active_restrictions()
+    if current is None:
+        current = SkillRestrictions()
+        _active_restrictions.set(current)
+    current.allowed_tools.update(snapshot["allowed_tools"])
+    for name in snapshot["loaded_skills"]:
+        if name not in current.loaded_skills:
+            current.loaded_skills.append(name)
+
+
 def get_skill_activation_block_message(
     tool_name: str,
     call_id: str | None,

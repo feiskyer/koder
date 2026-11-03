@@ -13,13 +13,28 @@ from typing import Any, Callable, ContextManager
 
 from filelock import FileLock
 
-from koder_agent.harness.agents.hooks import dispatch_project_hook_event
+from koder_agent.harness.agents.hooks import (
+    dispatch_project_hook_event,
+    dispatch_project_hook_event_async,
+)
 from koder_agent.utils.atomic_file import write_text_atomic
 
 from .runtime import default_tasks_root
 
 TERMINAL_STATES = frozenset({"completed", "failed", "cancelled"})
 TASK_STATES = TERMINAL_STATES | {"pending", "in_progress"}
+
+
+def _workspace_hooks() -> bool:
+    from koder_agent.harness.sandbox.control import current_workspace_owner
+
+    workspace = current_workspace_owner()
+    return (
+        workspace is not None
+        and workspace.policy.enabled
+        and workspace.policy.enhancement is not None
+        and workspace.policy.raw.get("executionMode", "workspace") == "workspace"
+    )
 
 
 def _utc_now_iso() -> str:
@@ -187,6 +202,53 @@ class TeamTaskService:
         active_form: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> TeamTaskRecord:
+        task = self._prepare_create_task(
+            subject,
+            description=description,
+            blocked_by=blocked_by,
+            active_form=active_form,
+            metadata=metadata,
+        )
+        hook_result = dispatch_project_hook_event(**self._created_hook_arguments(task))
+        return self._commit_create_task(task, hook_result)
+
+    async def create_task_async(
+        self,
+        subject: str,
+        *,
+        description: str = "",
+        blocked_by: list[str] | None = None,
+        active_form: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> TeamTaskRecord:
+        """Create a task after its workspace hook accepts it on the owner loop."""
+        if not _workspace_hooks():
+            return self.create_task(
+                subject,
+                description=description,
+                blocked_by=blocked_by,
+                active_form=active_form,
+                metadata=metadata,
+            )
+        task = self._prepare_create_task(
+            subject,
+            description=description,
+            blocked_by=blocked_by,
+            active_form=active_form,
+            metadata=metadata,
+        )
+        hook_result = await dispatch_project_hook_event_async(**self._created_hook_arguments(task))
+        return self._commit_create_task(task, hook_result)
+
+    def _prepare_create_task(
+        self,
+        subject: str,
+        *,
+        description: str,
+        blocked_by: list[str] | None,
+        active_form: str | None,
+        metadata: dict[str, Any] | None,
+    ) -> TeamTaskRecord:
         with self._transaction():
             existing = self._list_tasks()
             hwm_path = self.task_dir / ".highwatermark"
@@ -194,7 +256,7 @@ class TeamTaskService:
             next_id = str(max([hwm, *(int(task.id) for task in existing)]) + 1)
             # Reserve the ID, not a runnable task, before invoking external hooks.
             write_text_atomic(hwm_path, next_id)
-            task = TeamTaskRecord.create(
+            return TeamTaskRecord.create(
                 task_id=next_id,
                 subject=subject,
                 description=description,
@@ -202,11 +264,13 @@ class TeamTaskService:
                 active_form=active_form,
                 metadata=metadata,
             )
-        hook_result = dispatch_project_hook_event(
-            cwd=self.cwd,
-            event_name="TaskCreated",
-            match_value=task.id,
-            payload={
+
+    def _created_hook_arguments(self, task: TeamTaskRecord) -> dict[str, Any]:
+        return {
+            "cwd": self.cwd,
+            "event_name": "TaskCreated",
+            "match_value": task.id,
+            "payload": {
                 "event": "TaskCreated",
                 "team_name": self.team_name,
                 "task_id": task.id,
@@ -214,7 +278,9 @@ class TeamTaskService:
                 "description": task.description,
                 "blocked_by": task.blocked_by,
             },
-        )
+        }
+
+    def _commit_create_task(self, task: TeamTaskRecord, hook_result: Any) -> TeamTaskRecord:
         if getattr(hook_result, "blocked", False):
             raise RuntimeError(hook_result.block_reason or "Task creation blocked by hook")
         with self._transaction():
@@ -241,6 +307,87 @@ class TeamTaskService:
         Completion without expected_claim remains the administrative public API;
         executors must supply the owner and claim ID they actually ran.
         """
+        existing, updated = self._prepare_update_task(
+            task_id,
+            subject=subject,
+            description=description,
+            status=status,
+            owner=owner,
+            blocks=blocks,
+            blocked_by=blocked_by,
+            active_form=active_form,
+            metadata=metadata,
+            expected_claim=expected_claim,
+        )
+        if existing is None:
+            return updated
+        hook_result = dispatch_project_hook_event(
+            **self._completed_hook_arguments(task_id, updated)
+        )
+        return self._commit_completion(existing, updated, hook_result)
+
+    async def update_task_async(
+        self,
+        task_id: str,
+        *,
+        subject: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+        owner: str | None = None,
+        blocks: list[str] | None = None,
+        blocked_by: list[str] | None = None,
+        active_form: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        expected_claim: tuple[str, str] | None = None,
+    ) -> TeamTaskRecord:
+        """Edit a task while awaiting completion hooks outside its transaction."""
+        if not _workspace_hooks():
+            return self.update_task(
+                task_id,
+                subject=subject,
+                description=description,
+                status=status,
+                owner=owner,
+                blocks=blocks,
+                blocked_by=blocked_by,
+                active_form=active_form,
+                metadata=metadata,
+                expected_claim=expected_claim,
+            )
+        existing, updated = self._prepare_update_task(
+            task_id,
+            subject=subject,
+            description=description,
+            status=status,
+            owner=owner,
+            blocks=blocks,
+            blocked_by=blocked_by,
+            active_form=active_form,
+            metadata=metadata,
+            expected_claim=expected_claim,
+        )
+        if existing is None:
+            return updated
+        hook_result = await dispatch_project_hook_event_async(
+            **self._completed_hook_arguments(task_id, updated)
+        )
+        return self._commit_completion(existing, updated, hook_result)
+
+    def _prepare_update_task(
+        self,
+        task_id: str,
+        *,
+        subject: str | None,
+        description: str | None,
+        status: str | None,
+        owner: str | None,
+        blocks: list[str] | None,
+        blocked_by: list[str] | None,
+        active_form: str | None,
+        metadata: dict[str, Any] | None,
+        expected_claim: tuple[str, str] | None,
+    ) -> tuple[TeamTaskRecord | None, TeamTaskRecord]:
+        """Write ordinary edits immediately; stage only new completions for a hook."""
         if status is not None and status not in TASK_STATES:
             raise ValueError(f"Invalid task status: {status}")
         with self._transaction():
@@ -288,25 +435,32 @@ class TeamTaskService:
                 updated_at=_utc_now_iso(),
             )
             if existing.status == "completed" or updated.status != "completed":
-                return self._write_task(updated)
-        # Hooks see the old state. A rejection never rolls back somebody else's
-        # newer write; an accepted hook still needs a fresh snapshot comparison.
-        hook_result = dispatch_project_hook_event(
-            cwd=self.cwd,
-            event_name="TaskCompleted",
-            match_value=task_id,
-            payload={
+                return None, self._write_task(updated)
+        return existing, updated
+
+    def _completed_hook_arguments(self, task_id: str, updated: TeamTaskRecord) -> dict[str, Any]:
+        return {
+            "cwd": self.cwd,
+            "event_name": "TaskCompleted",
+            "match_value": task_id,
+            "payload": {
                 "event": "TaskCompleted",
                 "team_name": self.team_name,
                 "task_id": updated.id,
                 "subject": updated.subject,
                 "owner": updated.owner,
             },
-        )
+        }
+
+    def _commit_completion(
+        self, existing: TeamTaskRecord, updated: TeamTaskRecord, hook_result: Any
+    ) -> TeamTaskRecord:
+        # Hooks see the old state. A rejection never rolls back somebody else's
+        # newer write; an accepted hook still needs a fresh snapshot comparison.
         if getattr(hook_result, "blocked", False):
             raise RuntimeError(hook_result.block_reason or "Task completion blocked by hook")
         with self._transaction():
-            if self._read_task(self._task_path(task_id)) != existing:
+            if self._read_task(self._task_path(updated.id)) != existing:
                 raise RuntimeError("Task changed during completion hook")
             return self._write_task(updated)
 
@@ -317,6 +471,18 @@ class TeamTaskService:
         if not claim_id:
             raise ValueError("Claim outcome requires a claim ID")
         return self.update_task(task_id, status=status, expected_claim=(owner, claim_id))
+
+    async def finish_claim_async(
+        self, task_id: str, owner: str, claim_id: str, status: str
+    ) -> TeamTaskRecord:
+        """Publish this attempt's terminal outcome after its owned completion hook."""
+        if status not in TERMINAL_STATES:
+            raise ValueError("Claim outcome must be terminal")
+        if not claim_id:
+            raise ValueError("Claim outcome requires a claim ID")
+        return await self.update_task_async(
+            task_id, status=status, expected_claim=(owner, claim_id)
+        )
 
     def cancel_owner_tasks(self, owner: str) -> None:
         """Retain revoked work as cancelled; a new attempt requires explicit retry."""
@@ -329,6 +495,10 @@ class TeamTaskService:
 
     def update_status(self, task_id: str, status: str) -> TeamTaskRecord:
         return self.update_task(task_id, status=status)
+
+    async def update_status_async(self, task_id: str, status: str) -> TeamTaskRecord:
+        """Update status using the workspace-aware completion path."""
+        return await self.update_task_async(task_id, status=status)
 
     def block_task(self, from_task_id: str, to_task_id: str) -> bool:
         with self._transaction():

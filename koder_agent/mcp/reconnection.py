@@ -7,7 +7,7 @@ import inspect
 import logging
 import weakref
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from .iterators import closing_async_iterator
@@ -28,6 +28,7 @@ class _RetirementRecord:
     server: Any
     wait_until_idle: Callable[[], Awaitable[None]] | None = None
     retire_requested: bool = False
+    force_cleanup: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class RetirementOwner:
@@ -124,6 +125,8 @@ class RetirementOwner:
                 target_record.retire_requested = (
                     target_record.retire_requested or record.retire_requested
                 )
+                if record.force_cleanup.is_set():
+                    target_record.force_cleanup.set()
             self._records.pop(key, None)
             transferred += 1
         return transferred
@@ -165,9 +168,23 @@ class RetirementOwner:
         task = asyncio.current_task()
         try:
             if record.wait_until_idle is not None:
-                await record.wait_until_idle()
-                # Once the transport is idle, do not retain a closure that may
-                # keep its former LiveMCPServer handle reachable across retries.
+                if not record.force_cleanup.is_set():
+                    idle = asyncio.create_task(record.wait_until_idle())
+                    forced = asyncio.create_task(record.force_cleanup.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            (idle, forced), return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if idle in done:
+                            await idle
+                    finally:
+                        # These are bookkeeping waits, never the business call.
+                        for waiter in (idle, forced):
+                            if not waiter.done():
+                                waiter.cancel()
+                        await asyncio.gather(idle, forced, return_exceptions=True)
+                # The lease drained, or explicit credential revocation now
+                # closes the transport to interrupt its remaining requests.
                 record.wait_until_idle = None
             cleanup = getattr(server, "cleanup", None)
             if cleanup is not None:
@@ -189,6 +206,7 @@ class RetirementOwner:
         server: Any,
         *,
         wait_until_idle: Callable[[], Awaitable[None]] | None = None,
+        force: bool = False,
     ) -> asyncio.Task[None] | None:
         """Retain *server* and start one cleanup attempt."""
         if self._is_closed(server):
@@ -197,6 +215,8 @@ class RetirementOwner:
         key = id(server)
         record = self._records[key]
         record.retire_requested = True
+        if force:
+            record.force_cleanup.set()
         task = self._tasks.get(key)
         if task is None:
             task = asyncio.create_task(self._retirement_attempt(record))
@@ -212,6 +232,10 @@ class RetirementOwner:
             if task is not None:
                 tasks.append(task)
         return tasks
+
+    def _force_retire_all(self) -> None:
+        for record in tuple(self._records.values()):
+            self.retire(record.server, force=True)
 
     async def drain(self, *, max_attempts: int = _MAX_RETIREMENT_DRAIN_ATTEMPTS) -> None:
         """Retry pending cleanup a bounded number of times.
@@ -342,6 +366,7 @@ class LiveMCPServer:
         self._retirement_owner = retirement_owner or RetirementOwner()
         self._retirement_owner.adopt(server)
         self._current = server
+        self._workspace_suspended = False
         self._state_lock = asyncio.Lock()
         self._transition_lock = asyncio.Lock()
         self._active_calls: dict[int, int] = {}
@@ -442,7 +467,7 @@ class LiveMCPServer:
     async def _acquire_current(self) -> Any:
         async with self._state_lock:
             server = self._current
-            if server is None:
+            if server is None or self._workspace_suspended:
                 raise RuntimeError(f"MCP server '{self.name}' is closed")
             key = id(server)
             self._active_calls[key] = self._active_calls.get(key, 0) + 1
@@ -464,9 +489,17 @@ class LiveMCPServer:
         server = await self._acquire_current()
         try:
             method = getattr(server, method_name)
-            return await method(*args, **kwargs)
+            result = await method(*args, **kwargs)
+            self._check_retired_transport(server)
+            return result
         finally:
             await self._release(server)
+
+    def _check_retired_transport(self, server):
+        if self._retirement_owner._is_closed(server):
+            error = PermissionError("MCP transport was retired before its result was delivered")
+            error.unsafe_to_replay = True
+            raise error
 
     @staticmethod
     def _resolve_server_callable(
@@ -503,6 +536,7 @@ class LiveMCPServer:
                     f"MCP server method '{'.'.join(attribute_path)}' returns an async iterator; "
                     "consume it with 'async for'"
                 )
+            self._check_retired_transport(server)
             return result
         finally:
             await self._release(server)
@@ -526,6 +560,7 @@ class LiveMCPServer:
                 )
             async with closing_async_iterator(result) as iterator:
                 async for item in iterator:
+                    self._check_retired_transport(server)
                     yield item
         finally:
             await self._release(server)
@@ -609,6 +644,7 @@ class LiveMCPServer:
                     f"MCP session method '{'.'.join(path)}' returns an async iterator; "
                     "consume it with 'async for'"
                 )
+            self._check_retired_transport(server)
             return result
         finally:
             await self._release(server)
@@ -633,6 +669,7 @@ class LiveMCPServer:
                 )
             async with closing_async_iterator(result) as iterator:
                 async for item in iterator:
+                    self._check_retired_transport(server)
                     yield item
         finally:
             await self._release(server)
@@ -673,7 +710,7 @@ class LiveMCPServer:
         async with self._state_lock:
             return self._current is server or self._retirement_owner.owns_or_closed(server)
 
-    async def replace(self, server: Any) -> None:
+    async def replace(self, server: Any, *, validate: Callable[[], None] | None = None) -> None:
         """Atomically publish *server*, then retire and close its predecessor."""
         self._retirement_owner.hold(server)
         adopted = False
@@ -681,6 +718,8 @@ class LiveMCPServer:
         try:
             async with self._transition_lock:
                 async with self._state_lock:
+                    if validate is not None:
+                        validate()
                     previous = self._current
                     if previous is server:
                         self._retirement_owner.adopt(server)
@@ -688,6 +727,7 @@ class LiveMCPServer:
                     if previous is None:
                         raise RuntimeError(f"MCP server '{self.name}' is closed")
                     self._current = server
+                    self._workspace_suspended = False
                     self._retirement_owner.adopt(server)
                     adopted = True
                     retirement = self._retirement_owner.retire(
@@ -708,6 +748,33 @@ class LiveMCPServer:
                     self.name,
                     exc_info=True,
                 )
+
+    async def _retire_current_for_reconnect(self) -> None:
+        """Close the old consumer without discarding its stable tool facade."""
+        async with self._transition_lock:
+            async with self._state_lock:
+                current = self._current
+                if current is None:
+                    raise RuntimeError(f"MCP server '{self.name}' is closed")
+                self._workspace_suspended = True
+                retirement = self._retirement_owner.retire(
+                    current, wait_until_idle=lambda: self._wait_until_idle(current)
+                )
+        if retirement is not None:
+            await asyncio.shield(retirement)
+
+    def _begin_credential_change(self) -> None:
+        """Seal leases before any lock wait, then close the owned transports.
+
+        Closing their lifetime owner interrupts blocked SDK requests without
+        cancelling business tasks or waiting for a paused iterator to advance.
+        """
+        self._workspace_suspended = True
+        retiring = self._retiring_servers
+        if self._current is not None:
+            retiring[id(self._current)] = self._current
+        for server in retiring.values():
+            self._retirement_owner.retire(server, force=True)
 
     async def cleanup(self) -> None:
         """Retire every concrete server, retaining failed attempts for retry."""
@@ -781,6 +848,9 @@ class ReconnectionManager:
         self._reconnect_lock = asyncio.Lock()
         self._retirement_owner = retirement_owner or RetirementOwner()
         self._authorization_disabled = False
+        self._workspace_suspended = False
+        self._credential_generation = 0
+        self._credential_change_pending = False
 
     def bind(
         self,
@@ -906,21 +976,64 @@ class ReconnectionManager:
         if server is None:
             return False
         if isinstance(server, LiveMCPServer):
-            return server._koder_raw_session() is not None
+            return not server._workspace_suspended and server._koder_raw_session() is not None
         if not hasattr(server, "session"):
             return True
         return getattr(server, "session", None) is not None
 
-    async def reconnect_if_needed(self) -> bool:
+    async def suspend_for_workspace(self) -> None:
+        """Drain a concrete consumer while preserving its authorized factory."""
+        async with self._reconnect_lock:
+            self._workspace_suspended = True
+            if not isinstance(self.server, LiveMCPServer):
+                raise RuntimeError("workspace suspension requires a retained live MCP server")
+            await self.server._retire_current_for_reconnect()
+
+    def begin_credential_change(self) -> None:
+        """Synchronously seal this manager and its retained handle for migration."""
+        self._workspace_suspended = True
+        self._credential_generation += 1
+        self._credential_change_pending = True
+        if isinstance(self.server, LiveMCPServer):
+            self.server._begin_credential_change()
+        elif self.server is not None:
+            self._retirement_owner.retire(self.server, force=True)
+        self._retirement_owner._force_retire_all()
+
+    async def wait_credential_change(self) -> None:
+        """Join owned transport cleanup; failure/cancellation stays suspended and retryable."""
+        if self._credential_change_pending:
+            self._retirement_owner._force_retire_all()
+        await self._retirement_owner.drain(max_attempts=1)
+
+    async def reconnect_if_needed(self, *, force: bool = False, resume_workspace=False) -> bool:
         """Reconnect the retained server if it looks unhealthy.
 
         Returns True if the server is healthy (already, or after a successful
         reconnect), False if it is unhealthy and reconnection failed or no
         factory closure was bound.
         """
+        generation = self._credential_generation
         async with self._reconnect_lock:
+            if generation != self._credential_generation:
+                return False
+            if self._workspace_suspended:
+                if not resume_workspace:
+                    return False
+                await self.wait_credential_change()
+                if generation != self._credential_generation:
+                    return False
+                self._workspace_suspended = False
+                self._credential_change_pending = False
+                force = True
             if not await self.validate_runtime_authorization():
                 return False
+            if self._workspace_suspended or generation != self._credential_generation:
+                return False
+            if force:
+                if not isinstance(self.server, LiveMCPServer):
+                    raise RuntimeError("forced MCP refresh requires a retained live server")
+                await self.server._retire_current_for_reconnect()
             if self._retirement_owner.pending_count:
                 try:
                     await self._retirement_owner.drain(max_attempts=1)
@@ -940,7 +1053,12 @@ class ReconnectionManager:
 
             connect_fn = self._connect_fn
 
+            def check_credential_generation():
+                if self._workspace_suspended or generation != self._credential_generation:
+                    raise PermissionError("MCP credential changed during reconnection")
+
             async def _do_connect() -> None:
+                check_credential_generation()
                 if not await self.validate_runtime_authorization():
                     from .runtime_authorization import MCPAuthorizationError
 
@@ -957,7 +1075,8 @@ class ReconnectionManager:
                     server = self.server
                     if isinstance(server, LiveMCPServer):
                         try:
-                            await server.replace(candidate)
+                            check_credential_generation()
+                            await server.replace(candidate, validate=check_credential_generation)
                             from .runtime_authorization import (
                                 get_project_authorization_validator,
                             )
@@ -970,8 +1089,13 @@ class ReconnectionManager:
                                 self._retirement_owner.retire(candidate)
                             raise
                     else:
-                        self.server = candidate
-                        self._retirement_owner.adopt(candidate)
+                        try:
+                            check_credential_generation()
+                            self.server = candidate
+                            self._retirement_owner.adopt(candidate)
+                        except BaseException:
+                            self._retirement_owner.retire(candidate)
+                            raise
 
                 from .runtime_authorization import get_project_authorization_validator
 

@@ -11,6 +11,8 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, Token, copy_context
 from copy import deepcopy
@@ -44,6 +46,10 @@ _dispatch_guard = threading.local()
 _foreground_cancellation: ContextVar[threading.Event | None] = ContextVar(
     "koder_hook_foreground_cancellation", default=None
 )
+_workspace_model_runner: ContextVar[Callable | None] = ContextVar(
+    "koder_workspace_hook_runner", default=None
+)
+_model_hook_active: ContextVar[bool] = ContextVar("koder_model_hook_active", default=False)
 
 # Default hook timeout (seconds) when a hook config omits ``timeout``.
 # A hook must never run unbounded: ``subprocess.run(timeout=None)`` /
@@ -830,6 +836,9 @@ def _run_agent_hook(
 
 
 def _run_coroutine_sync(coro):
+    runner = _workspace_model_runner.get()
+    if runner is not None:
+        return runner(coro)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -965,22 +974,38 @@ def update_watch_paths(paths: list[str] | None) -> None:
             _watched_paths[path] = None
 
 
-def poll_file_change_hooks(cwd: str | Path) -> int:
-    fired = 0
-    for path_str, previous_mtime in list(_watched_paths.items()):
+def _changed_file_events() -> Iterator[tuple[str, dict[str, str]]]:
+    for path_str in list(_watched_paths):
+        # A prior callback may have let another poll record this path already.
+        previous_mtime = _watched_paths[path_str]
         path = Path(path_str)
         current_mtime = path.stat().st_mtime if path.exists() else None
         if current_mtime == previous_mtime:
             continue
         _watched_paths[path_str] = current_mtime
+        yield path.name, {"event": "FileChanged", "file_path": str(path.resolve())}
+
+
+def poll_file_change_hooks(cwd: str | Path) -> int:
+    fired = 0
+    for match_value, payload in _changed_file_events():
         result = dispatch_command_hooks(
             cwd=cwd,
             event_name="FileChanged",
-            match_value=path.name,
-            payload={
-                "event": "FileChanged",
-                "file_path": str(path.resolve()),
-            },
+            match_value=match_value,
+            payload=payload,
+        )
+        update_watch_paths(result.watch_paths)
+        fired += 1
+    return fired
+
+
+async def poll_file_change_hooks_async(cwd: str | Path) -> int:
+    """Dispatch changed-file hooks without moving model consumers to a new loop."""
+    fired = 0
+    for match_value, payload in _changed_file_events():
+        result = await dispatch_command_hooks_async(
+            cwd=cwd, event_name="FileChanged", match_value=match_value, payload=payload
         )
         update_watch_paths(result.watch_paths)
         fired += 1
@@ -1067,7 +1092,7 @@ def dispatch_command_hooks(
     _check_foreground_cancellation()
     # Reentrancy guard: prevent infinite recursion when an agent-type hook
     # triggers tool calls that would dispatch back into this function.
-    if getattr(_dispatch_guard, "in_dispatch", False):
+    if getattr(_dispatch_guard, "in_dispatch", False) or _model_hook_active.get():
         return HookDispatchResult(matched_hooks=0)
     _dispatch_guard.in_dispatch = True
     try:
@@ -1121,6 +1146,18 @@ def _dispatch_loaded_hook_scopes(
 ) -> HookDispatchResult:
     if disabled_level == "user":
         scopes = [s for s in scopes if s.source == "policy_settings"]
+    from koder_agent.harness.sandbox.control import current_workspace_owner
+
+    owner = current_workspace_owner()
+    if owner is not None:
+        control = getattr(owner, "control", None)
+        config = control.plan.config if control is not None else owner.policy.enhancement
+        if (
+            config is not None
+            and config.network.tool_coverage == "complete"
+            and any(scope.hooks.get(event_name) for scope in scopes)
+        ):
+            raise PermissionError("complete network coverage rejects unadapted host hook dispatch")
     payload_text = json.dumps(payload)
     result = HookDispatchResult(matched_hooks=0)
     seen_hooks: set[str] = set()
@@ -1165,7 +1202,13 @@ def _dispatch_loaded_hook_scopes(
         for group in groups:
             if not isinstance(group, dict):
                 continue
-            if not _matches_matcher(group.get("matcher"), match_value):
+            aliases = payload.get("tool_aliases", ())
+            candidates = [match_value]
+            if isinstance(aliases, (list, tuple)):
+                candidates.extend(alias for alias in aliases if isinstance(alias, str))
+            if not any(
+                _matches_matcher(group.get("matcher"), candidate) for candidate in candidates
+            ):
                 continue
             for hook in group.get("hooks") or []:
                 _check_foreground_cancellation()
@@ -1344,9 +1387,84 @@ async def dispatch_command_hooks_async(
     the active skill hook scopes propagate into the worker thread.
     """
     cancellation = threading.Event()
+    loop = asyncio.get_running_loop()
+    from koder_agent.harness.sandbox.control import current_workspace_owner
+
+    workspace = current_workspace_owner()
+    if workspace is not None and (
+        not workspace.policy.enabled
+        or workspace.policy.enhancement is None
+        or workspace.policy.raw.get("executionMode", "workspace") != "workspace"
+    ):
+        workspace = None
+    control = workspace.control if workspace is not None else None
+    admission = model_denial = None
+    if control is not None:
+        try:
+            admission = control.capture()
+        except PermissionError as error:
+            # A closed model gate does not disable trusted command/HTTP hooks.
+            model_denial = error
+    model_tasks: set[asyncio.Task] = set()
+
+    def run_model(coro):
+        outcome: Future = Future()
+        context = copy_context()
+        context.run(_model_hook_active.set, True)
+        owned = []
+
+        def start():
+            try:
+                if model_denial is not None:
+                    raise model_denial
+                if workspace.control is not control:
+                    raise PermissionError("Hook workspace changed before its model request")
+                control.recheck(admission)
+                control.require_model()
+                if cancellation.is_set():
+                    raise HookCommandCancelledError("Hook was cancelled before its model request")
+            except BaseException as error:
+                coro.close()
+                outcome.set_exception(error)
+                return
+            task = loop.create_task(coro, context=context)
+            owned.append(task)
+            model_tasks.add(task)
+            remove = control.add_revoker(task.cancel)
+
+            def finished(task):
+                remove()
+                model_tasks.discard(task)
+                try:
+                    result = task.result()
+                    control.recheck(admission)
+                except BaseException as error:
+                    outcome.set_exception(error)
+                else:
+                    outcome.set_result(result)
+
+            task.add_done_callback(finished)
+
+        loop.call_soon_threadsafe(start)
+
+        def cancel():
+            for task in owned:
+                task.cancel()
+
+        cancelled = False
+        while True:
+            try:
+                return outcome.result(timeout=0.05)
+            except FutureTimeoutError:
+                if outcome.done():
+                    raise
+                if cancellation.is_set() and not cancelled:
+                    cancelled = True
+                    loop.call_soon_threadsafe(cancel)
 
     def dispatch() -> HookDispatchResult:
         token = _foreground_cancellation.set(cancellation)
+        model_token = _workspace_model_runner.set(run_model if control is not None else None)
         try:
             return dispatch_command_hooks(
                 cwd=cwd,
@@ -1355,6 +1473,7 @@ async def dispatch_command_hooks_async(
                 match_value=match_value,
             )
         finally:
+            _workspace_model_runner.reset(model_token)
             _foreground_cancellation.reset(token)
 
     task = asyncio.create_task(asyncio.to_thread(dispatch))
@@ -1362,6 +1481,9 @@ async def dispatch_command_hooks_async(
         return await asyncio.shield(task)
     except asyncio.CancelledError:
         cancellation.set()
+        for model_task in tuple(model_tasks):
+            if not model_task.done() and not model_task.cancelling():
+                model_task.cancel()
         # Cancelling a to_thread waiter cannot stop its worker. Signal the
         # command loop and allow bounded cleanup before propagating cancellation.
         # HTTP/model hooks may remain in uninterruptible I/O; their worker still
@@ -1404,8 +1526,9 @@ def begin_skill_hook_scope() -> Token:
     current = _active_skill_hook_scopes.get()
     registry = _DynamicSkillHookRegistry()
     if current is not None:
-        for scope in current.snapshot():
-            registry.add(scope.source, scope)
+        with current.lock:
+            registry.scopes = list(current.scopes)
+            registry.keys = set(current.keys)
     return _active_skill_hook_scopes.set(registry)
 
 
@@ -1434,3 +1557,11 @@ def register_skill_hooks(
         registry = _DynamicSkillHookRegistry()
         _active_skill_hook_scopes.set(registry)
     registry.add(skill_name, scope)
+
+
+def active_skill_hook_names() -> list[str]:
+    registry = _active_skill_hook_scopes.get()
+    if registry is None:
+        return []
+    with registry.lock:
+        return sorted({name for name, _path in registry.keys})

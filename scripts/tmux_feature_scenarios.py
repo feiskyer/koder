@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import math
 import os
@@ -514,6 +515,10 @@ def validate_manifest(manifest: dict[str, Any], *, strict_acceptance: bool = Fal
                 continue
             if not isinstance(item.get("path"), str) or not item["path"].strip():
                 errors.append(f"{ref.suite}/{ref.name}: prelaunch_file {index} needs a path")
+            if "private" in item and item["private"] is not True:
+                errors.append(
+                    f"{ref.suite}/{ref.name}: prelaunch_file {index} private must be true"
+                )
             if "source" in item:
                 try:
                     _prelaunch_source(item["source"])
@@ -551,6 +556,21 @@ def validate_manifest(manifest: dict[str, Any], *, strict_acceptance: bool = Fal
                     if not isinstance(fake_openai.get(key), str) or not fake_openai[key].strip():
                         errors.append(f"{ref.suite}/{ref.name}: fake_openai.{key} is required")
                 scenario_name = fake_openai.get("scenario")
+                if "mcp_oauth_legacy" in fake_openai and (
+                    fake_openai["mcp_oauth_legacy"] is not True
+                    or scenario_name != "sandbox_mcp_oauth"
+                ):
+                    errors.append(
+                        f"{ref.suite}/{ref.name}: mcp_oauth_legacy requires its MCP OAuth fixture"
+                    )
+                if "mcp_oauth_reauth" in fake_openai and (
+                    fake_openai["mcp_oauth_reauth"] is not True
+                    or scenario_name != "sandbox_mcp_oauth"
+                    or fake_openai.get("mcp_oauth_legacy")
+                ):
+                    errors.append(
+                        f"{ref.suite}/{ref.name}: mcp_oauth_reauth requires a migrated MCP OAuth fixture"
+                    )
                 if scenario_name is not None and scenario_name not in {
                     "single",
                     approval_fixture._UX_SCENARIO,
@@ -561,6 +581,33 @@ def validate_manifest(manifest: dict[str, Any], *, strict_acceptance: bool = Fal
                     "command_policy_tool",
                     "statusline_config_tool",
                     "sandbox_shell_tool",
+                    "sandbox_workspace_tool",
+                    "sandbox_skill_tool",
+                    "sandbox_package_refresh",
+                    "sandbox_mcp_oauth",
+                    "sandbox_copilot_tool",
+                    "sandbox_provider_legacy",
+                    "sandbox_provider_native",
+                    "sandbox_memory_tool",
+                    "sandbox_durable_tool",
+                    "sandbox_compaction_tool",
+                    "agent_sandbox_worktree",
+                    "agent_sandbox_background",
+                    "native_sandbox_graph",
+                    "sandbox_catalog_transfer",
+                    "sandbox_gateway_tool",
+                    "sandbox_selective_tool",
+                    "sandbox_http2_tool",
+                    "sandbox_gateway_h2_tool",
+                    "sandbox_h2_connect_tool",
+                    "sandbox_trailers_tool",
+                    "sandbox_http2_phase_tool",
+                    "sandbox_websocket_tool",
+                    "sandbox_websocket_entries_tool",
+                    "sandbox_websocket_phase_tool",
+                    "sandbox_websocket_plain_tool",
+                    "sandbox_npm_tool",
+                    "sandbox_sigv4_tool",
                     "streaming_subagent_tool",
                     "streaming_tool_error",
                     "streaming_tool_queue",
@@ -626,7 +673,102 @@ def validate_manifest(manifest: dict[str, Any], *, strict_acceptance: bool = Fal
             if not isinstance(turn, dict):
                 errors.append(f"{ref.suite}/{ref.name}: turn {index} must be an object")
                 continue
+            if "fixture_files" in turn:
+                try:
+                    _validate_fixture_files(turn["fixture_files"])
+                except ValueError as error:
+                    errors.append(f"{ref.suite}/{ref.name}: turn {index}: {error}")
             has_send = isinstance(turn.get("send"), str) and bool(turn["send"].strip())
+            if "copilot_auth" in turn and (
+                not isinstance(fake_openai, dict)
+                or fake_openai.get("scenario") != "sandbox_copilot_tool"
+                or turn["copilot_auth"] not in {"revoke", "login"}
+                or turn.get("send") != "/vault status"
+            ):
+                errors.append(
+                    f"{ref.suite}/{ref.name}: Copilot auth requires its owned fixture and Vault status turn"
+                )
+            if "sandbox_bridge_tool" in turn and (
+                not isinstance(turn["sandbox_bridge_tool"], str)
+                or not turn["sandbox_bridge_tool"].startswith("mcp__")
+                or not has_send
+                or not (
+                    turn["send"] == "/sandbox bridge receive $SANDBOX_BRIDGE_CALL"
+                    or turn["send"].endswith("KODER_BRIDGE_RETURN $SANDBOX_BRIDGE_FILE")
+                )
+            ):
+                errors.append(
+                    f"{ref.suite}/{ref.name}: sandbox_bridge_tool requires a bridge receive or returned-file read"
+                )
+            if "sandbox_output_path" in turn:
+                node = turn.get("sandbox_output_node")
+                if node is not None:
+                    valid_output = (
+                        isinstance(node, str)
+                        and re.fullmatch(r"root(?:/[A-Za-z0-9_-]+){3}", node)
+                        and isinstance(turn.get("sandbox_output_session"), str)
+                        and re.fullmatch(r"[A-Za-z0-9_-]+", turn["sandbox_output_session"])
+                        and isinstance(turn["sandbox_output_path"], str)
+                        and re.fullmatch(r"[A-Za-z0-9_.-]+", turn["sandbox_output_path"])
+                        and turn["sandbox_output_path"] not in {".", ".."}
+                        and has_send
+                        and re.fullmatch(
+                            rf"/sandbox node {re.escape(node)} artifacts --generation \$SANDBOX_OUTPUT_GENERATION "
+                            r"(?:show \$SANDBOX_OUTPUT_ID|transfer \$SANDBOX_OUTPUT_ID "
+                            r"--to root(?:/[A-Za-z0-9_-]+){3} --transfer-id [0-9a-f]{32})",
+                            turn["send"],
+                        )
+                    )
+                else:
+                    valid_output = (
+                        isinstance(turn["sandbox_output_path"], str)
+                        and turn["sandbox_output_path"].startswith("repo/")
+                        and has_send
+                        and re.fullmatch(
+                            r"/sandbox artifacts (?:transfer \$SANDBOX_OUTPUT_ID --to main --transfer-id [0-9a-f]{32}"
+                            r"|(?:save|show|reconcile) \$SANDBOX_OUTPUT_ID)",
+                            turn["send"],
+                        )
+                    )
+                if not valid_output:
+                    errors.append(
+                        f"{ref.suite}/{ref.name}: sandbox_output_path requires an exact output save, show, reconcile or transfer command"
+                    )
+            if "sandbox_package_batch" in turn and (
+                not isinstance(turn["sandbox_package_batch"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", turn["sandbox_package_batch"])
+                or turn.get("send")
+                != f"/sandbox setup --package {turn['sandbox_package_batch']} --batch $SANDBOX_PACKAGE_BATCH"
+            ):
+                errors.append(
+                    f"{ref.suite}/{ref.name}: sandbox_package_batch requires an exact package setup command"
+                )
+            if "sandbox_child_agent" in turn and (
+                not isinstance(turn["sandbox_child_agent"], str)
+                or not turn["sandbox_child_agent"].strip()
+                or not has_send
+                or (
+                    turn["send"] != "/resume $SANDBOX_CHILD_SESSION"
+                    and "sandbox_call_id" not in turn
+                )
+            ):
+                errors.append(
+                    f"{ref.suite}/{ref.name}: sandbox_child_agent requires an exact resume or approval command"
+                )
+            if "sandbox_call_id" in turn and (
+                not isinstance(turn["sandbox_call_id"], str)
+                or not has_send
+                or turn["send"].split()
+                not in (
+                    ["/sandbox", "approve", "$SANDBOX_APPROVAL_ID"],
+                    ["/sandbox", "reject", "$SANDBOX_APPROVAL_ID"],
+                    ["/sandbox", "memory", "approve", "$SANDBOX_APPROVAL_ID"],
+                    ["/sandbox", "memory", "reject", "$SANDBOX_APPROVAL_ID"],
+                )
+            ):
+                errors.append(
+                    f"{ref.suite}/{ref.name}: sandbox_call_id requires an exact approve/reject command"
+                )
             has_type = isinstance(turn.get("type"), str) and bool(turn["type"].strip())
             has_keys = isinstance(turn.get("keys"), list) and bool(turn["keys"])
             raw_hex = turn.get("raw_hex")
@@ -1153,6 +1295,36 @@ def _write_prelaunch_files(scenario: ScenarioRef, *, home: Path, repo: Path) -> 
             shutil.copyfile(_prelaunch_source(item["source"]), path)
         else:
             path.write_text(item["content"], encoding="utf-8")
+        if item.get("private"):
+            path.chmod(0o600)
+
+
+def _validate_fixture_files(files):
+    if not isinstance(files, dict) or len(files) > 16:
+        raise ValueError("fixture_files must be a bounded map of repository paths to text")
+    for path, content in files.items():
+        if (
+            not isinstance(path, str)
+            or not path
+            or Path(path).is_absolute()
+            or ".." in Path(path).parts
+            or "\\" in path
+            or "\0" in path
+            or not isinstance(content, str)
+            or len(content.encode()) > 65536
+        ):
+            raise ValueError("fixture_files requires relative repository paths and bounded text")
+
+
+def _write_fixture_files(files, *, repo):
+    """Simulate an editor changing only this scenario's owned host copy."""
+    _validate_fixture_files(files)
+    for relative, content in files.items():
+        path = repo / relative
+        if not path.resolve().is_relative_to(repo.resolve()):
+            raise ValueError("fixture file escaped the owned repository")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
 
 
 def _prepare_retry_fixture(*, home: Path, repo: Path) -> None:
@@ -1428,6 +1600,257 @@ def _resolve_concurrent_approval_turn(
     return bind(turn), first_target
 
 
+def _resolve_sandbox_bridge_turn(turn, *, home, repo, session, receipt):
+    receive = turn["send"] == "/sandbox bridge receive $SANDBOX_BRIDGE_CALL"
+    matches = []
+    for path in (home / ".koder" / "sandboxes").glob("*/state.json"):
+        if path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError("sandbox bridge state exceeded fixture bound")
+        state = json.loads(path.read_text())
+        if state.get("origin") != str(repo.resolve()):
+            continue
+        for record in (state.get("content") or {}).get("bridge_calls", []):
+            if (
+                record["receiver"]["public_tool"] == turn["sandbox_bridge_tool"]
+                and record["call_outcome"] == "success"
+                and record["return_transfer_outcome"] == ("blocked" if receive else "complete")
+            ):
+                matches.append((state, record))
+    if len(matches) != 1:
+        raise ValueError("expected one matching completed source MCP bridge call")
+    state, record = matches[0]
+    identifier = record["id"]
+    if not re.fullmatch(r"[0-9a-f]{32}", identifier):
+        raise ValueError("invalid bridge call identity in fixture")
+    if receive:
+        value, token = identifier, "$SANDBOX_BRIDGE_CALL"
+    else:
+        artifacts = [
+            item
+            for item in state["content"]["artifacts"]
+            if item["id"] in record["returned_artifacts"]
+        ]
+        if len(artifacts) != 1 or artifacts[0]["identity"] != record["identity"]:
+            raise ValueError("expected one bridge return file from the same workspace")
+        value = str(Path(state["sandbox_state"]["manifest"]["root"]) / artifacts[0]["path"])
+        token = "$SANDBOX_BRIDGE_FILE"
+    if value not in _capture_visible(session):
+        raise ValueError("the exact bridge call or returned path must be visible before use")
+    command = turn["send"].replace(token, value)
+    receipt.write_text(json.dumps({"call_id": identifier, "value": value, "command": command}))
+    return {**turn, "send": command}
+
+
+def _resolve_sandbox_output_turn(turn, *, home, repo, session, receipt):
+    saving = turn["send"] == "/sandbox artifacts save $SANDBOX_OUTPUT_ID"
+    node = turn.get("sandbox_output_node")
+    expected_session = None
+    if node is not None:
+        root_session = turn["sandbox_output_session"]
+        reference = hashlib.sha256(f"{repo.resolve()}\0{root_session}".encode()).hexdigest()
+        reference_root = home / ".koder" / "native-agents" / reference
+        source_path = reference_root / "source.json"
+        if source_path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError("native graph reference exceeded fixture bound")
+        source = json.loads(source_path.read_text())
+        graph_id = source.get("graph_id", "")
+        if (
+            source.get("origin") != str(repo.resolve())
+            or source.get("session_id") != root_session
+            or not isinstance(graph_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", graph_id)
+        ):
+            raise ValueError("native graph reference belongs to a different fixture")
+        node_digest = hashlib.sha256(json.dumps(node).encode()).hexdigest()[:24]
+        expected_session = f"{root_session}.native.{node_digest}"
+        paths = [reference_root / graph_id / "nodes" / node_digest / "workspace" / "state.json"]
+    else:
+        paths = (home / ".koder" / "sandboxes").glob("*/state.json")
+    matches = []
+    for path in paths:
+        if path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError("sandbox output state exceeded fixture bound")
+        state = json.loads(path.read_text())
+        if state.get("origin") != str(repo.resolve()):
+            continue
+        if node is not None and (
+            state.get("session_id") != expected_session
+            or state["control"]["identity"]["session_id"] != expected_session
+            or state["control"]["identity"]["node_id"] != node
+        ):
+            raise ValueError("saved native output belongs to a different source node or session")
+        for record in (state.get("content") or {}).get("outputs", []):
+            if (
+                record["path"] == turn["sandbox_output_path"]
+                and record["identity"] == state["control"]["identity"]
+                and record["status"] == "complete"
+                and record["save_status"] == ("unsaved" if saving else "saved")
+            ):
+                matches.append((record, path))
+    if len(matches) != 1:
+        raise ValueError(
+            "expected one matching complete current output artifact with "
+            + ("unsaved" if saving else "saved")
+            + " storage status"
+        )
+    record, path = matches[0]
+    identifier = record["id"]
+    visible = _capture_visible(session)
+    if (
+        not re.fullmatch(r"[0-9a-f]{32}", identifier)
+        or f"{identifier}: {record['path']}" not in visible
+    ):
+        raise ValueError("the exact output artifact identity and path must be visible before use")
+    command = turn["send"].replace("$SANDBOX_OUTPUT_ID", identifier)
+    details = {"artifact_id": identifier, "identity": record["identity"]}
+    if node is not None:
+        generation = record["identity"]["generation"]
+        if (
+            not re.fullmatch(r"[0-9a-f]{32}", generation)
+            or f"generation: {generation}" not in visible
+        ):
+            raise ValueError("the exact saved output generation must be visible before use")
+        command = command.replace("$SANDBOX_OUTPUT_GENERATION", generation)
+        details.update(
+            source_node=node,
+            source_session=expected_session,
+            root_session=turn["sandbox_output_session"],
+            generation=generation,
+            state_path=str(path),
+        )
+    receipt.write_text(json.dumps({**details, "command": command}))
+    return {**turn, "send": command}
+
+
+def _resolve_sandbox_package_turn(turn, *, home, repo, session, receipt):
+    package_id = turn["sandbox_package_batch"]
+    matches = []
+    for path in (home / ".koder" / "sandboxes").glob("*/state.json"):
+        if path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError("sandbox package state exceeded fixture bound")
+        record = json.loads(path.read_text())
+        if record.get("origin") != str(repo.resolve()):
+            continue
+        for batch in (record.get("content") or {}).get("package_refreshes", []):
+            package = batch.get("packages", {}).get(package_id, {})
+            if (
+                package.get("status") == "requires_setup"
+                and package.get("reason") == "preparation_requires_NEXT03"
+            ):
+                matches.append(batch["id"])
+    if (
+        len(matches) != 1
+        or not re.fullmatch(r"[0-9a-f]{32}", matches[0])
+        or matches[0] not in _capture_visible(session)
+    ):
+        raise ValueError("the exact frozen package batch must be visible before preparing it")
+    command = turn["send"].replace("$SANDBOX_PACKAGE_BATCH", matches[0])
+    receipt.write_text(
+        json.dumps({"package_id": package_id, "batch_id": matches[0], "command": command})
+    )
+    return {**turn, "send": command}
+
+
+def _resolve_sandbox_child_turn(turn, *, home, repo, session, receipt):
+    visible = _capture_visible(session)
+    background = "subagent-agent-" in visible
+    deadline = time.monotonic() + (_turn_assertion_timeout(turn) if background else 0)
+    while True:
+        matches = []
+        for path in (home / ".koder" / "sandboxes").glob("*/state.json"):
+            if path.stat().st_size > 2 * 1024 * 1024:
+                raise ValueError("sandbox child state exceeded fixture bound")
+            record = json.loads(path.read_text())
+            pending = record.get("run_state") or {}
+            if record.get("settings_origin") != str(repo.resolve()) or record.get("origin") == str(
+                repo.resolve()
+            ):
+                continue
+            if pending.get("phase") == "paused" and any(
+                row.get("agent") == turn["sandbox_child_agent"]
+                for row in pending.get("approvals", [])
+            ):
+                matches.append(record)
+        if len(matches) == 1:
+            candidate = matches[0]
+            identity = candidate.get("session_id", "")
+            agent_id = identity.removeprefix("subagent-")
+            agent_path = home / ".koder" / "agents" / f"{agent_id}.json"
+            if not background or (
+                re.fullmatch(r"agent-[a-f0-9]+", agent_id)
+                and agent_path.exists()
+                and json.loads(agent_path.read_text()).get("state") == "awaiting_approval"
+            ):
+                break
+        if len(matches) > 1 or time.monotonic() >= deadline:
+            raise ValueError("expected one paused sandbox child from this fixture")
+        time.sleep(0.1)
+    record = matches[0]
+    child_session = record.get("session_id", "")
+    if not re.fullmatch(
+        r"subagent(?:-sync|-agent)?-[a-f0-9]+", child_session
+    ) or child_session not in _capture_visible(session):
+        raise ValueError("the exact child session must be visible before resuming it")
+    command = turn["send"].replace("$SANDBOX_CHILD_SESSION", child_session)
+    receipt.write_text(
+        json.dumps(
+            {
+                "session_id": child_session,
+                "origin": record["origin"],
+                "settings_origin": record["settings_origin"],
+                "command": command,
+            }
+        )
+    )
+    return {**turn, "send": command}
+
+
+def _resolve_sandbox_approval_turn(turn, *, home, repo, session, receipt):
+    matches = []
+    records = [(path, {}) for path in (home / ".koder" / "sandboxes").glob("*/state.json")]
+    for source_path in (home / ".koder" / "native-agents").glob("*/source.json"):
+        source = json.loads(source_path.read_text())
+        graph_id = source.get("graph_id", "")
+        if not isinstance(graph_id, str) or not re.fullmatch(r"[0-9a-f]{32}", graph_id):
+            raise ValueError("invalid native graph fixture reference")
+        path = source_path.parent / graph_id / "state.json"
+        if path.exists():
+            records.append((path, source))
+    for path, source in records:
+        if path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError("sandbox approval state exceeded the fixture bound")
+        payload = {**source, **json.loads(path.read_text())}
+        if turn["send"].startswith("/sandbox memory "):
+            workflow = (payload.get("memory_state") or {}).get("workflow") or {}
+            pending = (workflow.get("phase") or {}).get("run_state") or {}
+        else:
+            pending = payload.get("run_state") or {}
+        origin_field = "settings_origin" if "sandbox_child_agent" in turn else "origin"
+        if payload.get(origin_field) != str(repo.resolve()) or pending.get("phase") != "paused":
+            continue
+        matches.extend(
+            row["id"]
+            for row in pending.get("approvals", [])
+            if row.get("call_id") == turn["sandbox_call_id"]
+            and (
+                "sandbox_child_agent" not in turn or row.get("agent") == turn["sandbox_child_agent"]
+            )
+        )
+    if (
+        len(matches) != 1
+        or not re.fullmatch(r"[0-9a-f]{12}-[1-9][0-9]*", matches[0])
+        or matches[0] not in _capture_visible(session)
+    ):
+        raise ValueError("the exact pending sandbox approval must be visible before answering it")
+    command = turn["send"].replace("$SANDBOX_APPROVAL_ID", matches[0])
+    receipt.write_text(
+        json.dumps(
+            {"call_id": turn["sandbox_call_id"], "approval_id": matches[0], "command": command}
+        )
+    )
+    return {**turn, "send": command}
+
+
 def _verify_approval_session(
     items: list[dict],
     *,
@@ -1611,6 +2034,18 @@ def _start_fake_openai(
     scenario_name = fake_openai.get("scenario")
     if scenario_name:
         command.extend(["--scenario", str(scenario_name)])
+    if scenario_name == "sandbox_mcp_oauth":
+        command.extend(["--mcp-oauth-workspace", str(repo.resolve())])
+        if fake_openai.get("mcp_oauth_legacy"):
+            command.append("--mcp-oauth-legacy")
+        if fake_openai.get("mcp_oauth_reauth"):
+            command.append("--mcp-oauth-reauth")
+    if scenario_name == "sandbox_copilot_tool":
+        command.extend(["--copilot-home", str(home.resolve())])
+    if scenario_name == "sandbox_provider_legacy":
+        command.extend(["--provider-legacy-home", str(home.resolve())])
+    if scenario_name == "sandbox_provider_native":
+        command.extend(["--provider-native-home", str(home.resolve())])
     if scenario_name in {*_RETRY_SCENARIOS, *approval_fixture._RESPONSES_RETRY_SCENARIOS}:
         _prepare_retry_fixture(home=home, repo=repo)
         command.extend(["--retry-workspace", str(repo.resolve())])
@@ -1680,6 +2115,86 @@ def _start_fake_openai(
         # The caller cannot own this child until startup returns successfully.
         _stop_fake_openai(proc)
         raise
+
+
+def _run_copilot_auth(scenario, action, *, home, repo, fake_openai_url, receipt):
+    """Run a real routed CLI action in the same isolated HOME, with a protected FD."""
+    if scenario.payload["fake_openai"]["scenario"] != "sandbox_copilot_tool" or action not in {
+        "revoke",
+        "login",
+    }:
+        raise ValueError("Copilot CLI action is outside the owned fixture")
+    environment = dict(os.environ)
+    environment.update(
+        {
+            key: _expand_scenario_env_value(
+                value, home=home, repo=repo, fake_openai_url=fake_openai_url
+            )
+            for key, value in scenario.payload["env"].items()
+        }
+    )
+    environment.update(
+        HOME=str(home),
+        PYTHONPATH=os.pathsep.join(
+            filter(None, (environment.get("PYTHONPATH"), str(PROJECT_ROOT)))
+        ),
+        UV_PYTHON=sys.executable,
+        UV_PROJECT_ENVIRONMENT=sys.prefix,
+    )
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, approval_fixture._COPILOT_PASSPHRASE)
+    finally:
+        os.close(write_fd)
+    command = [
+        sys.executable,
+        "-m",
+        "koder_agent.cli",
+        "auth",
+        action,
+        "github_copilot",
+        "--unlock-fd",
+        str(read_fd),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=repo,
+            env=environment,
+            pass_fds=(read_fd,),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=45,
+        )
+    finally:
+        os.close(read_fd)
+    output = result.stdout + result.stderr
+    secrets = (
+        *approval_fixture._COPILOT_API_TOKENS,
+        *approval_fixture._COPILOT_GITHUB_TOKENS,
+        approval_fixture._COPILOT_PASSPHRASE.decode(),
+    )
+    if any(value.encode() in output for value in secrets):
+        raise ValueError("Copilot auth CLI exposed synthetic credentials")
+    expected = (
+        b"Local Vault credentials revoked" if action == "revoke" else b"Successfully authenticated!"
+    )
+    receipt.write_text(
+        json.dumps(
+            {
+                "action": action,
+                "returncode": result.returncode,
+                "runtime": sys.executable,
+                "home": str(home),
+                "protected_fd": True,
+                "output": output.decode(),
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    if result.returncode or expected not in output:
+        raise ValueError("Copilot auth CLI did not complete its real routed action")
 
 
 def _stop_owned_process(proc: subprocess.Popen | None) -> None:
@@ -2610,6 +3125,19 @@ def _copy_fake_openai_log(
     if source.exists():
         target = output_dir / f"{scenario.suite}-{scenario.name}-fake-openai.log"
         shutil.copyfile(source, target)
+    if fake_openai.get("scenario") == "sandbox_mcp_oauth":
+        source = home / "mcp-oauth-peer.jsonl"
+        if source.is_file():
+            shutil.copyfile(source, output_dir / f"{scenario.suite}-{scenario.name}-peer.jsonl")
+        if fake_openai.get("mcp_oauth_reauth"):
+            for name in ("mcp-oauth-browser.jsonl", "mcp-migration-lifecycle.jsonl"):
+                source = home / name
+                if source.is_file():
+                    shutil.copyfile(source, output_dir / f"{scenario.suite}-{scenario.name}-{name}")
+    if scenario.name == "sandbox-file-bridge":
+        source = home / "bridge-peer.jsonl"
+        if source.is_file():
+            shutil.copyfile(source, output_dir / f"{scenario.suite}-{scenario.name}-peer.jsonl")
     if fake_openai.get("scenario") in _RETRY_SCENARIOS:
         _copy_retry_session_evidence(scenario, home=home, output_dir=output_dir)
     if fake_openai.get("scenario") in approval_fixture._APPROVAL_SCENARIOS:
@@ -3630,6 +4158,61 @@ def _run_scenario(
             draft: str | None = ""
             for index, turn in enumerate(scenario.payload["turns"], start=1):
                 phase = f"turn_{index}"
+                if "copilot_auth" in turn:
+                    _run_copilot_auth(
+                        scenario,
+                        turn["copilot_auth"],
+                        home=home,
+                        repo=repo,
+                        fake_openai_url=fake_openai_url,
+                        receipt=output_dir
+                        / f"{scenario.suite}-{scenario.name}-auth-{turn['copilot_auth']}.json",
+                    )
+                if "fixture_files" in turn:
+                    _write_fixture_files(turn["fixture_files"], repo=repo)
+                if "sandbox_bridge_tool" in turn:
+                    turn = _resolve_sandbox_bridge_turn(
+                        turn,
+                        home=home,
+                        repo=repo,
+                        session=session,
+                        receipt=output_dir
+                        / f"{scenario.suite}-{scenario.name}-bridge-{index}.json",
+                    )
+                if "sandbox_output_path" in turn:
+                    turn = _resolve_sandbox_output_turn(
+                        turn,
+                        home=home,
+                        repo=repo,
+                        session=session,
+                        receipt=output_dir
+                        / f"{scenario.suite}-{scenario.name}-artifact-{index}.json",
+                    )
+                if "sandbox_package_batch" in turn:
+                    turn = _resolve_sandbox_package_turn(
+                        turn,
+                        home=home,
+                        repo=repo,
+                        session=session,
+                        receipt=output_dir / f"{scenario.suite}-{scenario.name}-batch-{index}.json",
+                    )
+                if turn.get("send") == "/resume $SANDBOX_CHILD_SESSION":
+                    turn = _resolve_sandbox_child_turn(
+                        turn,
+                        home=home,
+                        repo=repo,
+                        session=session,
+                        receipt=output_dir / f"{scenario.suite}-{scenario.name}-child-{index}.json",
+                    )
+                if "sandbox_call_id" in turn:
+                    turn = _resolve_sandbox_approval_turn(
+                        turn,
+                        home=home,
+                        repo=repo,
+                        session=session,
+                        receipt=output_dir
+                        / f"{scenario.suite}-{scenario.name}-approval-{index}.json",
+                    )
                 if "approval_slot" in turn:
                     if approval_mode != "approval_concurrent":
                         raise ValueError("approval slots require the concurrent fixture")

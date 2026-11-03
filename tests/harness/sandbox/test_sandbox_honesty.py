@@ -115,6 +115,32 @@ def test_build_sandbox_env_allowlist_only(monkeypatch):
     assert "SOME_RANDOM_HOST_VAR" not in env
 
 
+@pytest.mark.parametrize(
+    "backend_id", ["docker", "e2b", "modal", "vercel", "blaxel", "daytona", "cloudflare"]
+)
+def test_remote_environment_keeps_provider_paths_and_explicit_session_overrides(
+    monkeypatch, backend_id
+):
+    from koder_agent.harness import session_env
+
+    for name in session_env.SANDBOX_HOST_LOCATION_VARS:
+        monkeypatch.setenv(name, "host-specific-value")
+    monkeypatch.setenv("LANG", "C")
+    monkeypatch.setenv("OPAQUE_HOST_SECRET", "private")
+    inherited = build_sandbox_env(backend_id=backend_id)
+    assert not session_env.SANDBOX_HOST_LOCATION_VARS.intersection(inherited)
+    assert inherited["LANG"] == "C"
+    assert "OPAQUE_HOST_SECRET" not in inherited
+    monkeypatch.setattr(
+        session_env,
+        "load_session_env",
+        lambda _: {"PATH": "/explicit/bin", "API_KEY": "explicit-key"},
+    )
+    explicit = build_sandbox_env("session", backend_id=backend_id)
+    assert explicit["PATH"] == "/explicit/bin"
+    assert explicit["API_KEY"] == "explicit-key"
+
+
 def test_build_subprocess_env_still_carries_full_host_env(monkeypatch):
     # The non-sandboxed path must keep the full env (behavior preservation).
     monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
@@ -159,18 +185,21 @@ def test_network_not_enforced_on_unix_local():
     assert policy.network_restricted_but_unenforced is True
 
 
-def test_network_enforced_flag_for_enforcing_backend():
-    # Docker does NOT enforce network isolation by default (no --network=none),
-    # so it is not in NETWORK_ENFORCING_BACKENDS.  Use a cloud backend instead.
-    policy = SandboxPolicy(mode="workspace-write", backend="e2b", network_access=False)
+@pytest.mark.parametrize("backend", ("docker", "e2b"))
+def test_network_enforced_flag_for_enforcing_backend(backend):
+    policy = SandboxPolicy(mode="workspace-write", backend=backend, network_access=False)
     assert policy.network_enforced is True
     # Restriction requested AND backend can enforce -> not the dishonest case.
     assert policy.network_restricted_but_unenforced is False
 
 
-def test_docker_network_not_enforced():
-    """Docker backend does NOT enforce network isolation by default."""
-    policy = SandboxPolicy(mode="workspace-write", backend="docker", network_access=False)
+def test_docker_domain_policy_remains_unenforced():
+    policy = SandboxPolicy(
+        mode="workspace-write",
+        backend="docker",
+        network_access=False,
+        allowed_domains=("example.com",),
+    )
     assert policy.network_enforced is False
     assert policy.network_restricted_but_unenforced is True
 
@@ -289,7 +318,8 @@ def test_valid_modes_unchanged():
 # --- Acceptance gap: the REAL sandboxed exec path must use the allowlist -----
 
 
-def test_sandboxed_exec_path_uses_env_allowlist(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend_id", ["unix-local", "docker"])
+def test_sandboxed_exec_path_uses_env_allowlist(monkeypatch, tmp_path, backend_id):
     """execute_shell_command's sandbox branch must build env via the fail-closed
     allowlist (build_sandbox_env), so oddly-named secrets never reach the sandbox.
 
@@ -316,9 +346,13 @@ def test_sandboxed_exec_path_uses_env_allowlist(monkeypatch, tmp_path):
 
     # Force the sandboxed branch regardless of host platform: fabricate an
     # enabled state carrying a policy, and stub the excluded-command check.
-    policy = SandboxPolicy.from_config({"enabled": True, "mode": "workspace-write"})
+    policy = SandboxPolicy.from_config(
+        {"enabled": True, "mode": "workspace-write", "backend": backend_id}
+    )
     real_state = se.resolve_sandbox_settings(str(tmp_path))
-    forced = real_state.__class__(**{**real_state.__dict__, "enabled": True, "policy": policy})
+    forced = real_state.__class__(
+        **{**real_state.__dict__, "enabled": True, "policy": policy, "backend": backend_id}
+    )
     monkeypatch.setattr(se, "resolve_sandbox_settings", lambda *_a, **_k: forced)
     monkeypatch.setattr(se, "is_excluded_command", lambda *_a, **_k: False)
     monkeypatch.setattr(se, "execute_with_sdk_backend", _fake_backend)
@@ -339,7 +373,7 @@ def test_sandboxed_exec_path_uses_env_allowlist(monkeypatch, tmp_path):
     assert "CI_JOB_JWT" not in env
     assert "ANTHROPIC_API_KEY" not in env
     # But keeps benign essentials.
-    assert "PATH" in env
+    assert ("PATH" in env) == (backend_id == "unix-local")
 
 
 # --- Finding H3: symlink TOCTOU protection -----------------------------------

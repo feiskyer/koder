@@ -140,7 +140,14 @@ def test_real_sdk_startup_and_shutdown(
         pytest.fail(f"Real MCP startup/cleanup hung:\n{stdout}\n{stderr}")
     assert process.returncode == 0, stdout + stderr
     assert expected in stdout, stdout + stderr
-    assert "cancel scope" not in stderr.lower(), stderr
+    # MCP 1 can include a legitimate "Cancelled via cancel scope" cause in
+    # its handshake-timeout exception group. Reject ownership/stack failures.
+    for violation in (
+        "attempted to exit cancel scope",
+        "attempted to exit a cancel scope",
+        "cancel scope stack",
+    ):
+        assert violation not in stderr.lower(), stderr
     assert "TypeError" not in stderr, stderr
     if mode == "fail":
         assert "fixture failure" in stderr, stderr

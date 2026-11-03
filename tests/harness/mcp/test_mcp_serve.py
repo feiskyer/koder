@@ -164,6 +164,29 @@ class TestToolCallViaServer:
 
         asyncio.run(_run())
 
+    def test_sdk_defaults_and_argument_validation_apply_in_both_mcp_versions(self, monkeypatch):
+        from koder_agent.tools.compat import function_tool
+
+        calls = []
+
+        @function_tool
+        def checked(required: int, optional: str | None = None) -> str:
+            calls.append((required, optional))
+            return "accepted"
+
+        monkeypatch.setattr("koder_agent.tools.get_all_tools", lambda: [checked])
+
+        async def run():
+            async with connected_session() as session:
+                result = await session.call_tool("checked", {"required": 2})
+                assert result.content[0].text == "accepted"
+                for arguments in ({}, {"required": "not-an-int"}, {"required": 3, "extra": True}):
+                    result = await session.call_tool("checked", arguments)
+                    assert result.content and result.content[0].text != "accepted"
+                assert calls == [(2, None)]
+
+        asyncio.run(run())
+
     def test_call_unknown_tool_errors(self):
         """Calling an unknown tool should return an error result."""
 

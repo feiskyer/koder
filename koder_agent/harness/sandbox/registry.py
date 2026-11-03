@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .backend import SandboxBackendCapabilities, SandboxBackendStatus
+from .provider_options import build_options, resolve_environment_references
 
 DEFAULT_BACKEND_ID = "unix-local"
 BACKEND_ALIASES = {
@@ -27,6 +28,10 @@ BACKEND_ALIASES = {
     "modal": "modal",
     "sdk-vercel": "vercel",
     "vercel": "vercel",
+    "sdk-blaxel": "blaxel",
+    "blaxel": "blaxel",
+    "sdk-daytona": "daytona",
+    "daytona": "daytona",
 }
 
 
@@ -36,6 +41,7 @@ class BackendSpec:
     module: str
     client_class: str
     options_class: str | None = None
+    dependency_modules: tuple[str, ...] = ()
     credential_groups: tuple[tuple[str, ...], ...] = ()
     setup_hint: str | None = None
     validation_tier: str = "mocked-unit"
@@ -99,7 +105,10 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         module="agents.sandbox.sandboxes.unix_local",
         client_class="UnixLocalSandboxClient",
         options_class="UnixLocalSandboxClientOptions",
-        setup_hint="Built into openai-agents; Koder requires macOS with /usr/bin/sandbox-exec.",
+        setup_hint=(
+            "Requires macOS with /usr/bin/sandbox-exec; version 1 controls also require "
+            "the optional signed Koder runtime on macOS 27+."
+        ),
         validation_tier="required-local-smoke",
         availability_check=_check_unix_local,
         capabilities=SandboxBackendCapabilities(
@@ -133,11 +142,7 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
             supports_workspace_isolation="not-proven",
             supports_repository_sync="unsupported",
             supports_read_only_filesystem="not-proven",
-            # Network isolation depends on how the Docker container is launched.
-            # The SDK docker backend does NOT enforce --network=none by default;
-            # containers use Docker's default bridge network unless the caller
-            # explicitly configures network mode.  Do not claim enforcement.
-            supports_network_policy="not-enforced-by-default",
+            supports_network_policy="enforced",
             supports_domain_policy="unsupported",
             supports_protected_paths="unsupported",
         ),
@@ -190,11 +195,38 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
         module="agents.extensions.sandbox.vercel",
         client_class="VercelSandboxClient",
         options_class="VercelSandboxClientOptions",
-        credential_groups=(("VERCEL_TOKEN",),),
+        credential_groups=(("VERCEL_TOKEN", "VERCEL_OIDC_TOKEN"),),
         setup_hint=(
-            "Install the Vercel sandbox extra and set VERCEL_TOKEN; optional "
-            "KODER_SANDBOX_VERCEL_PROJECT_ID and KODER_SANDBOX_VERCEL_TEAM_ID scope execution."
+            "Set VERCEL_OIDC_TOKEN, or VERCEL_TOKEN with "
+            "KODER_SANDBOX_VERCEL_PROJECT_ID and KODER_SANDBOX_VERCEL_TEAM_ID. "
+            "VERCEL_PROJECT_ID and VERCEL_TEAM_ID are also accepted."
         ),
+        validation_tier="credential-gated-live-smoke",
+        capabilities=SandboxBackendCapabilities(
+            supports_pty="yes",
+            supports_host_process_isolation="remote-sandbox",
+            supports_network_policy="enforced",
+            supports_domain_policy="allow-list",
+        ),
+    ),
+    BackendSpec(
+        backend_id="blaxel",
+        module="agents.extensions.sandbox.blaxel",
+        client_class="BlaxelSandboxClient",
+        options_class="BlaxelSandboxClientOptions",
+        dependency_modules=("blaxel.core.sandbox",),
+        credential_groups=(("BL_API_KEY",), ("BL_WORKSPACE",)),
+        setup_hint="Use Koder's blaxel extra without the default-runtime dependency group; set BL_API_KEY and BL_WORKSPACE.",
+        validation_tier="credential-gated-live-smoke",
+    ),
+    BackendSpec(
+        backend_id="daytona",
+        module="agents.extensions.sandbox.daytona",
+        client_class="DaytonaSandboxClient",
+        options_class="DaytonaSandboxClientOptions",
+        dependency_modules=("daytona",),
+        credential_groups=(("DAYTONA_API_KEY",),),
+        setup_hint="Use Koder's daytona extra without the default-runtime dependency group; set DAYTONA_API_KEY and optionally DAYTONA_API_URL.",
         validation_tier="credential-gated-live-smoke",
     ),
 )
@@ -216,24 +248,66 @@ def get_backend_spec(backend_id: str) -> BackendSpec | None:
 
 def _import_backend(spec: BackendSpec) -> tuple[bool, tuple[str, ...]]:
     try:
+        for dependency in spec.dependency_modules:
+            importlib.import_module(dependency)
         module = importlib.import_module(spec.module)
         getattr(module, spec.client_class)
         if spec.options_class:
             getattr(module, spec.options_class)
     except Exception as exc:
-        return False, (f"{spec.module}: {type(exc).__name__}: {exc}",)
+        return False, (f"{spec.module}: {type(exc).__name__}",)
     return True, ()
 
 
-def _credential_errors(spec: BackendSpec) -> tuple[str, ...]:
+def _credential_errors(spec: BackendSpec, client_options: dict | None = None) -> tuple[str, ...]:
     errors: list[str] = []
+    configured_worker = (
+        (client_options or {}).get("worker_url") if spec.backend_id == "cloudflare" else None
+    )
+    if isinstance(configured_worker, dict) and set(configured_worker) == {"$env"}:
+        name = configured_worker["$env"]
+        configured_worker = os.environ.get(name) if isinstance(name, str) else None
     for group in spec.credential_groups:
+        if (
+            group == ("CLOUDFLARE_SANDBOX_WORKER_URL",)
+            and isinstance(configured_worker, str)
+            and configured_worker
+        ):
+            continue
         if not any(os.environ.get(name) for name in group):
             errors.append("missing " + " or ".join(group))
+    if spec.backend_id == "vercel" and not errors:
+        from vercel.oidc.credentials import get_credentials
+
+        options = client_options or {}
+        try:
+            get_credentials(
+                token=os.environ.get("VERCEL_TOKEN"),
+                **resolve_environment_references(
+                    {key: options.get(key, value) for key, value in _vercel_scope().items()}
+                ),
+            )
+        except Exception:
+            errors.append(
+                "Vercel credentials need project and team IDs; configure "
+                "KODER_SANDBOX_VERCEL_PROJECT_ID and KODER_SANDBOX_VERCEL_TEAM_ID "
+                "or a VERCEL_OIDC_TOKEN containing that scope"
+            )
     return tuple(errors)
 
 
-def get_backend_status(backend_id: str, *, selected: bool = False) -> SandboxBackendStatus:
+def _vercel_scope() -> dict[str, str | None]:
+    return {
+        "project_id": os.environ.get("KODER_SANDBOX_VERCEL_PROJECT_ID")
+        or os.environ.get("VERCEL_PROJECT_ID"),
+        "team_id": os.environ.get("KODER_SANDBOX_VERCEL_TEAM_ID")
+        or os.environ.get("VERCEL_TEAM_ID"),
+    }
+
+
+def get_backend_status(
+    backend_id: str, *, selected: bool = False, client_options: dict | None = None
+) -> SandboxBackendStatus:
     backend_id = normalize_backend_id(backend_id)
     spec = get_backend_spec(backend_id)
     if spec is None:
@@ -246,7 +320,7 @@ def get_backend_status(backend_id: str, *, selected: bool = False) -> SandboxBac
         )
 
     imported, dependency_errors = _import_backend(spec)
-    credential_errors = _credential_errors(spec) if imported else ()
+    credential_errors = _credential_errors(spec, client_options) if imported else ()
     availability_error: str | None = None
     if imported and spec.availability_check is not None:
         ok, availability_error = spec.availability_check()
@@ -280,15 +354,23 @@ def select_backend_id(requested: str | None) -> str:
     return normalize_backend_id(requested)
 
 
-def get_backend_statuses(requested: str | None = None) -> list[SandboxBackendStatus]:
+def get_backend_statuses(
+    requested: str | None = None, *, client_options: dict | None = None
+) -> list[SandboxBackendStatus]:
     selected = select_backend_id(requested)
     return [
-        get_backend_status(backend_id, selected=backend_id == selected)
+        get_backend_status(
+            backend_id,
+            selected=backend_id == selected,
+            client_options=client_options if backend_id == selected else None,
+        )
         for backend_id in BACKEND_IDS
     ]
 
 
-def create_backend_client_and_options(backend_id: str, *, policy=None) -> tuple[Any, Any]:
+def create_backend_client_and_options(
+    backend_id: str, *, policy=None, dependencies=None
+) -> tuple[Any, Any]:
     """Instantiate an SDK sandbox client and options for execution."""
 
     spec = get_backend_spec(backend_id)
@@ -299,33 +381,58 @@ def create_backend_client_and_options(backend_id: str, *, policy=None) -> tuple[
     options_class = getattr(module, spec.options_class) if spec.options_class else None
 
     backend_id = normalize_backend_id(backend_id)
+    client_args = ()
+    client_kwargs = {}
+    defaults = {}
     if backend_id == "unix-local":
-        return client_class(), options_class() if options_class else None
-    if backend_id == "docker":
-        docker = importlib.import_module("docker")
-        image = os.environ.get("KODER_SANDBOX_DOCKER_IMAGE", "python:3.13-slim")
-        return client_class(docker.from_env()), options_class(image=image)
-    if backend_id == "cloudflare":
-        worker_url = os.environ.get("CLOUDFLARE_SANDBOX_WORKER_URL", "")
-        api_key = os.environ.get("CLOUDFLARE_SANDBOX_API_KEY")
-        return client_class(), options_class(worker_url=worker_url, api_key=api_key)
-    if backend_id == "e2b":
-        sandbox_type = os.environ.get("KODER_SANDBOX_E2B_TYPE", "e2b_code_interpreter")
-        allow_internet_access = True if policy is None else bool(policy.network_access)
-        return client_class(), options_class(
-            sandbox_type=sandbox_type,
-            allow_internet_access=allow_internet_access,
-        )
-    if backend_id == "modal":
-        app_name = os.environ.get("KODER_SANDBOX_MODAL_APP_NAME", "koder-sandbox")
-        return client_class(), options_class(app_name=app_name)
-    if backend_id == "vercel":
-        token = os.environ.get("VERCEL_TOKEN")
-        project_id = os.environ.get("KODER_SANDBOX_VERCEL_PROJECT_ID")
-        team_id = os.environ.get("KODER_SANDBOX_VERCEL_TEAM_ID")
-        return (
-            client_class(token=token),
-            options_class(project_id=project_id, team_id=team_id),
-        )
+        from .unix_compat import snapshot_mode_client
 
-    raise ValueError(f"unsupported sandbox backend: {backend_id}")
+        client_class = snapshot_mode_client(client_class)
+        client_kwargs["inherit_host_environment"] = False
+    elif backend_id == "docker":
+        docker = importlib.import_module("docker")
+        client_args = (docker.from_env(),)
+        defaults = {
+            "image": os.environ.get("KODER_SANDBOX_DOCKER_IMAGE", "python:3.13-slim"),
+            "network_mode": "none" if policy is not None and not policy.network_access else None,
+        }
+    elif backend_id == "cloudflare":
+        defaults = {
+            "worker_url": os.environ.get("CLOUDFLARE_SANDBOX_WORKER_URL", ""),
+            "api_key": os.environ.get("CLOUDFLARE_SANDBOX_API_KEY"),
+        }
+    elif backend_id == "e2b":
+        from .e2b_compat import account_aware_client
+
+        client_class = account_aware_client(client_class)
+        defaults = {
+            "sandbox_type": os.environ.get(
+                "KODER_SANDBOX_E2B_TYPE",
+                "e2b"
+                if policy is not None and policy.enhancement is not None
+                else "e2b_code_interpreter",
+            ),
+            "allow_internet_access": True if policy is None else bool(policy.network_access),
+        }
+    elif backend_id == "modal":
+        defaults = {"app_name": os.environ.get("KODER_SANDBOX_MODAL_APP_NAME", "koder-sandbox")}
+    elif backend_id == "vercel":
+        client_kwargs = {"token": os.environ.get("VERCEL_TOKEN")}
+        defaults = _vercel_scope()
+    elif backend_id == "blaxel":
+        client_kwargs = {"token": os.environ.get("BL_API_KEY")}
+    elif backend_id == "daytona":
+        client_kwargs = {
+            "api_key": os.environ.get("DAYTONA_API_KEY"),
+            "api_url": os.environ.get("DAYTONA_API_URL"),
+        }
+    else:
+        raise ValueError(f"unsupported sandbox backend: {backend_id}")
+    options = (
+        build_options(options_class, defaults=defaults, policy=policy, backend=backend_id)
+        if options_class
+        else None
+    )
+    if dependencies is not None:
+        client_kwargs["dependencies"] = dependencies
+    return client_class(*client_args, **client_kwargs), options

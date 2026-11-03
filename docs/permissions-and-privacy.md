@@ -54,11 +54,14 @@ Change sandbox policy:
 
 ```bash
 /sandbox enable
-/sandbox enable unix-local
+/sandbox enable docker
 /sandbox disable
 ```
 
-The permission layer protects shell, file, tool, and teammate operations. Foreground `run_shell` commands can also run through a real OpenAI Agents SDK sandbox backend when sandbox policy is enabled and the configured backend is available. `/sandbox status` reports the active backend and whether it is available.
+The permission layer protects shell, file, tool, and teammate operations. In the
+default sandbox workspace mode, model file tools and commands run in one persistent
+workspace. Managed child agents get their own workspaces. `/sandbox status` reports
+the selected backend, local availability checks, and policy enforcement limits.
 
 Sandbox policy supports these high-level modes:
 
@@ -68,7 +71,12 @@ Sandbox policy supports these high-level modes:
 | `workspace-write` | Foreground shell commands run in the selected backend and can write the workspace while outside-workspace writes are blocked by supported backends. |
 | `danger-full-access` | Sandbox disabled; shell commands use the normal local executor. |
 
-Koder currently treats file tools, MCP servers, teammate processes, and background shell commands as permission-backed unless their execution path is explicitly routed through a sandbox backend. Hosted backends are listed with missing dependency or credential hints; credentials are not printed. See the [Sandbox Guide](sandbox.md) for setup, status fields, backend options, and troubleshooting.
+MCP servers, authentication, hooks, and orchestration stay in the host process.
+Workspace background commands stay in their owning sandbox. Explicit TUI `!`
+commands and `executionMode: "shell"` use the command-scoped adapter; file tools in
+that mode remain on the host. Backend diagnostics show missing dependency or
+credential names without printing secrets. See the [Sandbox Guide](sandbox.md)
+for setup, recovery, policy limits, and troubleshooting.
 
 Hooks extend this policy layer with your own commands: a `PermissionRequest` hook can approve or deny a call programmatically, and `PermissionDenied` hooks can log every denial. See [Hooks](hooks.md).
 

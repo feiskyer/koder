@@ -123,7 +123,9 @@ def create_mcp_server() -> Server:
 
     server = Server("koder", version=_get_koder_version())
     server.list_tools()(handle_list_tools)
-    server.call_tool()(handle_call_tool)
+    # OpenAI's strict wire schema marks Python defaults as required. As in
+    # the MCP 2 path, the SDK tool wrapper validates types, defaults and extras.
+    server.call_tool(validate_input=False)(handle_call_tool)
     return server
 
 

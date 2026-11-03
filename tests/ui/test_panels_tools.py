@@ -129,6 +129,8 @@ def test_preview_huge_inputs_and_results_are_bounded_and_caller_status_wins(widt
         ("read_file", {"path": "src/a.py", "content": "NEVER_DUMP"}, "src/a.py"),
         ("write_file", {"file_path": "src/b.py", "content": "NEVER_DUMP"}, "src/b.py"),
         ("run_shell", {"command": "git status", "content": "NEVER_DUMP"}, "git status"),
+        ("exec_command", {"cmd": "cat artifact.txt"}, "cat artifact.txt"),
+        ("write_stdin", {"session_id": 1234, "chars": "NEVER_DUMP"}, "session 1234"),
         ("grep_search", {"pattern": "needle", "path": "src"}, '"needle" in src'),
         ("web_fetch", {"url": "https://example.test/page"}, "https://example.test/page"),
         ("custom_tool", {"secret_payload": "NEVER_DUMP"}, ""),

@@ -273,6 +273,58 @@ class CheckpointStore:
                 shutil.rmtree(self.dir, ignore_errors=True)
 
 
+class WorkspaceCheckpointStore(CheckpointStore):
+    """Store remote preimages; restoration must go through the live workspace."""
+
+    def record(self, path: str, checkpoint: int) -> None:
+        raise TypeError("workspace checkpoints require explicit remote content")
+
+    def restore_to(self, checkpoint: int) -> List[str]:
+        raise TypeError("workspace checkpoints must be restored through the sandbox")
+
+    def record_content(self, path: str, checkpoint: int, content: bytes | None) -> None:
+        with self._lock:
+            records = self._load()
+            if any(record.checkpoint == checkpoint and record.path == path for record in records):
+                return
+            self.blobs_dir.mkdir(parents=True, exist_ok=True)
+            blob = _TOMBSTONE
+            if content is not None:
+                blob = f"{time.time_ns()}_{len(records)}.bak"
+                (self.blobs_dir / blob).write_bytes(content)
+            records.append(_SnapshotRecord(checkpoint, path, blob, time.time()))
+            self._save(self._prune(records))
+
+    def contents_after(self, checkpoint: int) -> dict[str, bytes | None]:
+        with self._lock:
+            content: dict[str, bytes | None] = {}
+            for record in self._load():
+                if record.checkpoint > checkpoint and record.path not in content:
+                    content[record.path] = (
+                        None
+                        if record.blob == _TOMBSTONE
+                        else (self.blobs_dir / record.blob).read_bytes()
+                    )
+            return content
+
+    def consume_after(self, checkpoint: int, paths: list[str]) -> None:
+        with self._lock:
+            records = self._load()
+            removed = [
+                record
+                for record in records
+                if record.checkpoint > checkpoint and record.path in paths
+            ]
+            self._save([record for record in records if record not in removed])
+            for record in removed:
+                if record.blob != _TOMBSTONE:
+                    (self.blobs_dir / record.blob).unlink(missing_ok=True)
+
+    def latest_checkpoint(self) -> int:
+        with self._lock:
+            return max((record.checkpoint for record in self._load()), default=0)
+
+
 # ---------------------------------------------------------------------------
 # Module-level active-session + checkpoint counter.
 #

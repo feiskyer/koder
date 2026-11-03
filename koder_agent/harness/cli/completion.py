@@ -7,6 +7,7 @@ SUPPORTED_SHELLS = ("bash", "zsh", "fish")
 # Top-level subcommands offered for completion. Kept in sync with the argparse
 # subparsers registered in ``koder_agent/cli.py``.
 _SUBCOMMANDS = (
+    "vault",
     "auth",
     "mcp",
     "config",
@@ -21,6 +22,7 @@ _SUBCOMMANDS = (
 
 # Commonly used top-level flags.
 _FLAGS = (
+    "--vault-unlock-fd",
     "--help",
     "--version",
     "--session",

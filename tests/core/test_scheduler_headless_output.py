@@ -165,7 +165,7 @@ async def test_headless_compaction_keeps_status_on_stderr(mode, capsys):
         scheduler._run_auto_compact = module.AgentScheduler._run_auto_compact.__get__(scheduler)
         scheduler.refresh_context_usage_from_session = AsyncMock(side_effect=[1000, 100])
         scheduler._append_post_compact_file_restoration = AsyncMock(return_value=[])
-        scheduler._dispatch_compact_hooks = Mock()
+        scheduler._dispatch_compact_hooks = AsyncMock()
         session.replace_items = AsyncMock()
 
         async def compact_before_request(_request):

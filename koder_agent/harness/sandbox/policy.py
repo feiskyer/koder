@@ -8,13 +8,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from koder_agent.harness.sandbox.config import (
+    SandboxConfigV1,
+    normalize_sandbox_source,
+    parse_sandbox_config,
+)
+
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 
-# Legacy policy-level hint. E2B is the only currently wired backend whose SDK
-# options receive networkAccess as a real boolean internet-access control.
+# Legacy policy-level hint. These SDK backends receive networkAccess as an
+# internet-access control when Koder constructs their client options.
 # Auto-approval does not use this name-based hint; it consumes registry
 # capabilities through sandbox.enforcement instead.
-NETWORK_ENFORCING_BACKENDS = frozenset({"e2b"})
+NETWORK_ENFORCING_BACKENDS = frozenset({"docker", "e2b", "vercel"})
 
 DEFAULT_PROTECTED_PATHS = (".git", ".koder", ".agents", ".codex")
 DEFAULT_SENSITIVE_DENY_WRITE = (
@@ -44,6 +50,10 @@ BACKEND_ALIASES = {
     "modal": "modal",
     "sdk-vercel": "vercel",
     "vercel": "vercel",
+    "sdk-blaxel": "blaxel",
+    "blaxel": "blaxel",
+    "sdk-daytona": "daytona",
+    "daytona": "daytona",
 }
 
 
@@ -119,7 +129,12 @@ class SandboxPolicy:
     auto_allow_bash_if_sandboxed: bool = True
     excluded_commands: tuple[str, ...] = ()
     enabled_platforms: tuple[str, ...] | None = None
+    enhancement: SandboxConfigV1 | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def version(self) -> int | None:
+        return self.enhancement.version if self.enhancement else None
 
     @property
     def enabled(self) -> bool:
@@ -134,6 +149,8 @@ class SandboxPolicy:
         rely on this flag rather than assuming ``network_access`` is honored
         (honesty-first, finding #4).
         """
+        if self.backend == "vercel":
+            return not self.denied_domains
         return self.backend in NETWORK_ENFORCING_BACKENDS and not (
             self.allowed_domains or self.denied_domains
         )
@@ -153,7 +170,9 @@ class SandboxPolicy:
     @classmethod
     def from_config(cls, sandbox: dict[str, Any] | None) -> "SandboxPolicy":
         data = sandbox if isinstance(sandbox, dict) else {}
+        data = normalize_sandbox_source(data)
         enabled = _bool_value(data.get("enabled"), False)
+        enhancement = parse_sandbox_config(data) if enabled else None
         mode = _normalize_mode(data.get("mode"), enabled=enabled)
         if mode == "danger-full-access":
             enabled = False
@@ -163,9 +182,15 @@ class SandboxPolicy:
         return cls(
             mode=mode,
             backend=_normalize_backend(data.get("backend")),
-            network_access=_bool_value(data.get("networkAccess"), False),
-            allowed_domains=_string_tuple(data.get("allowedDomains")),
-            denied_domains=_string_tuple(data.get("deniedDomains")),
+            network_access=(enhancement.network.run.mode != "disabled")
+            if enhancement
+            else _bool_value(data.get("networkAccess"), False),
+            allowed_domains=enhancement.network.run.allowed_hosts
+            if enhancement
+            else _string_tuple(data.get("allowedDomains")),
+            denied_domains=enhancement.network.run.denied_hosts
+            if enhancement
+            else _string_tuple(data.get("deniedDomains")),
             writable_roots=_string_tuple(data.get("writableRoots")),
             allow_read=_string_tuple(data.get("allowRead")),
             deny_read=_string_tuple(data.get("denyRead")),
@@ -175,6 +200,7 @@ class SandboxPolicy:
             auto_allow_bash_if_sandboxed=_bool_value(data.get("autoAllowBashIfSandboxed"), True),
             excluded_commands=_string_tuple(data.get("excludedCommands")),
             enabled_platforms=_string_tuple(data.get("enabledPlatforms")) or None,
+            enhancement=enhancement,
             raw=dict(data),
         )
 

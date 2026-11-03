@@ -127,6 +127,8 @@ def is_replayable_session_item(item: Any) -> bool:
         return "id" in item
     if item_type == "reasoning":
         return True
+    if item_type == "compaction":
+        return isinstance(item.get("encrypted_content"), str) and bool(item["encrypted_content"])
 
     return False
 
@@ -162,6 +164,10 @@ def replayable_session_items(items: list[Any]) -> list[dict]:
 def is_compactable_session_item(item: Any) -> bool:
     """Return whether a session item can be summarized during compaction."""
     if not isinstance(item, dict) or _is_post_compact_attachment(item):
+        return False
+    if item.get("type") == "compaction":
+        # Manual summaries read the retained source transcript. Opaque provider
+        # state is replayable to Responses, but is not text evidence to summarize.
         return False
     if is_replayable_session_item(item):
         return True

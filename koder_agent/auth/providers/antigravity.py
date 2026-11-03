@@ -48,6 +48,7 @@ from koder_agent.auth.constants import (
     REPAIR_PROMPT,
     SIGNATURE_ERROR_PATTERNS,
 )
+from koder_agent.auth.oauth_session import oauth_client_session, oauth_consumer_cache
 from koder_agent.auth.providers.google import (
     gemini_stream_error,
     report_gemini_usage,
@@ -732,7 +733,7 @@ class AntigravityOAuthLLM(CustomLLM):
             ANTIGRAVITY_ENDPOINT_AUTOPUSH,
         ]
 
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             for endpoint in load_endpoints:
                 try:
                     async with session.post(
@@ -747,7 +748,9 @@ class AntigravityOAuthLLM(CustomLLM):
                                 return project
                             if isinstance(project, dict) and project.get("id"):
                                 return project["id"]
-                except Exception:
+                except Exception as error:
+                    if getattr(error, "unsafe_to_replay", False):
+                        raise
                     logger.debug("Failed to discover Antigravity project ID", exc_info=True)
                     continue
 
@@ -761,9 +764,15 @@ class AntigravityOAuthLLM(CustomLLM):
     ) -> str:
         """Ensure we have a valid project ID for Antigravity."""
         profile = self._project_profile_for_model(model)
-
-        if self._managed_project_id and self._managed_project_profile == profile:
-            return self._managed_project_id
+        cache = oauth_consumer_cache(self.provider_id)
+        managed = cache.get("managed_project_id") if cache is not None else self._managed_project_id
+        managed_profile = (
+            cache.get("managed_project_profile")
+            if cache is not None
+            else self._managed_project_profile
+        )
+        if managed and managed_profile == profile:
+            return managed
 
         tokens = await async_get_oauth_token(self.provider_id)
         if tokens:
@@ -773,14 +782,22 @@ class AntigravityOAuthLLM(CustomLLM):
                 or tokens.extra.get("managedProject")
             )
             if managed_project:
-                self._managed_project_id = managed_project
-                self._managed_project_profile = profile
+                managed, managed_profile = managed_project, profile
+                if cache is not None:
+                    cache["managed_project_id"] = managed_project
+                    cache["managed_project_profile"] = profile
+                else:
+                    self._managed_project_id = managed_project
+                    self._managed_project_profile = profile
                 if prefer_managed:
                     return managed_project
 
             stored_project = tokens.extra.get("project_id") or tokens.extra.get("projectId")
             if stored_project:
-                self._stored_project_id = stored_project
+                if cache is not None:
+                    cache["stored_project_id"] = stored_project
+                else:
+                    self._stored_project_id = stored_project
                 if not prefer_managed:
                     return stored_project
 
@@ -788,16 +805,16 @@ class AntigravityOAuthLLM(CustomLLM):
             access_token, ANTIGRAVITY_DEFAULT_PROJECT_ID, profile=profile
         )
         if project_id:
-            self._managed_project_id = project_id
-            self._managed_project_profile = profile
+            if cache is not None:
+                cache["managed_project_id"] = project_id
+                cache["managed_project_profile"] = profile
+            else:
+                self._managed_project_id = project_id
+                self._managed_project_profile = profile
             return project_id
 
-        if (
-            not prefer_managed
-            and self._managed_project_id
-            and self._managed_project_profile == profile
-        ):
-            return self._managed_project_id
+        if not prefer_managed and managed and managed_profile == profile:
+            return managed
 
         logger.debug("Using default Antigravity project ID: %s", ANTIGRAVITY_DEFAULT_PROJECT_ID)
         return ANTIGRAVITY_DEFAULT_PROJECT_ID
@@ -1107,7 +1124,9 @@ class AntigravityOAuthLLM(CustomLLM):
                 for endpoint in endpoint_order:
                     for rate_retry in range(MAX_RATE_LIMIT_RETRIES + 1):
                         try:
-                            async with aiohttp.ClientSession() as session:
+                            async with oauth_client_session(
+                                self.provider_id, access_token
+                            ) as session:
                                 async with session.post(
                                     f"{endpoint}/v1internal:generateContent",
                                     json=body,
@@ -1148,6 +1167,8 @@ class AntigravityOAuthLLM(CustomLLM):
 
                                     break
                         except Exception as e:
+                            if getattr(e, "unsafe_to_replay", False):
+                                raise
                             last_error = str(e)
                             break
 
@@ -1226,7 +1247,9 @@ class AntigravityOAuthLLM(CustomLLM):
                         raw_usage: Optional[Dict[str, Any]] = None
                         usage_reported = False
                         try:
-                            async with aiohttp.ClientSession() as session:
+                            async with oauth_client_session(
+                                self.provider_id, access_token
+                            ) as session:
                                 async with session.post(
                                     f"{endpoint}/v1internal:streamGenerateContent?alt=sse",
                                     json=body,
@@ -1380,7 +1403,7 @@ class AntigravityOAuthLLM(CustomLLM):
                                     )
                                     return
                         except Exception as e:
-                            if raw_usage is not None:
+                            if raw_usage is not None or getattr(e, "unsafe_to_replay", False):
                                 # A started response is never replayed on another endpoint.
                                 raise
                             last_error = str(e)

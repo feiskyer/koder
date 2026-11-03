@@ -709,7 +709,7 @@ async def execute_shell_command(
             # vars + explicit session vars, never the full host env. A
             # pattern-based scrub alone misses oddly-named secrets
             # (MYCUSTOMCREDS, CI_JOB_JWT); the allowlist drops everything unknown.
-            child_env = build_sandbox_env(session_id)
+            child_env = build_sandbox_env(session_id, backend_id=sandbox_state.backend)
             sandbox_result = await execute_with_sdk_backend(
                 SandboxExecutionContext(
                     cwd=get_execution_cwd().resolve(),

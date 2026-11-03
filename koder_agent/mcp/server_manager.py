@@ -17,7 +17,7 @@ from typing import Generator, List, Optional
 
 import aiosqlite
 
-from ..config import MCPLocalProjectConfigYaml, MCPServerConfigYaml, get_config_manager
+from ..config import KoderConfig, MCPLocalProjectConfigYaml, MCPServerConfigYaml, get_config_manager
 from ..utils.sqlite_connections import sqlite_connection
 from .server_config import MCPServerConfig, MCPServerScope, MCPServerType
 
@@ -46,7 +46,7 @@ class MCPServerManager:
 
     @contextmanager
     def _config_lock(self) -> Generator[None, None, None]:
-        """Acquire an exclusive file lock around config write operations.
+        """Serialize project JSON writes, which do not use the YAML config service.
 
         Uses fcntl.flock on Unix to prevent concurrent koder instances from
         clobbering each other's config writes. Falls back to a no-op on
@@ -314,11 +314,13 @@ class MCPServerManager:
         return MCPServerConfig(
             name=yaml_config.name,
             transport_type=MCPServerType(yaml_config.transport_type),
+            execution=yaml_config.execution,
             command=yaml_config.command,
             args=yaml_config.args or [],
             env_vars=yaml_config.env_vars or {},
             url=yaml_config.url,
             headers=yaml_config.headers or {},
+            oauth=yaml_config.oauth,
             cache_tools_list=yaml_config.cache_tools_list,
             allowed_tools=yaml_config.allowed_tools,
             blocked_tools=yaml_config.blocked_tools,
@@ -330,11 +332,15 @@ class MCPServerManager:
         return MCPServerConfigYaml(
             name=config.name,
             transport_type=config.transport_type.value,
+            execution=config.execution.model_dump(mode="json", exclude_none=True)
+            if config.execution
+            else None,
             command=config.command,
             args=config.args or [],
             env_vars=config.env_vars or {},
             url=config.url,
             headers=config.headers or {},
+            oauth=config.oauth,
             cache_tools_list=config.cache_tools_list,
             allowed_tools=config.allowed_tools,
             blocked_tools=config.blocked_tools,
@@ -370,11 +376,11 @@ class MCPServerManager:
 
     def _local_scope_entry(
         self,
+        koder_config: KoderConfig,
         cwd: str | Path | None,
         *,
         create: bool = False,
     ) -> MCPLocalProjectConfigYaml | None:
-        koder_config = self.config_manager.load()
         project_root = str(self._cwd_path(cwd))
         for entry in koder_config.mcp_local_projects:
             if Path(entry.project_root).resolve() == Path(project_root):
@@ -446,7 +452,12 @@ class MCPServerManager:
         source_path: str,
         expand_env: bool,
     ) -> MCPServerConfig:
-        raw = self._expand_env_data(mapping) if expand_env else mapping
+        # Workspace launch declarations refer to the target environment. Their
+        # PACKAGE/WORKSPACE variables must never read the host process env.
+        raw = {
+            key: self._expand_env_data(value) if expand_env and key != "execution" else value
+            for key, value in mapping.items()
+        }
         transport = raw.get("type")
         if transport is None:
             if raw.get("command"):
@@ -459,6 +470,7 @@ class MCPServerManager:
         return MCPServerConfig(
             name=name,
             transport_type=MCPServerType(transport),
+            execution=raw.get("execution"),
             command=raw.get("command"),
             args=raw.get("args") or [],
             env_vars=raw.get("env") or raw.get("env_vars") or {},
@@ -566,14 +578,23 @@ class MCPServerManager:
                 )
                 env_vars = dict(config.env_vars or {})
                 reviewed_path = self._reviewed_path(env_vars, reviewed_cwd)
-                env_vars["PATH"] = reviewed_path
-                config.env_vars = env_vars
+                workspace_execution = (
+                    config.execution is not None and config.execution.location == "workspace"
+                )
+                if not workspace_execution:
+                    env_vars["PATH"] = reviewed_path
+                    config.env_vars = env_vars
 
                 descriptor: dict[str, object] = {
                     "cwd": str(reviewed_cwd),
                     "path": reviewed_path,
                 }
-                if config.transport_type == MCPServerType.STDIO:
+                if workspace_execution:
+                    descriptor = {
+                        "location": "workspace",
+                        "execution": config.execution.model_dump(mode="json", exclude_none=True),
+                    }
+                elif config.transport_type == MCPServerType.STDIO:
                     if not config.command:
                         raise ValueError(f"Project MCP server '{name}' is missing a command")
                     executable, fingerprint = self._resolve_reviewed_executable(
@@ -713,6 +734,8 @@ class MCPServerManager:
 
     def _serialize_project_server(self, config: MCPServerConfig) -> dict:
         payload: dict[str, object] = {"type": config.transport_type.value}
+        if config.execution is not None:
+            payload["execution"] = config.execution.model_dump(mode="json", exclude_none=True)
         if config.command:
             payload["command"] = config.command
         if config.args:
@@ -779,24 +802,24 @@ class MCPServerManager:
     ) -> None:
         await self._ensure_legacy_migration()
         normalized_scope = self._normalize_scope(scope)
+        # ConfigManager.save owns the YAML lock and rejects changes to the
+        # loaded snapshot, including concurrent writes during this mutation.
         if normalized_scope == MCPServerScope.USER:
-            with self._config_lock():
-                koder_config = self.config_manager.load()
-                if any(server.name == config.name for server in koder_config.mcp_servers):
-                    raise ValueError(f"MCP server already exists in user scope: {config.name}")
-                koder_config.mcp_servers.append(self._mcp_config_to_yaml(config))
-                self.config_manager.save(koder_config)
+            koder_config = self.config_manager.load()
+            if any(server.name == config.name for server in koder_config.mcp_servers):
+                raise ValueError(f"MCP server already exists in user scope: {config.name}")
+            koder_config.mcp_servers.append(self._mcp_config_to_yaml(config))
+            self.config_manager.save(koder_config)
             return
 
         if normalized_scope == MCPServerScope.LOCAL:
-            with self._config_lock():
-                koder_config = self.config_manager.load()
-                entry = self._local_scope_entry(cwd, create=True)
-                assert entry is not None
-                if any(server.name == config.name for server in entry.servers):
-                    raise ValueError(f"MCP server already exists in local scope: {config.name}")
-                entry.servers.append(self._mcp_config_to_yaml(config))
-                self.config_manager.save(koder_config)
+            koder_config = self.config_manager.load()
+            entry = self._local_scope_entry(koder_config, cwd, create=True)
+            assert entry is not None
+            if any(server.name == config.name for server in entry.servers):
+                raise ValueError(f"MCP server already exists in local scope: {config.name}")
+            entry.servers.append(self._mcp_config_to_yaml(config))
+            self.config_manager.save(koder_config)
             return
 
         project_path = self._project_config_path(cwd)
@@ -870,11 +893,8 @@ class MCPServerManager:
         scope: MCPServerScope | str | None = None,
         cwd: str | Path | None = None,
     ) -> bool:
-        # Note: update_server delegates to remove_server + add_server which each
-        # acquire their own _config_lock. This is safe because fcntl locks are
-        # re-entrant within the same process (same fd not reused, each call opens
-        # a fresh fd). For cross-process safety the remove+add is NOT atomic, but
-        # this matches the pre-existing semantics.
+        # Removal and addition are separate publications, preserving the
+        # existing update semantics rather than an atomic replacement.
         target_scope = scope or config.scope
         if target_scope is None:
             existing = await self.get_server(config.name, cwd=cwd)
@@ -903,27 +923,25 @@ class MCPServerManager:
         normalized_scope = self._normalize_scope(target_scope)
 
         if normalized_scope == MCPServerScope.USER:
-            with self._config_lock():
-                koder_config = self.config_manager.load()
-                initial_count = len(koder_config.mcp_servers)
-                koder_config.mcp_servers = [s for s in koder_config.mcp_servers if s.name != name]
-                if len(koder_config.mcp_servers) < initial_count:
-                    self.config_manager.save(koder_config)
-                    return True
-                return False
-
-        if normalized_scope == MCPServerScope.LOCAL:
-            with self._config_lock():
-                koder_config = self.config_manager.load()
-                entry = self._local_scope_entry(cwd, create=False)
-                if entry is None:
-                    return False
-                initial_count = len(entry.servers)
-                entry.servers = [server for server in entry.servers if server.name != name]
-                if len(entry.servers) == initial_count:
-                    return False
+            koder_config = self.config_manager.load()
+            initial_count = len(koder_config.mcp_servers)
+            koder_config.mcp_servers = [s for s in koder_config.mcp_servers if s.name != name]
+            if len(koder_config.mcp_servers) < initial_count:
                 self.config_manager.save(koder_config)
                 return True
+            return False
+
+        if normalized_scope == MCPServerScope.LOCAL:
+            koder_config = self.config_manager.load()
+            entry = self._local_scope_entry(koder_config, cwd, create=False)
+            if entry is None:
+                return False
+            initial_count = len(entry.servers)
+            entry.servers = [server for server in entry.servers if server.name != name]
+            if len(entry.servers) == initial_count:
+                return False
+            self.config_manager.save(koder_config)
+            return True
 
         project_path = self._project_config_path(cwd)
         with self._config_lock():

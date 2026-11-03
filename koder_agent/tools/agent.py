@@ -286,7 +286,9 @@ async def _agent_tool_impl(
                     await await_owned_task(asyncio.create_task(runtime.runner.terminate(record.id)))
                     raise
                 record = service.get(record.id)
-                response["status"] = "completed" if record.state == "completed" else "error"
+                response["status"] = (
+                    record.state if record.state in {"completed", "awaiting_approval"} else "error"
+                )
                 response["result"] = service._read_output(record) or ""
                 if record.error:
                     response["error"] = record.error
@@ -330,6 +332,18 @@ async def _agent_tool_impl(
         permission_mode=mode,
         **prefix_share,
     )
+    from ..harness.sandbox.run_state import PausedSandboxRun
+
+    if isinstance(result, PausedSandboxRun):
+        return json.dumps(
+            {
+                "status": "awaiting_approval",
+                "agent_type": agent_def.agent_type,
+                "session_id": result.session_id,
+                "resumable": result.resumable,
+                "result": str(result),
+            }
+        )
     return json.dumps(
         {
             "status": "completed",

@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from koder_agent.harness.permissions.shell_classifier import classify_shell_command
 
-from .policy import SandboxPolicy
+from .policy import DEFAULT_PROTECTED_PATHS, SandboxPolicy
 
 WRITE_COMMANDS = {
     "cat",
@@ -81,14 +83,23 @@ def _strip_redirection_prefix(token: str) -> str:
     return _REDIRECTION_PREFIX_RE.sub("", token, count=1)
 
 
-def _token_paths(command: str) -> tuple[str, ...]:
+def _token_paths(command: str, *, skip_script_source: bool = False) -> tuple[str, ...]:
     try:
         tokens = shlex.split(command)
     except ValueError:
         return ()
     paths: list[str] = []
-    for token in tokens:
+    for index, token in enumerate(tokens):
         if not token or token.startswith("-"):
+            continue
+        if (
+            skip_script_source
+            and index == 1
+            and Path(tokens[0]).name in _INTERPRETER_NAMES
+            and not any(operator in token for operator in ";|&<>\n")
+        ):
+            # Executing a script reads this operand. Keep scanning later operands
+            # and redirections, including repeated occurrences of the same path.
             continue
         # Recover a target glued to a redirection operator (``>.env.local``); a
         # spaced operator (``>`` alone) collapses to "" and is dropped.
@@ -184,6 +195,9 @@ def protected_write_violation(
     *,
     policy: SandboxPolicy,
     repo_root: Path,
+    resolve_path: Callable[[Path], Path] | None = None,
+    allow_opaque_scripts: bool = False,
+    package_setup_target: Callable[[Path], bool] | None = None,
 ) -> str | None:
     """Best-effort exact-path preflight for protected metadata writes.
 
@@ -195,7 +209,7 @@ def protected_write_violation(
     # Interpreter payloads / heredocs hide their real work from the literal-token
     # scan below; in a confined mode we must not let them pass silently (finding
     # #5). Kernel-level enforcement is out of scope — flagging for approval is.
-    if policy.mode in {"workspace-write", "read-only"}:
+    if policy.mode in {"workspace-write", "read-only"} and not allow_opaque_scripts:
         interpreter_violation = interpreter_payload_violation(command)
         if interpreter_violation is not None:
             return interpreter_violation
@@ -204,7 +218,19 @@ def protected_write_violation(
         return None
 
     protected_roots = policy.protected_path_roots(repo_root)
-    for token in _token_paths(command):
+    # Declared package SETUP may write its own default metadata subtree.
+    # Explicit deny roots and globs remain authoritative, including overlap.
+    setup_metadata_root = (
+        (repo_root / ".koder").resolve(strict=False)
+        if package_setup_target is not None and policy.protected_paths == DEFAULT_PROTECTED_PATHS
+        else None
+    )
+    explicit_denials = (
+        replace(policy, protected_paths=()).protected_path_roots(repo_root)
+        if setup_metadata_root is not None
+        else ()
+    )
+    for token in _token_paths(command, skip_script_source=allow_opaque_scripts):
         if token in WRITE_COMMANDS or token in {"sh", "bash", "zsh", "python", "python3"}:
             continue
         if ":" in token and not token.startswith("/"):
@@ -216,7 +242,10 @@ def protected_write_violation(
         if matched_glob is not None:
             return f"write targets protected path {token} (matches deny_write {matched_glob})"
         raw = Path(token).expanduser()
-        if not raw.is_absolute():
+        setup_target = package_setup_target(raw) if setup_metadata_root is not None else False
+        if resolve_path is not None:
+            raw = resolve_path(raw)
+        elif not raw.is_absolute():
             raw = repo_root / raw
         # Check the currently resolved symlink target, including nonexistent
         # trailing components. The filesystem can change after this check;
@@ -224,6 +253,12 @@ def protected_write_violation(
         candidate = Path(os.path.realpath(str(raw)))
         for protected_root in protected_roots:
             if candidate == protected_root or _is_under(candidate, protected_root):
+                if (
+                    setup_target
+                    and protected_root == setup_metadata_root
+                    and protected_root not in explicit_denials
+                ):
+                    continue
                 try:
                     display = candidate.relative_to(repo_root)
                 except ValueError:
@@ -232,8 +267,8 @@ def protected_write_violation(
         # Additionally check the resolved path against deny_write globs — a
         # symlink's real target name may match a protected glob even when the
         # symlink name itself does not (symlink-based bypass of glob matching).
-        resolved_glob = policy.matches_deny_write_glob(candidate.name)
-        if resolved_glob is None and candidate != raw:
+        resolved_glob = policy.matches_deny_write_glob(str(candidate))
+        if resolved_glob is None:
             try:
                 resolved_rel = str(candidate.relative_to(repo_root))
                 resolved_glob = policy.matches_deny_write_glob(resolved_rel)

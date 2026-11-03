@@ -11,19 +11,32 @@ from dataclasses import dataclass
 from typing import Any
 
 import tiktoken
+from tiktoken import registry as tiktoken_registry
 
 TRUNCATION_MARKER = "\n\n[truncated to fit context]\n\n"
 
 
+class _FallbackEncoder:
+    def encode(self, text: str) -> list[int]:
+        return list(text.encode("utf-8"))
+
+
 def _encoder():
+    from koder_agent.harness.sandbox.control import current_workspace_owner
+
+    workspace = current_workspace_owner()
+    if (
+        workspace is not None
+        and workspace.policy.enabled
+        and workspace.policy.enhancement is not None
+        and workspace.policy.raw.get("executionMode", "workspace") == "workspace"
+    ):
+        # tiktoken has no public cache-only API. Its initialized map can be read
+        # without taking the constructor lock or starting a vocabulary download.
+        return tiktoken_registry.ENCODINGS.get("cl100k_base") or _FallbackEncoder()
     try:
         return tiktoken.get_encoding("cl100k_base")
     except Exception:
-
-        class _FallbackEncoder:
-            def encode(self, text: str) -> list[int]:
-                return list(text.encode("utf-8"))
-
         return _FallbackEncoder()
 
 

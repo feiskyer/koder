@@ -15,6 +15,7 @@ class RuntimeRequest:
 
 
 SUBCOMMANDS = {
+    "vault",
     "auth",
     "mcp",
     "config",

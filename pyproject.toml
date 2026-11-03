@@ -16,6 +16,7 @@ keywords = [
 ]
 dependencies = [
     "openai-agents[litellm]>=0.24.0,<0.25",
+    "mcp>=1.30.0,<3",
     "litellm==1.106.6",
     "tiktoken>=0.14.0",
     "boto3>=1.43.122",
@@ -25,6 +26,8 @@ dependencies = [
     "aiosqlite>=0.22.1",
     "pydantic>=2.14.2",
     "httpx[socks]>=0.28.1",
+    "h11>=0.16.0,<1",
+    "h2>=4.4.1,<5",
     "openai>=3.41.0,<4",
     "rich>=15.0.0",
     "google-cloud-aiplatform>=2.7.0",
@@ -56,6 +59,10 @@ dependencies = [
 Homepage = "https://github.com/feiskyer/koder"
 Repository = "https://github.com/feiskyer/koder"
 
+[project.optional-dependencies]
+blaxel = ["openai-agents[blaxel]>=0.24.0,<0.25"]
+daytona = ["openai-agents[daytona]>=0.24.0,<0.25"]
+
 
 [project.scripts]
 koder = "koder_agent.cli:run"
@@ -67,6 +74,18 @@ build-backend = "hatchling.build"
 [tool.uv]
 python-preference = "only-managed"
 prerelease = "disallow"
+# Daytona's instrumentation dependencies publish only beta versions.
+prerelease-package.opentelemetry-instrumentation-aiohttp-client = "if-necessary"
+prerelease-package.opentelemetry-instrumentation = "if-necessary"
+prerelease-package.opentelemetry-semantic-conventions = "if-necessary"
+prerelease-package.opentelemetry-util-http = "if-necessary"
+# Keep the default runtime current. Optional provider SDKs have narrower bounds:
+# Blaxel imports MCP 1.x FastMCP; Daytona pins an older OpenTelemetry family.
+default-groups = ["dev", "default-runtime"]
+conflicts = [
+    [{group = "default-runtime"}, {extra = "blaxel"}],
+    [{group = "default-runtime"}, {extra = "daytona"}],
+]
 # Temporary SDK 3 compatibility override; remove when a stable LiteLLM allows OpenAI 3.
 # https://github.com/BerriAI/litellm/pull/44927
 override-dependencies = [
@@ -74,6 +93,7 @@ override-dependencies = [
 ]
 
 [dependency-groups]
+default-runtime = ["mcp>=2.3.0,<3", "opentelemetry-api>=1.45.2,<2"]
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.4.1",

@@ -102,3 +102,24 @@ def test_e2b_domain_lists_remain_unenforced_even_with_boolean_network_control():
     by_name = {item.restriction: item for item in active_policy_enforcements(policy, capabilities)}
 
     assert by_name["domain network policy"].source == "unenforced"
+
+
+def test_vercel_allowlist_is_enforced_but_hostname_denylist_is_not():
+    from koder_agent.harness.sandbox.registry import get_backend_spec
+
+    capabilities = get_backend_spec("vercel").capabilities
+    for denied, expected in (([], "backend"), (["blocked.example"], "unenforced")):
+        policy = SandboxPolicy.from_config(
+            {
+                "enabled": True,
+                "backend": "vercel",
+                "networkAccess": True,
+                "allowedDomains": ["example.com"],
+                "deniedDomains": denied,
+            }
+        )
+        by_name = {
+            item.restriction: item for item in active_policy_enforcements(policy, capabilities)
+        }
+        assert by_name["domain network policy"].source == expected
+        assert policy.network_enforced == (not denied)

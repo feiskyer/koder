@@ -329,7 +329,7 @@ async def _pinned_scheduler(tmp_path, monkeypatch, auto_compact):
     scheduler._auto_compact = auto_compact
     monkeypatch.setattr(scheduler, "_compact_keep_recent", lambda: 2)
     scheduler._append_post_compact_file_restoration = AsyncMock(return_value=[])
-    monkeypatch.setattr(scheduler, "_dispatch_compact_hooks", lambda *_args: None)
+    monkeypatch.setattr(scheduler, "_dispatch_compact_hooks", AsyncMock(return_value=None))
     return scheduler, session
 
 

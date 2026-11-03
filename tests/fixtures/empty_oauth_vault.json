@@ -1,0 +1,1 @@
+{"ciphertext":"LFOUlu2gdzMIvUq4BbUiQlqRjoDhSWnmixa72q5j/AJMpSQTTpgPy2kw3jY8EBgX","header":{"kdf":{"n":131072,"name":"scrypt","p":1,"r":8},"salt":"EBIKjWCHUs7i5/0rjhEwLg==","vault_id":"76e8d304-dd74-4db4-a049-c188fcf93b4f","version":1},"nonce":"X0uuHkFgL9O38Epf"}

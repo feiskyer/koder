@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import threading
-from functools import lru_cache
+from functools import lru_cache, wraps
 from importlib.resources import files
 from types import ModuleType
 from typing import Any
@@ -52,7 +52,41 @@ def get_litellm() -> ModuleType:
     configure_litellm_local_model_cost_map()
     module = importlib.import_module("litellm")
     install_vendored_litellm_model_cost_map(module)
+    if _mcp1_gateway_compatibility_needed():
+        with _INSTALL_LOCK:
+            _configure_mcp1_responses_gateway()
     return module
+
+
+@lru_cache(maxsize=1)
+def _mcp1_gateway_compatibility_needed() -> bool:
+    from importlib.metadata import version
+
+    return version("mcp").startswith("1.")
+
+
+def _configure_mcp1_responses_gateway() -> None:
+    """Avoid LiteLLM 1.106.6's unused MCP 2 imports on ordinary Responses calls."""
+    responses = importlib.import_module("litellm.responses.main")
+    original = getattr(responses, "_responses_try_dispatch_mcp_gateway", None)
+    if original is None or getattr(original, "_koder_mcp1_guard", False):
+        return
+
+    @wraps(original)
+    def dispatch(**kwargs):
+        tools = kwargs.get("tools")
+        # Upstream checks these conditions after importing its MCP 2 catalog.
+        # SDK-converted function tools need no proxy; keep actual MCP calls intact.
+        if kwargs.get("skip_mcp_handler") or tools is None:
+            return None
+        if isinstance(tools, (list, tuple)) and all(
+            isinstance(tool, dict) and tool.get("type") != "mcp" for tool in tools
+        ):
+            return None
+        return original(**kwargs)
+
+    dispatch._koder_mcp1_guard = True
+    responses._responses_try_dispatch_mcp_gateway = dispatch
 
 
 @lru_cache(maxsize=1)

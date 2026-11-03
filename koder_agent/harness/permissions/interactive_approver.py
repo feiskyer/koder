@@ -174,6 +174,10 @@ def _approval_preview(tool_name: str, normalized: dict | None, target: str | Non
             )
         return ApprovalPreview(kind="diff", path=target, old=old, new=new)
     if tool_name == "write_file":
+        if not isinstance(normalized.get("content"), str):
+            return ApprovalPreview(
+                kind="text", text=f"{target}\nThis request does not include a text preview."
+            )
         exists, existing = _existing_text(target)
         if exists and existing is None:
             return ApprovalPreview(kind="text", text=f"{target} (replaces an existing file)")

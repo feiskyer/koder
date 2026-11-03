@@ -7,14 +7,9 @@ round-trip, and — critically — is NEVER widened for destructive commands.
 """
 
 import sys
-import types
 from pathlib import Path
 
-# Stub litellm before importing koder_agent to avoid optional dependency issues
-if "litellm" not in sys.modules:
-    litellm_stub = types.ModuleType("litellm")
-    litellm_stub.model_cost = {}
-    sys.modules["litellm"] = litellm_stub
+import pytest
 
 project_root = Path(__file__).resolve().parents[3]
 if str(project_root) not in sys.path:
@@ -195,6 +190,24 @@ def test_destructive_command_persists_exact_not_widened(tmp_path):
     exact = reloaded.evaluate_tool_call("run_shell", {"command": "rm -rf /tmp/x"})
     assert exact.allowed is True
     assert exact.requires_approval is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'printf "%s" "${WORKSPACE_INPUT-unset}"',
+        "echo $(touch marker)",
+        "printf data > artifact.txt",
+        "touch first && touch second",
+        "printf 'unterminated",
+    ],
+)
+def test_unreusable_shell_approval_does_not_offer_or_store_persistent_rule(command):
+    service = PermissionService.default()
+    assert service.approval_rule_for("run_shell", {"command": command}) is None
+    assert service.add_approval_rule("run_shell", {"command": command}) is None
+    decision = service.evaluate_tool_call("run_shell", {"command": command})
+    assert decision.requires_approval and not decision.matched_rule
 
 
 def test_approving_file_edit_allows_sibling_in_same_dir(tmp_path):

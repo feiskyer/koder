@@ -28,7 +28,12 @@ from prompt_toolkit.layout.containers import ConditionalContainer, HSplit, Windo
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.menus import CompletionsMenu
-from prompt_toolkit.layout.processors import AppendAutoSuggestion, BeforeInput
+from prompt_toolkit.layout.processors import (
+    AppendAutoSuggestion,
+    BeforeInput,
+    ConditionalProcessor,
+    PasswordProcessor,
+)
 from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar
@@ -996,7 +1001,12 @@ class InteractivePrompt:
         response_control = BufferControl(
             buffer=response_buffer,
             key_bindings=merge_key_bindings([kb, answer_escape_kb]),
-            input_processors=[BeforeInput("answer › ")],
+            input_processors=[
+                ConditionalProcessor(
+                    PasswordProcessor(), Condition(lambda: host.interaction_secret)
+                ),
+                BeforeInput("answer › "),
+            ],
         )
         response_window = _create_input_window(response_control)
 

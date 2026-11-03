@@ -138,7 +138,8 @@ async def test_raising_tool_attaches_queue_to_its_error_result_and_does_not_rese
     [output] = tool_outputs(model.inputs[1])
     # The SDK turned the exception into a normal error result; the queued
     # text rides on that result exactly once.
-    assert "disk on fire" in output
+    assert "error occurred" in output
+    assert "disk on fire" not in output
     assert f"[{QUEUED_TOOL_OUTPUT_HEADER}]" in output
     assert output.count("typed while the tool failed") == 1
     assert phases(queue, "typed while the tool failed") == [

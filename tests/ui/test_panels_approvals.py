@@ -238,7 +238,7 @@ def test_hostile_text_is_inert_in_the_block_and_the_record():
     assert "\x1b" not in record.plain and "\r" not in record.plain
 
 
-def test_decision_records_state_the_outcome_in_one_line():
+def test_decision_records_state_the_outcome_in_one_line(color_terminal):
     prompt = shell_prompt(rule="echo hello:*")
     allowed = decision_record(prompt, "y")
     assert allowed.plain == f"✔ Allowed once: run_shell {COMMAND}"

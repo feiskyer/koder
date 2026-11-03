@@ -218,6 +218,14 @@ class Terminal:
             data = bytes(self.raw)
         return ANSI.sub(b"", data).decode("utf-8", "replace").replace("\r", "")
 
+    def input_ready(self) -> bool:
+        with self._lock:
+            data = bytes(self.raw)
+        for toggle in reversed(list(MODE_TOGGLE.finditer(data))):
+            if b"2004" in toggle.group(1).split(b";"):
+                return toggle.group(2) == b"h"
+        return False
+
     def wait_for(self, predicate, timeout, what):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -385,7 +393,9 @@ def launched(tmp_path: Path, provider: Provider, *, prelude="", **overrides):
 
 def ready(terminal: Terminal):
     return terminal.wait_for(
-        lambda text: "koder-fixture" in text or "Koder" in text, STARTUP_SECONDS, "first frame"
+        lambda text: ("koder-fixture" in text or "Koder" in text) and terminal.input_ready(),
+        STARTUP_SECONDS,
+        "first frame with active terminal input reader",
     )
 
 

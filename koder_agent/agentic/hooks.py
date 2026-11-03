@@ -53,7 +53,7 @@ class ToolDisplayHooks(RunHooks):
             if self._subagent_started:
                 return
             self._subagent_started = True
-        elif kind in {"completed", "failed", "cancelled"}:
+        elif kind in {"completed", "failed", "cancelled", "awaiting_approval"}:
             self._subagent_finished = True
         emit_subagent_display_event(
             SubagentDisplayEvent(

@@ -38,7 +38,7 @@ _TRUNCATED = re.compile(r"\.\.\.\[truncated \d+ (?:characters|chars)\]\.\.\.")
 LITERAL_RETAINED_CHARS = 64 * 1024
 READ_ONLY_TOOLS = frozenset({"read_file", "list_directory", "glob_search", "grep_search"})
 PLAN_TOOLS = frozenset({"todo_write"})
-_TERMINAL_AGENT = frozenset({"completed", "failed", "cancelled"})
+_TERMINAL_AGENT = frozenset({"completed", "failed", "cancelled", "awaiting_approval"})
 _TASK_HEADER = re.compile(r"^## Task (\d+): .*$", re.MULTILINE)
 _SINGLE_TASK = re.compile(r"\ADelegated task .* completed successfully:\n\n", re.DOTALL)
 
@@ -326,11 +326,15 @@ class StreamingPresentationAdapter:
     def _tool_state(
         self, manager: Any, tracker: Any, final_phase: SectionPhase | None
     ) -> tuple[str, SectionPhase]:
+        if getattr(tracker, "rejected", False) is True:
+            return "rejected", SectionPhase.COMPLETE
         if tracker.completed:
             failed = manager._is_error_output(tracker.output or "", tracker.tool_name)
             return (
                 ("failed", SectionPhase.FAILED) if failed else ("completed", SectionPhase.COMPLETE)
             )
+        if getattr(tracker, "awaiting_approval", False) is True:
+            return "awaiting_approval", SectionPhase.COMPLETE
         phase = final_phase or SectionPhase.LIVE
         status = {
             SectionPhase.LIVE: "running",

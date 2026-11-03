@@ -251,6 +251,10 @@ Use local export commands when you want a durable artifact from a session:
 
 Memory files are local markdown files. User memory is shared across projects; project memory stays in the workspace.
 
+These commands manage host memory. The optional [sandbox memory integration](sandbox.md#memory-in-the-workspace)
+stores its files in the sandbox and preserves them through snapshots or configured
+storage mounts. Use `/sandbox memory` to inspect that separate integration.
+
 ```bash
 /memory
 /remember prefers focused tests before full suites

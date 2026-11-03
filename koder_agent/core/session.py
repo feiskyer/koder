@@ -21,7 +21,6 @@ from contextlib import contextmanager
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, List, Optional
 
-import tiktoken
 from agents import SQLiteSession
 from agents.items import TResponseInputItem
 
@@ -235,20 +234,6 @@ class EnhancedSQLiteSession(SQLiteSession):
         self._title: Optional[str] = None
         self._tag: Optional[str] = None
         self._color: Optional[str] = None
-
-        # Initialize tiktoken encoder for accurate token counting
-        try:
-            self.encoder = tiktoken.get_encoding("cl100k_base")
-        except Exception:
-            try:
-                self.encoder = tiktoken.encoding_for_model("gpt-4o")
-            except Exception:
-                # Fallback: approximate tokens using UTF-8 bytes
-                class _NaiveEncoder:
-                    def encode(self, text: str) -> list[int]:
-                        return list(text.encode("utf-8"))
-
-                self.encoder = _NaiveEncoder()
 
     @property
     def file_read_state(self) -> "ReadFileState":
@@ -467,8 +452,9 @@ class EnhancedSQLiteSession(SQLiteSession):
         """Persist items to the session storage.
 
         This session is a pure storage layer for *full* (LLM-based) compaction,
-        which is owned entirely by the scheduler's ``AutoCompactManager`` +
-        ``llm_compact_messages`` path. The legacy per-user-turn summarizer that
+        which is owned by the harness's explicit and automatic compaction
+        paths. SDK sandbox compaction instead projects model input and keeps
+        this source transcript intact. The legacy per-user-turn summarizer that
         previously lived here has been removed (it competed with the scheduler's
         modern path and used bare ``print()`` which corrupted the Rich Live UI).
         The ``summarization_threshold`` attribute is kept for backwards

@@ -74,15 +74,17 @@ def test_main_delegates_empty_boot_to_harness_runtime(monkeypatch):
 def test_harness_runtime_interactive_uses_harness_session_flow(monkeypatch):
     called = {}
 
-    async def fake_harness_flow(*, first_arg, argv, permission_service=None):
+    async def fake_harness_flow(*, first_arg, argv, permission_service=None, sandbox_runtime=None):
         called["first_arg"] = first_arg
         called["argv"] = argv
+        called["sandbox_runtime"] = sandbox_runtime
         return 0
 
     monkeypatch.setattr("koder_agent.harness.runtime.run_harness_session_flow", fake_harness_flow)
 
     runtime = HarnessRuntime(request=SimpleNamespace(mode="interactive", argv=[]))
     assert asyncio.run(runtime.run()) == 0
+    assert called["sandbox_runtime"] is runtime.sandbox_runtime
     assert called["first_arg"] is None
     assert called["argv"] == []
 

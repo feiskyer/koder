@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
 import json
 import os
 import re
@@ -23,6 +25,33 @@ _TOOL_SCENARIOS = (
     "streaming_tool_queue",
     "streaming_tool_error",
     "sandbox_shell_tool",
+    "sandbox_workspace_tool",
+    "sandbox_package_refresh",
+    "sandbox_mcp_oauth",
+    "sandbox_copilot_tool",
+    "sandbox_provider_legacy",
+    "sandbox_provider_native",
+    "sandbox_skill_tool",
+    "sandbox_memory_tool",
+    "sandbox_durable_tool",
+    "sandbox_compaction_tool",
+    "agent_sandbox_worktree",
+    "agent_sandbox_background",
+    "native_sandbox_graph",
+    "sandbox_catalog_transfer",
+    "sandbox_gateway_tool",
+    "sandbox_selective_tool",
+    "sandbox_http2_tool",
+    "sandbox_gateway_h2_tool",
+    "sandbox_h2_connect_tool",
+    "sandbox_trailers_tool",
+    "sandbox_http2_phase_tool",
+    "sandbox_websocket_tool",
+    "sandbox_websocket_entries_tool",
+    "sandbox_websocket_phase_tool",
+    "sandbox_websocket_plain_tool",
+    "sandbox_npm_tool",
+    "sandbox_sigv4_tool",
     "git_query_mutation",
     "sed_query_mutation",
     "remember_memory_tool",
@@ -111,6 +140,87 @@ _EIGHT_CHILD_MARKERS = {
 _EIGHT_CHILD_PROOFS = {
     child: f"KODER_EIGHT_FILE_{child.upper()}" for child in _EIGHT_SUBAGENT_ORDER
 }
+
+_COPILOT_PASSPHRASE = b"synthetic-owned-copilot-passphrase"
+_COPILOT_GITHUB_TOKENS = ("synthetic-tui-github-original", "synthetic-tui-github-renewed")
+_COPILOT_API_TOKENS = ("synthetic-tui-copilot-original", "synthetic-tui-copilot-renewed")
+_COPILOT_USAGE = {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}
+
+
+class _CopilotJourney:
+    """Own synthetic native caches and the TLS issuer/model wire contract."""
+
+    def __init__(self, home: Path, base: str) -> None:
+        self.home, self.base = home, base
+        self.login_started = False
+        self.access_issued = False
+        self.renewed = False
+        self.issued: set[str] = set()
+        self.completed: set[str] = set()
+
+    def api_info(self, generation: int) -> dict:
+        return {
+            "token": _COPILOT_API_TOKENS[generation],
+            "expires_at": int(time.time()) + 3600,
+            "endpoints": {"api": self.base},
+        }
+
+    def seed(self) -> None:
+        from koder_agent.auth.vault import SecretStore, UnlockSource
+
+        cache = self.home / ".config/litellm/github_copilot"
+        cache.mkdir(parents=True, exist_ok=True)
+        for name, value in (
+            ("access-token", _COPILOT_GITHUB_TOKENS[0]),
+            ("api-key.json", json.dumps(self.api_info(0))),
+        ):
+            path = cache / name
+            path.write_text(value)
+            path.chmod(0o600)
+
+        async def initialize():
+            store = SecretStore(self.home / ".koder/vault/v1/vault.enc")
+            await store.unlock(UnlockSource.passphrase(_COPILOT_PASSPHRASE))
+            await store.lock()
+
+        asyncio.run(initialize())
+
+    def authenticate(self, headers, *, generation: int) -> None:
+        if headers.get("Authorization") != "Bearer " + _COPILOT_API_TOKENS[generation]:
+            raise ValueError("Copilot model request did not use its host-held credential")
+        if not headers.get("Copilot-Integration-Id"):
+            raise ValueError("Copilot native SDK headers are missing")
+
+
+def _prepare_copilot_peer(server, home: Path) -> str:
+    """Wrap this owned provider in TLS and seed only its isolated HOME."""
+    from koder_agent.harness.sandbox.proxy import _RuntimeCA
+
+    base = f"https://127.0.0.1:{server.server_port}/v1"
+    (home / "copilot-tls").mkdir(mode=0o700)
+    ca = _RuntimeCA(home / "copilot-tls", maximum_hosts=1)
+    server.socket = ca.context("127.0.0.1").wrap_socket(server.socket, server_side=True)
+    server.copilot = _CopilotJourney(home, base)
+    server.copilot.seed()
+    cache = home / ".config/litellm/github_copilot"
+    vault = home / ".koder/vault/v1/vault.enc"
+    (home / "copilot-peer.json").write_text(
+        json.dumps(
+            {
+                "base": base,
+                "ca": str(ca.ca_certificate),
+                "pid": os.getpid(),
+                "native_sources": {
+                    name: hashlib.sha256((cache / name).read_bytes()).hexdigest()
+                    for name in ("access-token", "api-key.json")
+                },
+                "initialized_vault_sha256": hashlib.sha256(vault.read_bytes()).hexdigest(),
+                "source": "synthetic host fixture in isolated HOME",
+            }
+        )
+        + "\n"
+    )
+    return base
 
 
 # Streaming UX walkthrough scripts (ported from the P6 research provider).
@@ -228,6 +338,19 @@ _UX_RATE_LIMIT = (
     "Rate limit reached for koder-fixture on tokens per min (TPM): Limit 30000, "
     "Used 29999. Please try again in 1s."
 )
+
+
+def _sandbox_environment_case(messages: Any):
+    prompt = _ux_user_text(messages)
+    for name, value in {
+        "ONE": "scenario-one",
+        "TWO": "scenario-two",
+        "UNSET": "unset",
+        "RESTORED": "scenario-restored",
+    }.items():
+        if f"KODER_SANDBOX_ENV_{name}" in prompt:
+            return name, value
+    return None
 
 
 def _ux_user_text(messages: Any) -> str:
@@ -1435,6 +1558,7 @@ class _Handler(BaseHTTPRequestHandler):
     stream_lines: int = 2
     retry_workspace: Path | None = None
     approval_workspace: Path | None = None
+    mcp_oauth_peer: Any = None
     log_lock = threading.Lock()
 
     def handle(self) -> None:
@@ -1445,6 +1569,19 @@ class _Handler(BaseHTTPRequestHandler):
                 raise
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.scenario == "sandbox_provider_native":
+            from tests.fixtures.provider_native_peer import handle
+
+            handle(self)
+            return
+        if self.scenario == "sandbox_provider_legacy":
+            from tests.fixtures.provider_legacy_peer import handle
+
+            handle(self)
+            return
+        if self.scenario == "sandbox_copilot_tool":
+            self._handle_copilot()
+            return
         if self.scenario in _RESPONSES_RETRY_SCENARIOS:
             self._handle_responses_post()
             return
@@ -1484,6 +1621,45 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_retry_scenario(body)
             return
 
+        if self.scenario == "sandbox_memory_tool":
+            self._handle_sandbox_memory(body)
+            return
+        if self.scenario == "sandbox_package_refresh":
+            self._handle_package_refresh(body)
+            return
+        if self.scenario == "sandbox_mcp_oauth":
+            self._handle_mcp_oauth(body)
+            return
+        if self.scenario == "sandbox_compaction_tool":
+            self._handle_sandbox_compaction(body)
+            return
+        if self.scenario in {"agent_sandbox_worktree", "agent_sandbox_background"}:
+            self._handle_agent_sandbox_worktree(body)
+            return
+        if self.scenario == "native_sandbox_graph":
+            self._handle_native_sandbox_graph(body)
+            return
+        if self.scenario == "sandbox_catalog_transfer":
+            self._handle_catalog_transfer(body)
+            return
+        if self.scenario in {
+            "sandbox_gateway_tool",
+            "sandbox_selective_tool",
+            "sandbox_http2_tool",
+            "sandbox_gateway_h2_tool",
+            "sandbox_h2_connect_tool",
+            "sandbox_trailers_tool",
+            "sandbox_http2_phase_tool",
+            "sandbox_websocket_tool",
+            "sandbox_websocket_entries_tool",
+            "sandbox_websocket_phase_tool",
+            "sandbox_websocket_plain_tool",
+            "sandbox_npm_tool",
+            "sandbox_sigv4_tool",
+        }:
+            self._handle_network_client(body)
+            return
+
         if self.path.rstrip("/").endswith("/responses") and self.scenario == "single":
             self._send_response(body)
             return
@@ -1493,6 +1669,9 @@ class _Handler(BaseHTTPRequestHandler):
             "init_project_tool",
             "command_policy_tool",
             "statusline_config_tool",
+            "sandbox_workspace_tool",
+            "sandbox_skill_tool",
+            "sandbox_durable_tool",
         }:
             self._handle_command_responses(body)
             return
@@ -1500,6 +1679,38 @@ class _Handler(BaseHTTPRequestHandler):
         if self.scenario in _TOOL_SCENARIOS:
             if not body.get("tools"):
                 self._send_json(self._chat_completion(body, self.response_text))
+                return
+            if (
+                self.scenario == "sandbox_workspace_tool"
+                and "KODER_BRIDGE_SOURCE" in _ux_user_text(body.get("messages"))
+                and self._request_has_tool_output(body)
+                and not any(
+                    item.get("role") == "tool"
+                    and item.get("tool_call_id") == "call_bridge_source_write"
+                    for item in body.get("messages", [])
+                )
+            ):
+                if body.get("stream"):
+                    self._send_tool_call_stream(body)
+                else:
+                    self._send_json(self._tool_call_completion(body))
+                return
+            if self.scenario == "sandbox_skill_tool" and _ux_tool_rounds(body.get("messages")) == 1:
+                if body.get("stream"):
+                    self._send_tool_call_stream(body)
+                else:
+                    self._send_json(self._tool_call_completion(body))
+                return
+            if self.scenario in {
+                "sandbox_workspace_tool",
+                "sandbox_skill_tool",
+                "sandbox_durable_tool",
+            } and self._request_has_tool_output(body):
+                content = self._sandbox_completion_text(body)
+                if body.get("stream"):
+                    self._send_text_stream(body, content=content)
+                else:
+                    self._send_json(self._chat_completion(body, content))
                 return
             if self.scenario == "streaming_subagent_tool":
                 self._handle_subagent_tool_scenario(body)
@@ -1534,6 +1745,153 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(self._chat_completion(body, self.response_text))
 
+    def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.scenario == "sandbox_copilot_tool":
+            self._handle_copilot()
+        else:
+            self._send_error("unexpected fixture GET", status=404)
+
+    @classmethod
+    def _copilot_plan(cls, body: dict[str, Any]) -> tuple[str, str | dict]:
+        if not body.get("tools"):
+            return "auxiliary", "Copilot fixture auxiliary request"
+        prompt = _ux_user_text(body.get("messages"))
+        stage = next(
+            (
+                name
+                for name in ("BOOTSTRAP", "FIRST", "REBIND")
+                if "KODER_COPILOT_" + name in prompt
+            ),
+            None,
+        )
+        if stage is None:
+            raise ValueError("Copilot tool request lacks its explicit scenario stage")
+        command = (
+            "printf copilot-workspace-proof > artifact.txt"
+            if stage == "BOOTSTRAP"
+            else "cat artifact.txt"
+        )
+        call = cls._function_tool_call(
+            "call_copilot_" + stage.lower(), "exec_command", {"cmd": command}
+        )
+        messages = body.get("messages", [])
+        if not any(
+            m.get("role") == "tool" and m.get("tool_call_id") == call["id"] for m in messages
+        ):
+            if not cls._has_tool(body, "exec_command"):
+                raise ValueError("Copilot fixture requires the actual workspace exec tool")
+            return stage, call
+        result = json.loads(
+            cls._verified_tool_result(body, call["id"], "exec_command", expected=call)
+        )
+        expected = "" if stage == "BOOTSTRAP" else "copilot-workspace-proof"
+        if result.get("exit_code") != 0 or result.get("output", "").strip() != expected:
+            raise ValueError("Copilot fixture requires a successful real workspace result")
+        return stage, "Copilot " + stage.lower() + " workspace verified"
+
+    def _handle_copilot(self) -> None:
+        journey = self.server.copilot
+        try:
+            length = int(self.headers.get("content-length") or 0)
+            if not 0 <= length <= _RETRY_MAX_BODY:
+                raise ValueError("Copilot fixture request exceeds its bound")
+            body = json.loads(self.rfile.read(length)) if length else {}
+            event = {"path": self.path, "method": self.command, "tls": self.connection.version()}
+            if self.path == "/v1/device" and self.command == "POST":
+                if journey.login_started or not body.get("client_id"):
+                    raise ValueError("unexpected device login")
+                journey.login_started = True
+                self._write_eight_event("copilot-device", **event)
+                self._send_json(
+                    {
+                        "device_code": "owned-device-code",
+                        "user_code": "OWNED-CODE",
+                        "verification_uri": journey.base + "/activate",
+                        "interval": 0.01,
+                        "expires_in": 60,
+                    }
+                )
+                return
+            if self.path == "/v1/access" and self.command == "POST":
+                if (
+                    not journey.login_started
+                    or journey.access_issued
+                    or body.get("device_code") != "owned-device-code"
+                ):
+                    raise ValueError("unexpected device exchange")
+                journey.access_issued = True
+                self._write_eight_event("copilot-access", **event)
+                self._send_json({"access_token": _COPILOT_GITHUB_TOKENS[1]})
+                return
+            if self.path == "/v1/token" and self.command == "GET":
+                if (
+                    not journey.access_issued
+                    or journey.renewed
+                    or self.headers.get("Authorization") != "token " + _COPILOT_GITHUB_TOKENS[1]
+                ):
+                    raise ValueError("unexpected Copilot API exchange")
+                journey.renewed = True
+                self._write_eight_event("copilot-token", host_credential_matched=True, **event)
+                self._send_json(journey.api_info(1))
+                return
+            if self.path != "/v1/chat/completions" or self.command != "POST":
+                raise ValueError("unexpected Copilot fixture endpoint")
+            stage, plan = self._copilot_plan(body)
+            copilot = body.get("model") == "gpt-4.1"
+            if copilot:
+                journey.authenticate(self.headers, generation=int(journey.renewed))
+                if stage == "BOOTSTRAP" or stage == "REBIND" and not journey.renewed:
+                    raise ValueError("Copilot request is outside its login stage")
+            elif body.get("model") != "koder-fixture" or stage not in {"BOOTSTRAP", "auxiliary"}:
+                raise ValueError("Copilot model stage was answered by a bootstrap provider")
+            if stage != "auxiliary":
+                if isinstance(plan, dict):
+                    if stage in journey.issued:
+                        raise ValueError("Copilot workspace tool was replayed")
+                    journey.issued.add(stage)
+                else:
+                    if stage not in journey.issued or stage in journey.completed:
+                        raise ValueError("Copilot result was not issued or was replayed")
+                    journey.completed.add(stage)
+            self._write_eight_event(
+                "copilot-model",
+                **event,
+                stage=stage,
+                copilot=copilot,
+                host_credential_matched=copilot,
+                generation=int(journey.renewed),
+                body=body,
+            )
+            if stage == "auxiliary" and not body.get("stream"):
+                self._send_json(self._chat_completion(body, plan))
+                return
+            if not body.get("stream"):
+                raise ValueError("Copilot acceptance requires a real SDK stream")
+            if isinstance(plan, dict):
+                delta = {"tool_calls": [{"index": 0, **plan}]}
+                finish = "tool_calls"
+            else:
+                delta, finish = {"content": plan}, "stop"
+            usage = {**self._stream_chunk(body, {}), "choices": [], "usage": _COPILOT_USAGE}
+            self._send_sse(
+                [
+                    self._stream_chunk(body, {"role": "assistant"}),
+                    self._stream_chunk(body, delta),
+                    self._stream_chunk(body, {}, finish),
+                    usage,
+                ]
+            )
+            self._write_eight_event(
+                "copilot-stream-complete",
+                stage=stage,
+                copilot=copilot,
+                result=isinstance(plan, str),
+                usage=_COPILOT_USAGE,
+            )
+        except (ValueError, TypeError, KeyError) as error:
+            self._write_eight_event("copilot-rejected", reason=str(error))
+            self._send_error(str(error))
+
     @staticmethod
     def _command_chat_body(body: dict[str, Any]) -> dict[str, Any]:
         """Project native Responses history onto the small command fixture script."""
@@ -1551,23 +1909,862 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     messages.append({"role": "assistant", "tool_calls": [call]})
             elif kind == "function_call_output":
+                output = item["output"]
+                if isinstance(output, list) and all(
+                    isinstance(part, dict)
+                    and part.get("type") in {"input_text", "text"}
+                    and isinstance(part.get("text"), str)
+                    for part in output
+                ):
+                    output = "".join(part["text"] for part in output)
                 messages.append(
-                    {"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]}
+                    {"role": "tool", "tool_call_id": item["call_id"], "content": output}
                 )
             elif "role" in item:
                 messages.append(item)
         return {**body, "messages": messages}
+
+    def _handle_sandbox_memory(self, body: dict[str, Any]) -> None:
+        responses = self.path.rstrip("/").endswith("/responses")
+        chat = self._command_chat_body(body) if responses else body
+        model = body.get("model", "")
+        if "memory-extract-fixture" in model:
+            content = json.dumps(
+                {
+                    "rollout_slug": "tui-memory",
+                    "rollout_summary": "User validates isolated runtime behavior.",
+                    "raw_memory": "Use isolated runtime fixtures to test changes.",
+                }
+            )
+        elif "memory-consolidate-fixture" in model:
+            if not self._request_has_tool_output(chat):
+                if responses:
+                    self._handle_command_responses(body)
+                else:
+                    self._send_json(self._tool_call_completion(body))
+                return
+            content = self._sandbox_completion_text(chat)
+            if content not in {
+                "sandbox memory consolidation verified",
+                "sandbox memory rejection verified",
+            }:
+                self._send_error(content)
+                return
+        else:
+            instructions = json.dumps(body.get("instructions", "")) + json.dumps(
+                [
+                    item
+                    for item in chat.get("messages", [])
+                    if item.get("role") in {"system", "developer"}
+                ]
+            )
+            content = (
+                "restored memory summary reached model"
+                if "memory-tui-proof" in instructions
+                else "memory rollout recorded"
+            )
+        if responses:
+            self._send_response(body, content=content)
+        elif body.get("stream"):
+            self._send_text_stream(body, content=content)
+        else:
+            self._send_json(self._chat_completion(body, content))
+
+    def _handle_network_client(self, body: dict[str, Any]) -> None:
+        responses = self.path.split("?", 1)[0].rstrip("/").endswith("/responses")
+        chat = self._command_chat_body(body) if responses else body
+        try:
+            kind = {
+                "sandbox_gateway_tool": "gateway",
+                "sandbox_selective_tool": "connect",
+                "sandbox_http2_tool": "http2",
+                "sandbox_gateway_h2_tool": "gateway_h2",
+                "sandbox_h2_connect_tool": "h2_connect",
+                "sandbox_trailers_tool": "trailers",
+                "sandbox_http2_phase_tool": "http2_phase",
+                "sandbox_websocket_tool": "websocket",
+                "sandbox_websocket_entries_tool": "websocket_entries",
+                "sandbox_websocket_phase_tool": "websocket_phase",
+                "sandbox_websocket_plain_tool": "websocket_plain",
+                "sandbox_npm_tool": "npm",
+                "sandbox_sigv4_tool": "sigv4",
+            }[self.scenario]
+            plan = self._network_client_plan(chat, kind=kind)
+            if isinstance(plan, str):
+                if responses:
+                    self._send_response(body, content=plan)
+                elif body.get("stream"):
+                    self._send_text_stream(body, content=plan)
+                else:
+                    self._send_json(self._chat_completion(body, plan))
+            elif responses:
+                self._handle_command_responses(body)
+            elif body.get("stream"):
+                self._send_tool_call_stream(body)
+            else:
+                self._send_json(self._tool_call_completion(body))
+        except (ValueError, TypeError, KeyError) as error:
+            self._send_error(f"network client fixture failed: {error}")
+
+    @classmethod
+    def _npm_client_plan(cls, body: dict[str, Any]) -> str | list[dict[str, Any]]:
+        prompt = _ux_user_text(body.get("messages"))
+        phase = (
+            "installed"
+            if "KODER_NPM_INSTALLED" in prompt
+            else "prepare"
+            if "KODER_NPM_PREPARE" in prompt
+            else None
+        )
+        if phase is None or not cls._has_tool(body, "exec_command"):
+            raise ValueError("npm fixture requires its phase marker and exec_command")
+        call = cls._function_tool_call(
+            f"call_npm_{phase}", "exec_command", {"cmd": f"python3 npm_tui_verify.py {phase}"}
+        )
+        if not any(
+            item.get("role") == "tool" and item.get("tool_call_id") == call["id"]
+            for item in body.get("messages", [])
+        ):
+            return [call]
+        result = json.loads(
+            cls._verified_tool_result(body, call["id"], "exec_command", expected=call)
+        )
+        value = json.loads(result["output"])
+        if result["exit_code"] != 0 or value["work"] != "npm-workspace-preserved":
+            raise ValueError("npm workspace command failed or existing work changed")
+        require = value["require"]
+        if require["argv"] != ["node", "-e", 'process.stdout.write(require("@koder-test/probe"))']:
+            raise ValueError("npm fixture did not execute the real Node require command")
+        if phase == "prepare":
+            if (
+                require["exit_code"] == 0
+                or "MODULE_NOT_FOUND" not in require["stderr"]
+                or value["install_receipt_present"]
+                or value["package_lock_present"]
+            ):
+                raise ValueError("npm fixture was already installed before operator SETUP")
+            return "npm workspace prepared; package is not installed"
+        install = value["install"]
+        argv = install["argv"]
+        if (
+            install["kind"] != "install"
+            or install["exit_code"] != 0
+            or not install["fresh_cache"]
+            or install["node_version"] != "v24.22.1"
+            or install["npm_version"] != "11.19.1"
+            or len(argv) != 4
+            or argv[1:3] != ["install", "@koder-test/probe@1.0.0"]
+            or not re.fullmatch(r"--registry=https://localhost:[1-9][0-9]*/", argv[3])
+            or install["npm_config"]["npm_config_strict_ssl"] != "true"
+            or install["ca_source"] != "DockerBackendControl.client_environment.NODE_EXTRA_CA_CERTS"
+            or not re.fullmatch(r"[0-9a-f]{64}", install["runtime_ca_sha256"])
+        ):
+            raise ValueError(
+                "npm install receipt lacks the real pinned client, TLS trust or successful install"
+            )
+        registry = argv[3].removeprefix("--registry=").rstrip("/")
+        for path in ("/@koder-test%2fprobe", "/@koder-test/probe/-/probe-1.0.0.tgz"):
+            if f"npm http fetch GET 200 {registry}{path}" not in install["stderr"]:
+                raise ValueError(
+                    "npm install lacks successful metadata and tarball HTTP observations"
+                )
+        if (
+            require["exit_code"] != 0
+            or require["stdout"].strip() != "installed-through-koder-proxy"
+            or require["stderr"]
+        ):
+            raise ValueError("npm package export was not returned by the real Node require")
+        blocked = value["run_request"]
+        if (
+            blocked["kind"] != "run"
+            or blocked["argv"][1:] != ["view", "@koder-test/probe@1.0.0", "version", argv[3]]
+            or blocked["exit_code"] == 0
+            or not blocked["fresh_cache"]
+            or not re.search(r"\b(?:E403|403)\b", blocked["stderr"])
+        ):
+            raise ValueError("npm RUN request was not denied after SETUP resealed")
+        return "npm install and require verified: installed-through-koder-proxy; RUN network denied; workspace work preserved"
+
+    @classmethod
+    def _sigv4_client_plan(cls, body: dict[str, Any]) -> str | list[dict[str, Any]]:
+        """Correlate each native client request with its observed HTTP result."""
+        import hashlib
+
+        prompt = _ux_user_text(body.get("messages"))
+        stage = next(
+            (
+                name
+                for name in ("proxy_get", "gateway_put")
+                if f"KODER_SIGV4_{name.upper()}" in prompt
+            ),
+            None,
+        )
+        if stage is None or not cls._has_tool(body, "exec_command"):
+            raise ValueError("SigV4 requires its request marker and exec_command")
+        entry, kind = stage.split("_")
+        call = cls._function_tool_call(
+            f"call_sigv4_{stage}",
+            "exec_command",
+            {"cmd": f"python3 sigv4_client.py {entry} {kind}"},
+        )
+        if not any(
+            item.get("role") == "tool" and item.get("tool_call_id") == call["id"]
+            for item in body.get("messages", [])
+        ):
+            return [call]
+        result = json.loads(
+            cls._verified_tool_result(body, call["id"], "exec_command", expected=call)
+        )
+        value = json.loads(result["output"])
+        payload = b"synthetic-s3-object\x00payload\xff\n" if kind == "put" else b""
+        expected = {
+            "client": "curl",
+            "entry": entry,
+            "kind": kind,
+            "method": kind.upper(),
+            "path": "/bucket/a//object%20name+part?q=space%20value&repeat=z&repeat=a&literal=%2B&blank=&plus=a+b&case="
+            + entry
+            + "-"
+            + kind,
+            "body_sha256": hashlib.sha256(payload).hexdigest(),
+            "http_status": 200,
+            "http_version": "1.1",
+            "http_connect": 200 if entry == "proxy" else 0,
+            "curl_exit_code": 0,
+            "response": "sigv4-accepted",
+            "stderr": "",
+            "first_received": False,
+            "aws_environment_absent": True,
+            "authentication_input": "stdin config from runtime "
+            + ("HTTPS_PROXY" if entry == "proxy" else "KODER_GATEWAY_ROUTES"),
+            "proxy_bypassed": entry == "gateway",
+            "ca_from": "SSL_CERT_FILE",
+            "outer_ca": ".curlrc proxy-cacert" if entry == "proxy" else "SSL_CERT_FILE",
+        }
+        argv = value.get("curl_argv", [])
+        if (
+            result["exit_code"] != 0
+            or any(value.get(key) != expected_value for key, expected_value in expected.items())
+            or not isinstance(value.get("uid"), int)
+            or len(argv) != 13
+            or argv[:4] != ["curl", "--http1.1", "--path-as-is", "--cacert"]
+            or not isinstance(argv[4], str)
+            or not argv[4].startswith("/")
+            or argv[5:]
+            != [
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "5",
+                "--write-out",
+                "\n%{http_code}|%{http_version}|%{http_connect}",
+                "--config",
+                "-",
+            ]
+            or not value.get("curl_version", "").startswith("curl ")
+        ):
+            raise ValueError(
+                "SigV4 client lacks observed HTTP, body, TLS trust or runtime auth evidence"
+            )
+        return f"SigV4 {entry} {kind.upper()} response verified"
+
+    @classmethod
+    def _network_client_plan(
+        cls, body: dict[str, Any], *, kind="gateway"
+    ) -> str | list[dict[str, Any]]:
+        """Verify the exact workspace client invocation and its observed HTTP response."""
+        if not body.get("tools"):
+            return f"{kind} auxiliary request"
+        if kind == "npm":
+            return cls._npm_client_plan(body)
+        if kind == "sigv4":
+            return cls._sigv4_client_plan(body)
+        if kind == "http2_phase":
+            return cls._http2_phase_plan(body)
+        if kind == "websocket_phase":
+            return cls._websocket_phase_plan(body)
+        if f"KODER_{kind.upper()}_REQUEST" not in _ux_user_text(body.get("messages")):
+            raise ValueError(f"{kind} request marker missing")
+        suffix = {
+            "websocket": " normal",
+            "websocket_entries": " all",
+            "websocket_plain": " all",
+        }.get(kind, "")
+        command = f"python3 {kind}_client.py" + suffix
+        call = cls._function_tool_call(f"call_{kind}_request", "exec_command", {"cmd": command})
+        if not cls._has_tool(body, "exec_command"):
+            raise ValueError(f"{kind} workspace is missing exec_command")
+        if not any(item.get("role") == "tool" for item in body.get("messages", [])):
+            return [call]
+        result = json.loads(
+            cls._verified_tool_result(body, call["id"], "exec_command", expected=call)
+        )
+        if kind == "websocket_plain":
+            output = json.loads(result["output"])
+            entries = output["results"]
+            names = ["proxy-connect", "gateway", "absolute"]
+            if result["exit_code"] != 0 or [entry["entry"] for entry in entries] != names:
+                raise ValueError("Plain WebSocket requires all three correlated entries")
+            expected = {
+                "http_status": 101,
+                "messages": [
+                    {"type": "text", "data": "websocket text 你好"},
+                    {"type": "binary", "base64": "AAF3ZWJzb2NrZXT/"},
+                    {"type": "text", "data": "fragment-with-ping"},
+                ],
+                "fragment_ping_pong": True,
+                "closed": True,
+                "close_code": 1000,
+                "connection_attempts": 1,
+                "automatic_reconnect": False,
+                "origin_scheme": "http",
+            }
+            for entry in entries:
+                if any(entry.get(key) != value for key, value in expected.items()) or entry.get(
+                    "control_tls_version"
+                ) not in {"TLSv1.2", "TLSv1.3"}:
+                    raise ValueError(
+                        "Plain WebSocket lacks observed TLS control, messages or close"
+                    )
+            return "Three plain WebSocket entries verified"
+        if kind == "websocket_entries":
+            cls._verify_websocket_entries_result(result)
+            return "Four WebSocket entry messages and close verified"
+        if kind == "websocket":
+            output = json.loads(result["output"])
+            expected = {
+                "client": "websockets.asyncio.client.connect",
+                "kind": "normal",
+                "path": "/allowed/websocket?case=normal",
+                "exit_code": 0,
+                "http_status": 101,
+                "inner_alpn": "http/1.1",
+                "messages": [
+                    {"type": "text", "data": "websocket text 你好"},
+                    {"type": "binary", "base64": "AAF3ZWJzb2NrZXT/"},
+                    {"type": "text", "data": "fragment-with-ping"},
+                ],
+                "fragment_ping_pong": True,
+                "fragment_count": 3,
+                "closed": True,
+                "close_code": 1000,
+                "proxy_bypassed": False,
+                "connection_attempts": 1,
+                "automatic_reconnect": False,
+            }
+            if result["exit_code"] != 0 or any(
+                output.get(key) != value for key, value in expected.items()
+            ):
+                raise ValueError(
+                    "WebSocket client did not provide observed handshake, frames and close"
+                )
+            return "WebSocket workspace messages and close verified"
+        if kind == "trailers":
+            import base64
+            import hashlib
+
+            output = json.loads(result["output"])
+
+            def digest(value):
+                return (
+                    "sha-256=:"
+                    + base64.b64encode(hashlib.sha256(value.encode()).digest()).decode()
+                    + ":"
+                )
+
+            valid = (
+                result["exit_code"] == output["exit_code"] == 0
+                and output["client"] == "python-h2"
+                and output["http_status"] == 200
+                and output["http_version"] == "2"
+                and output["response"] == "trailers-tui-response"
+                and output["proxy_bypassed"] is False
+                and "content-digest" not in dict(output["response_headers"])
+                and dict(output["request_trailers"]).get("content-digest") == digest(output["body"])
+                and dict(output["response_trailers"]).get("content-digest")
+                == digest(output["response"])
+            )
+            if not valid:
+                raise ValueError("trailer client did not provide the observed independent digests")
+            return "trailers workspace response verified"
+        expected = {"status": 200, "body": f"{kind}-tui-response"}
+        if kind in {"http2", "gateway_h2", "h2_connect"}:
+            expected["version"] = "2"
+        output = json.loads(result["output"])
+        if kind == "h2_connect":
+            # curl 8.14's H2 proxy path leaves CURLINFO_HTTP_CONNECTCODE unset.
+            if output.get("connect_status") not in {0, 200}:
+                raise ValueError("proxy CONNECT failed")
+            expected.update(connect_status=output["connect_status"], proxy_used=1)
+        if result["exit_code"] != 0 or output != expected:
+            raise ValueError(f"{kind} client failed or returned a different HTTP response")
+        return f"{kind} workspace response verified"
+
+    @staticmethod
+    def _verify_websocket_entries_result(result):
+        """Require observed handshake, messages and normal close for every entry."""
+        output = json.loads(result["output"])
+        entries = output["results"]
+        names = ("gateway-h1", "gateway-h2", "inner-h2", "outer-h2-inner-h2")
+        if result["exit_code"] != 0 or [entry["entry"] for entry in entries] != list(names):
+            raise ValueError("WebSocket entries require all four correlated results")
+        expected_messages = [
+            {"type": "text", "data": "websocket text 你好"},
+            {"type": "binary", "base64": "AAF3ZWJzb2NrZXT/"},
+            {"type": "text", "data": "fragment-with-ping"},
+        ]
+        for entry in entries:
+            h1 = entry["entry"] == "gateway-h1"
+            expected = {
+                "kind": "normal",
+                "http_status": 101 if h1 else 200,
+                "alpn": "http/1.1" if h1 else "h2",
+                "messages": expected_messages,
+                "fragment_ping_pong": True,
+                "closed": True,
+                "close_code": 1000,
+                "connection_attempts": 1,
+                "automatic_reconnect": False,
+            }
+            valid = all(entry.get(key) == value for key, value in expected.items())
+            if not h1:
+                headers = {name.lower() for name, _ in entry["response_headers"]}
+                valid = (
+                    valid
+                    and 1 in entry["settings_received"]
+                    and entry["enable_connect_observed_before_request"] is True
+                    and entry["sent_masked_frames"] > 0
+                    and entry["end_stream_sent_after_close"] is True
+                    and entry["end_stream_received"] is True
+                    and entry["stream_reset"] is None
+                    and not {"connection", "upgrade", "sec-websocket-accept"} & headers
+                )
+            if entry["entry"] in {"inner-h2", "outer-h2-inner-h2"}:
+                valid = (
+                    valid
+                    and entry["http_connect"] == 200
+                    and entry["outer_alpn"]
+                    == ("http/1.1" if entry["entry"] == "inner-h2" else "h2")
+                )
+            if entry["entry"] == "outer-h2-inner-h2":
+                valid = (
+                    valid
+                    and entry["outer_connect_header_names"]
+                    == [":method", ":authority", "proxy-authorization"]
+                    and entry["outer_end_stream_sent"] is True
+                )
+            if not valid:
+                raise ValueError("WebSocket entries lack observed protocol, messages or close")
+
+    @classmethod
+    def _websocket_phase_plan(cls, body):
+        text = _ux_user_text(body.get("messages"))
+        stage = next(
+            (
+                name
+                for name in ("restored", "maintained", "initial")
+                if "KODER_WEBSOCKET_PHASE_" + name.upper() in text
+            ),
+            None,
+        )
+        if stage is None or not cls._has_tool(body, "exec_command"):
+            raise ValueError("WebSocket phase request is missing its stage or tool")
+        call = cls._function_tool_call(
+            "call_websocket_phase_" + stage,
+            "exec_command",
+            {"cmd": "python3 websocket_phase_client.py " + stage},
+        )
+        requested = any(
+            candidate.get("id") == call["id"]
+            for message in body.get("messages", [])
+            if message.get("role") == "assistant"
+            for candidate in message.get("tool_calls", [])
+        )
+        if not requested:
+            return [call]
+        result = json.loads(
+            cls._verified_tool_result(body, call["id"], "exec_command", expected=call)
+        )
+        value = json.loads(result["output"])
+        expected = {
+            "stage": stage,
+            "setup_count": 1 if stage == "initial" else 2,
+            "work": "workspace change",
+        }
+        if any(value.get(key) != content for key, content in expected.items()):
+            raise ValueError("WebSocket phase result did not preserve stage, setup count or work")
+        cls._verify_websocket_entries_result(result)
+        return "WebSocket " + stage + " workspace verified"
+
+    @classmethod
+    def _http2_phase_plan(cls, body):
+        text = _ux_user_text(body.get("messages"))
+        stage = next(
+            (
+                name
+                for name in ("restored", "maintained", "initial")
+                if "KODER_HTTP2_PHASE_" + name.upper() in text
+            ),
+            None,
+        )
+        if stage is None or not cls._has_tool(body, "exec_command"):
+            raise ValueError("HTTP2 phase request is missing its stage or tool")
+        call = cls._function_tool_call(
+            "call_http2_phase_" + stage,
+            "exec_command",
+            {"cmd": "python3 http2_phase_client.py " + stage},
+        )
+        requested = any(
+            candidate.get("id") == call["id"]
+            for message in body.get("messages", [])
+            if message.get("role") == "assistant"
+            for candidate in message.get("tool_calls", [])
+        )
+        if not requested:
+            return [call]
+        result = json.loads(
+            cls._verified_tool_result(body, call["id"], "exec_command", expected=call)
+        )
+        value = json.loads(result["output"])
+        if result["exit_code"] != 0 or value != {
+            "stage": stage,
+            "setup_count": 1 if stage == "initial" else 2,
+            "work": "workspace change",
+            "http_status": 200,
+            "http_version": "2",
+            "response": "http2-phase-response",
+            "trailers_verified": True,
+        }:
+            raise ValueError("HTTP2 phase result did not preserve protocol, setup count or work")
+        return "HTTP2 " + stage + " workspace verified"
+
+    def _handle_catalog_transfer(self, body: dict[str, Any]) -> None:
+        responses = self.path.split("?", 1)[0].rstrip("/").endswith("/responses")
+        chat = self._command_chat_body(body) if responses else body
+        try:
+            plan = self._catalog_transfer_plan(chat)
+            if isinstance(plan, str):
+                if responses:
+                    self._send_response(body, content=plan)
+                elif body.get("stream"):
+                    self._send_text_stream(body, content=plan)
+                else:
+                    self._send_json(self._chat_completion(body, plan))
+            elif responses:
+                self._handle_command_responses(body)
+            elif body.get("stream"):
+                self._send_tool_call_stream(body)
+            else:
+                self._send_json(self._tool_call_completion(body))
+        except (ValueError, TypeError, KeyError) as error:
+            self._send_error(f"catalog transfer fixture failed: {error}")
+
+    @classmethod
+    def _catalog_transfer_plan(cls, body: dict[str, Any]) -> str | list[dict[str, Any]]:
+        """Complete each native turn only from its exact file or delegation result."""
+        if not body.get("tools"):
+            return "catalog transfer auxiliary request"
+        prompt = _ux_user_text(body.get("messages"))
+        phases = [
+            name for name in ("SOURCE", "TARGET", "RECEIVED") if f"KODER_CATALOG_{name}" in prompt
+        ]
+        if len(phases) != 1:
+            raise ValueError("expected one catalog transfer phase marker")
+        phase = phases[0].lower()
+        child = "source" if phase == "source" else "target"
+        path, expected_text = {
+            "source": ("source.txt", "saved-catalog-output"),
+            "target": ("keep.txt", "target original"),
+            "received": (
+                "inputs/artifacts/dddddddddddddddddddddddddddddddd/payload",
+                "saved-catalog-output",
+            ),
+        }[phase]
+        instructions = json.dumps(body.get("instructions", "")) + json.dumps(
+            [
+                item
+                for item in body.get("messages", [])
+                if item.get("role") in {"system", "developer"}
+            ]
+        )
+        completion = f"catalog {phase} verified"
+        if "CATALOG_TRANSFER_ENTRY" in instructions:
+            call = cls._function_tool_call(
+                f"call_catalog_{phase}_delegate",
+                f"open_{child}",
+                {"input": f"Read {path}. KODER_CATALOG_{phase.upper()}"},
+            )
+            expected_result = completion
+        elif f"CATALOG_TRANSFER_{child.upper()}" in instructions:
+            call = cls._function_tool_call(
+                f"call_catalog_{phase}_read",
+                "read_file",
+                {"path": path, "offset": None, "limit": None},
+            )
+            expected_result = f"     1|{expected_text}"
+        else:
+            raise ValueError("catalog phase reached the wrong native participant")
+        name = call["function"]["name"]
+        if not cls._has_tool(body, name):
+            raise ValueError(f"catalog participant is missing {name}")
+        messages = body.get("messages", [])
+        latest_user = max(
+            (index for index, item in enumerate(messages) if item.get("role") == "user"),
+            default=-1,
+        )
+        current = {**body, "messages": messages[latest_user + 1 :]}
+        if not any(item.get("role") == "tool" for item in current["messages"]):
+            return [call]
+        result = cls._verified_tool_result(current, call["id"], name, expected=call)
+        if result != expected_result:
+            raise ValueError(f"catalog {phase} result differs from the requested content")
+        return completion
+
+    def _handle_native_sandbox_graph(self, body: dict[str, Any]) -> None:
+        responses = self.path.split("?", 1)[0].rstrip("/").endswith("/responses")
+        chat = self._command_chat_body(body) if responses else body
+        instructions = json.dumps(body.get("instructions", "")) + json.dumps(
+            [
+                item
+                for item in chat.get("messages", [])
+                if item.get("role") in {"system", "developer"}
+            ]
+        )
+        content = None
+        if not body.get("tools"):
+            content = "native fixture"
+        elif "NATIVE_GRAPH_WRITER" in instructions:
+            if "native child verified" not in json.dumps(chat):
+                self._send_error("writer did not receive the delegated result")
+                return
+            content = (
+                "native writer continued"
+                if "Continue as writer" in json.dumps(chat)
+                else "native graph writer verified"
+            )
+        elif self._request_has_tool_output(chat):
+            try:
+                if "NATIVE_GRAPH_WORKER" in instructions:
+                    expected = self._function_tool_call(
+                        "call_native_effect",
+                        "exec_command",
+                        {"cmd": "cat packet.txt; printf native-once >> result.txt; cat result.txt"},
+                    )
+                    result = json.loads(
+                        self._verified_tool_result(
+                            chat, "call_native_effect", "exec_command", expected=expected
+                        )
+                    )
+                    if (
+                        result.get("exit_code") != 0
+                        or result.get("output", "").strip() != "native-packetnative-once"
+                    ):
+                        raise ValueError("native child effect or manifest output is incorrect")
+                    content = "native child verified"
+                else:
+                    result = self._verified_tool_result(
+                        chat,
+                        "call_native_delegate",
+                        "ask_worker",
+                        expected=self._function_tool_call(
+                            "call_native_delegate",
+                            "ask_worker",
+                            {"input": "Read the packet and write once."},
+                        ),
+                    )
+                    if result != "native child verified":
+                        raise ValueError("parent did not receive the native child result")
+            except (ValueError, TypeError, AttributeError) as error:
+                self._send_error(f"native graph fixture failed: {error}")
+                return
+        if content is None:
+            if responses:
+                self._handle_command_responses(body)
+            elif body.get("stream"):
+                self._send_tool_call_stream(body)
+            else:
+                self._send_json(self._tool_call_completion(body))
+        elif responses:
+            self._send_response(body, content=content)
+        elif body.get("stream"):
+            self._send_text_stream(body, content=content)
+        else:
+            self._send_json(self._chat_completion(body, content))
+
+    def _handle_agent_sandbox_worktree(self, body: dict[str, Any]) -> None:
+        responses = self.path.rstrip("/").endswith("/responses")
+        chat = self._command_chat_body(body) if responses else body
+        instructions = json.dumps(body.get("instructions", "")) + json.dumps(
+            [
+                item
+                for item in chat.get("messages", [])
+                if item.get("role") in {"system", "developer"}
+            ]
+        )
+        child = "WORKTREE_SANDBOX_REVIEWER" in instructions
+        if not body.get("tools"):
+            content = "worktree fixture"
+        elif self._request_has_tool_output(chat):
+            try:
+                if child:
+                    expected = self._function_tool_call(
+                        "call_agent_sandbox_effect",
+                        "exec_command",
+                        {
+                            "cmd": "cat ../packet.txt; printf child-once >> result.txt; cat result.txt"
+                        },
+                    )
+                    result = json.loads(
+                        self._verified_tool_result(
+                            chat, "call_agent_sandbox_effect", "exec_command", expected=expected
+                        )
+                    )
+                    if (
+                        result.get("exit_code") != 0
+                        or result.get("output", "").strip() != "agent-owned-packetchild-once"
+                    ):
+                        raise ValueError(
+                            "child did not execute exactly once in its configured workspace"
+                        )
+                    content = "worktree sandbox continuation verified"
+                else:
+                    result = json.loads(
+                        self._verified_tool_result(
+                            chat,
+                            "call_agent_sandbox_spawn",
+                            "agent_tool",
+                            expected=self._tool_call_payload(chat),
+                        )
+                    )
+                    if self.scenario == "agent_sandbox_background":
+                        if result.get("status") != "async_launched" or not result.get("agent_id"):
+                            raise ValueError("parent did not receive a background agent identity")
+                        content = "background child session: subagent-" + result["agent_id"]
+                    else:
+                        if result.get("status") != "awaiting_approval" or not result.get(
+                            "session_id"
+                        ):
+                            raise ValueError(
+                                "parent did not receive an explicit paused child result"
+                            )
+                        content = "worktree child paused: " + result["session_id"]
+            except (ValueError, TypeError, AttributeError) as error:
+                self._send_error(f"agent sandbox fixture failed: {error}")
+                return
+        else:
+            if child and (
+                not self._has_tool(body, "exec_command") or self._has_tool(body, "run_shell")
+            ):
+                self._send_error("child workspace tool surface is incorrect")
+                return
+            if responses:
+                self._handle_command_responses(body)
+            elif body.get("stream"):
+                self._send_tool_call_stream(body)
+            else:
+                self._send_json(self._tool_call_completion(body))
+            return
+        if responses:
+            self._send_response(body, content=content)
+        elif body.get("stream"):
+            self._send_text_stream(body, content=content)
+        else:
+            self._send_json(self._chat_completion(body, content))
+
+    def _handle_sandbox_compaction(self, body: dict[str, Any]) -> None:
+        if not body.get("tools"):
+            if self.path.rstrip("/").endswith("/responses"):
+                self._send_response(body, content="compaction fixture")
+            else:
+                self._send_json(self._chat_completion(body, "compaction fixture"))
+            return
+        items = body.get("input", [])
+        text = json.dumps(items)
+        marker = {
+            "type": "compaction",
+            "id": "cmp_tui",
+            "encrypted_content": "synthetic-compacted-context",
+        }
+        expected_policy = [{"type": "compaction", "compact_threshold": 4000}]
+        chat = self._command_chat_body(body)
+        read_call = self._function_tool_call(
+            "call_compaction_read",
+            "read_file",
+            {"path": "sample.txt", "offset": None, "limit": None},
+        )
+        patch = "*** Begin Patch\n*** Update File: sample.txt\n@@\n-before\n+after-compaction\n*** End Patch\n"
+        patch_call = self._function_tool_call(
+            "call_compaction_patch", "apply_patch", {"patch": patch}
+        )
+        try:
+            if body.get("context_management") != expected_policy:
+                raise ValueError("SDK compaction request policy is missing")
+            compacted = any(item.get("type") == "compaction" for item in items)
+            if compacted:
+                if "COMPACT_ME_TASK_A" in text or "PINNED_COMPACTION_PROJECT" not in text:
+                    raise ValueError("trimmed input lost its project pin or retained the old task")
+                if "COMPACTION_RECOVERED_C" in text:
+                    self._send_response(body, content="restored compaction marker reused")
+                    return
+                if "COMPACTION_FOLLOWUP_B" in text:
+                    self._send_response(body, content="compaction followup preserved")
+                    return
+                if any(
+                    item.get("type") == "function_call_output"
+                    and item.get("call_id") == "call_compaction_patch"
+                    for item in items
+                ):
+                    result = self._verified_tool_result(
+                        chat, "call_compaction_patch", "apply_patch", expected=patch_call
+                    )
+                    if result != "Done!":
+                        raise ValueError("post-compaction edit did not complete")
+                    self._send_response(body, content="compaction fixture finished")
+                    return
+                result = self._verified_tool_result(
+                    chat, "call_compaction_read", "read_file", expected=read_call
+                )
+                if "before" not in result:
+                    raise ValueError("post-compaction read did not return the fixture")
+                calls, output = [patch_call], []
+            else:
+                if "COMPACT_ME_TASK_A" not in text:
+                    raise ValueError("expected initial compaction task")
+                calls, output = [read_call], [marker]
+            for call in calls:
+                function = call["function"]
+                output.append(
+                    {
+                        "type": "function_call",
+                        "id": "fc_" + call["id"],
+                        "call_id": call["id"],
+                        "name": function["name"],
+                        "arguments": function["arguments"],
+                        "status": "completed",
+                    }
+                )
+            self._send_response_items(body, output)
+        except (ValueError, TypeError) as error:
+            self._send_error(f"compaction fixture failed: {error}")
 
     def _handle_command_responses(self, body: dict[str, Any]) -> None:
         chat = self._command_chat_body(body)
         rounds = _ux_tool_rounds(chat["messages"])
         if not body.get("tools") or (
             self._request_has_tool_output(chat)
+            and self.scenario != "native_sandbox_graph"
             and not (
-                self.scenario in {"init_project_tool", "statusline_config_tool"} and rounds == 1
+                self.scenario
+                in {"init_project_tool", "statusline_config_tool", "sandbox_skill_tool"}
+                and rounds == 1
             )
         ):
-            self._send_response(body)
+            self._send_response(
+                body,
+                content=self._sandbox_completion_text(chat)
+                if body.get("tools")
+                else self.response_text,
+            )
             return
         output = []
         for call in self._tool_call_payloads(chat):
@@ -1586,6 +2783,9 @@ class _Handler(BaseHTTPRequestHandler):
                     "status": "completed",
                 }
             )
+        self._send_response_items(body, output)
+
+    def _send_response_items(self, body, output):
         response = {
             "id": "resp_command_tools",
             "object": "response",
@@ -1614,6 +2814,14 @@ class _Handler(BaseHTTPRequestHandler):
             }
         ]
         for index, item in enumerate(output):
+            if item["type"] != "function_call":
+                events.extend(
+                    [
+                        {"type": "response.output_item.added", "output_index": index, "item": item},
+                        {"type": "response.output_item.done", "output_index": index, "item": item},
+                    ]
+                )
+                continue
             location = {"output_index": index, "item_id": item["id"]}
             events.extend(
                 [
@@ -2005,6 +3213,8 @@ class _Handler(BaseHTTPRequestHandler):
             "path": self.path,
             "body": body,
         }
+        if self.scenario == "sandbox_mcp_oauth":
+            record["mcp_ready_initializations"] = self.mcp_oauth_peer.initializations
         marker = self._subagent_log_marker(body)
         if marker is not None:
             record["marker"] = marker
@@ -2468,6 +3678,55 @@ class _Handler(BaseHTTPRequestHandler):
         }
 
     def _tool_call_payloads(self, body: dict[str, Any]) -> list[dict[str, Any]]:
+        if self.scenario in {
+            "sandbox_gateway_tool",
+            "sandbox_selective_tool",
+            "sandbox_http2_tool",
+            "sandbox_gateway_h2_tool",
+            "sandbox_h2_connect_tool",
+            "sandbox_trailers_tool",
+            "sandbox_http2_phase_tool",
+            "sandbox_websocket_tool",
+            "sandbox_websocket_entries_tool",
+            "sandbox_websocket_phase_tool",
+            "sandbox_websocket_plain_tool",
+            "sandbox_npm_tool",
+            "sandbox_sigv4_tool",
+        }:
+            kind = {
+                "sandbox_gateway_tool": "gateway",
+                "sandbox_selective_tool": "connect",
+                "sandbox_http2_tool": "http2",
+                "sandbox_gateway_h2_tool": "gateway_h2",
+                "sandbox_h2_connect_tool": "h2_connect",
+                "sandbox_trailers_tool": "trailers",
+                "sandbox_http2_phase_tool": "http2_phase",
+                "sandbox_websocket_tool": "websocket",
+                "sandbox_websocket_entries_tool": "websocket_entries",
+                "sandbox_websocket_phase_tool": "websocket_phase",
+                "sandbox_websocket_plain_tool": "websocket_plain",
+                "sandbox_npm_tool": "npm",
+                "sandbox_sigv4_tool": "sigv4",
+            }[self.scenario]
+            plan = self._network_client_plan(body, kind=kind)
+            if isinstance(plan, str):
+                raise ValueError("gateway has no pending tool call")
+            return plan
+        if self.scenario == "sandbox_catalog_transfer":
+            plan = self._catalog_transfer_plan(body)
+            if isinstance(plan, str):
+                raise ValueError("catalog transfer has no pending tool call")
+            return plan
+        if self.scenario == "sandbox_mcp_oauth":
+            plan = self._mcp_oauth_plan(body)
+            if isinstance(plan, str):
+                raise ValueError("MCP OAuth has no pending tool call")
+            return plan
+        if self.scenario == "sandbox_package_refresh":
+            plan = self._package_refresh_plan(body)
+            if isinstance(plan, str):
+                raise ValueError("package refresh has no pending tool call")
+            return plan
         if self.scenario in _APPROVAL_SCENARIOS:
             return _approval_calls(self.scenario)
         if self.scenario == "remember_memory_tool":
@@ -2649,6 +3908,25 @@ class _Handler(BaseHTTPRequestHandler):
         if self.scenario in _RETRY_SCENARIOS:
             return self._function_tool_call(_RETRY_CALL_ID, "read_file", {"path": _RETRY_SAMPLE})
         request_body = body or {}
+        if self.scenario == "native_sandbox_graph":
+            system = json.dumps(request_body.get("instructions", "")) + json.dumps(
+                [
+                    item
+                    for item in request_body.get("messages", [])
+                    if item.get("role") in {"system", "developer"}
+                ]
+            )
+            if "NATIVE_GRAPH_WORKER" in system:
+                return self._function_tool_call(
+                    "call_native_effect",
+                    "exec_command",
+                    {"cmd": "cat packet.txt; printf native-once >> result.txt; cat result.txt"},
+                )
+            if self._request_has_tool_output(request_body):
+                return self._function_tool_call("call_native_handoff", "transfer_to_writer", {})
+            return self._function_tool_call(
+                "call_native_delegate", "ask_worker", {"input": "Read the packet and write once."}
+            )
         child = self._subagent_child(request_body)
         if (
             self.scenario == "streaming_subagent_tool"
@@ -2686,6 +3964,105 @@ class _Handler(BaseHTTPRequestHandler):
                 "call_koder_sandbox_fixture",
                 "run_shell",
                 {"command": "touch model-tool-created.txt"},
+            )
+        if self.scenario == "sandbox_workspace_tool":
+            prompt = _ux_user_text(request_body.get("messages"))
+            if bridge_call := self._bridge_csv_call(request_body):
+                return bridge_call
+            if "KODER_SANDBOX_TRANSFER_READ" in prompt:
+                return self._function_tool_call(
+                    "call_workspace_transfer_read",
+                    "exec_command",
+                    {
+                        "cmd": "cat /workspace/inputs/artifacts/cccccccccccccccccccccccccccccccc/payload"
+                    },
+                )
+            if "KODER_SANDBOX_MAINTENANCE_READ" in prompt:
+                return self._function_tool_call(
+                    "call_workspace_maintenance",
+                    "exec_command",
+                    {"cmd": "cat maintenance.txt artifact.txt; test ! -e rejected-setup.txt"},
+                )
+            if "KODER_SANDBOX_DIRECTORY_READ" in prompt:
+                return self._function_tool_call(
+                    "call_workspace_directory", "exec_command", {"cmd": "cat notes/base.txt"}
+                )
+            environment = _sandbox_environment_case(request_body.get("messages"))
+            if environment is not None:
+                return self._function_tool_call(
+                    f"call_workspace_env_{environment[0]}",
+                    "exec_command",
+                    {"cmd": 'printf "%s" "${WORKSPACE_INPUT-unset}"'},
+                )
+            resume = "KODER_SANDBOX_RESUME" in prompt
+            read = "KODER_SANDBOX_READ" in prompt or resume
+            return self._function_tool_call(
+                "call_workspace_resume"
+                if resume
+                else "call_workspace_read"
+                if read
+                else "call_workspace_write",
+                "exec_command",
+                {
+                    "cmd": "cat artifact.txt"
+                    if read
+                    else "pwd; printf sandbox-workspace > artifact.txt"
+                },
+            )
+        if self.scenario == "sandbox_skill_tool":
+            if _ux_tool_rounds(request_body.get("messages")) == 0:
+                return self._function_tool_call(
+                    "call_skill_load", "get_skill", {"skill_name": "example"}
+                )
+            return self._function_tool_call(
+                "call_skill_execute",
+                "exec_command",
+                {"cmd": "python3 ../.agents/example/scripts/run.py"},
+            )
+        if self.scenario == "sandbox_durable_tool":
+            return self._function_tool_call(
+                "call_durable_effect",
+                "exec_command",
+                {"cmd": "printf run-state-once >> durable.txt; cat durable.txt"},
+            )
+        if self.scenario == "sandbox_memory_tool":
+            return self._function_tool_call(
+                "call_memory_consolidate",
+                "exec_command",
+                {
+                    "cmd": "printf memory-tui-proof > ../memories/memory_summary.md; printf memory-detail > ../memories/MEMORY.md; cat ../memories/memory_summary.md"
+                },
+            )
+        if self.scenario in {"agent_sandbox_worktree", "agent_sandbox_background"}:
+            system = json.dumps(request_body.get("instructions", "")) + json.dumps(
+                [
+                    item
+                    for item in request_body.get("messages", [])
+                    if item.get("role") in {"system", "developer"}
+                ]
+            )
+            if "WORKTREE_SANDBOX_REVIEWER" in system:
+                return self._function_tool_call(
+                    "call_agent_sandbox_effect",
+                    "exec_command",
+                    {"cmd": "cat ../packet.txt; printf child-once >> result.txt; cat result.txt"},
+                )
+            return self._function_tool_call(
+                "call_agent_sandbox_spawn",
+                "agent_tool",
+                {
+                    "description": "Review in worktree",
+                    "prompt": "Read the configured packet and write the result.",
+                    "subagent_type": "worktree-reviewer",
+                    "model": None,
+                    "run_in_background": self.scenario == "agent_sandbox_background",
+                    "name": None,
+                    "team_name": None,
+                    "mode": None,
+                    "isolation": None,
+                    "context": None,
+                    "resume": None,
+                },
             )
         if self.scenario in {"git_query_mutation", "sed_query_mutation"}:
             latest_user = next(
@@ -3029,8 +4406,366 @@ class _Handler(BaseHTTPRequestHandler):
         ]
         self._send_sse(chunks)
 
-    def _send_response(self, body: dict[str, Any]) -> None:
-        part = {"type": "output_text", "text": self.response_text, "annotations": []}
+    def _handle_mcp_oauth(self, body: dict[str, Any]) -> None:
+        try:
+            if not self.mcp_oauth_peer.initializations:
+                raise ValueError("model request preceded explicit MCP OAuth binding")
+            plan = self._mcp_oauth_plan(body)
+            if isinstance(plan, str):
+                if body.get("stream"):
+                    self._send_text_stream(body, content=plan)
+                else:
+                    self._send_json(self._chat_completion(body, plan))
+            elif body.get("stream"):
+                self._send_tool_call_stream(body)
+            else:
+                self._send_json(self._tool_call_completion(body))
+        except (ValueError, TypeError, KeyError) as error:
+            self._send_error(f"MCP OAuth fixture failed: {error}")
+
+    @classmethod
+    def _mcp_oauth_plan(cls, body: dict[str, Any]) -> str | list[dict[str, Any]]:
+        if not body.get("tools"):
+            return "MCP OAuth auxiliary request"
+        prompt = _ux_user_text(body.get("messages"))
+        stage = next(
+            (
+                value
+                for value in ("bound", "imported", "rebound", "migrated", "reauthorized")
+                if f"KODER_MCP_OAUTH_{value.upper()}" in prompt
+            ),
+            None,
+        )
+        if stage is None:
+            raise ValueError("model request was not authorized for an MCP OAuth stage")
+        name = "mcp__oauth_fixture__echo"
+        definitions = [
+            tool.get("function", tool)
+            for tool in body["tools"]
+            if tool.get("function", tool).get("name") == name
+        ]
+        if len(definitions) != 1 or set(definitions[0]["parameters"].get("properties", {})) != {
+            "stage"
+        }:
+            raise ValueError("authorized MCP tool schema missing")
+        call = cls._function_tool_call(f"call_oauth_{stage}", name, {"stage": stage})
+        messages = []
+        for item in body["messages"]:
+            content = item.get("content")
+            if item.get("role") == "tool" and isinstance(content, list) and len(content) == 1:
+                if content[0].get("type") == "text" and isinstance(content[0].get("text"), str):
+                    item = {**item, "content": content[0]["text"]}
+            messages.append(item)
+        projected = {**body, "messages": messages}
+        if not any(
+            item.get("role") == "tool" and item.get("tool_call_id") == call["id"]
+            for item in messages
+        ):
+            return [call]
+        output = json.loads(cls._verified_tool_result(projected, call["id"], name, expected=call))
+        if (
+            output.get("stage") != stage
+            or output.get("authorized") is not True
+            or output.get("proof") != "TLS_MCP_OAUTH_OK"
+            or not re.fullmatch(r"[a-f0-9]{32}", output.get("session", ""))
+            or (stage == "reauthorized" and output.get("credential") != "reauthorized")
+        ):
+            raise ValueError("MCP OAuth tool result is not a successful correlated TLS call")
+        previous = {"imported": "bound", "rebound": "imported", "migrated": "bound"}.get(stage)
+        if previous:
+            earlier = cls._function_tool_call(f"call_oauth_{previous}", name, {"stage": previous})
+            previous_output = json.loads(
+                cls._verified_tool_result(projected, earlier["id"], name, expected=earlier)
+            )
+            if previous_output.get("session") == output["session"]:
+                raise ValueError("MCP OAuth connection was not reinitialized")
+        return f"MCP OAuth {stage} verified"
+
+    def _handle_package_refresh(self, body: dict[str, Any]) -> None:
+        try:
+            plan = self._package_refresh_plan(body)
+            if isinstance(plan, str):
+                if body.get("stream"):
+                    self._send_text_stream(body, content=plan)
+                else:
+                    self._send_json(self._chat_completion(body, plan))
+            elif body.get("stream"):
+                self._send_tool_call_stream(body)
+            else:
+                self._send_json(self._tool_call_completion(body))
+        except (ValueError, TypeError, KeyError) as error:
+            self._send_error(f"package refresh fixture failed: {error}")
+
+    @classmethod
+    def _package_refresh_plan(cls, body: dict[str, Any]) -> str | list[dict[str, Any]]:
+        """Accept only fresh wire schemas and correlated, real package tool results."""
+        if not body.get("tools"):
+            return "package refresh auxiliary request"
+        prompt = _ux_user_text(body.get("messages"))
+        version = "v2" if "KODER_PACKAGE_V2" in prompt else "v1"
+        preparation = "KODER_PACKAGE_PREPARATION" in prompt
+        if f"KODER_PACKAGE_{version.upper()}" not in prompt:
+            raise ValueError("package turn marker missing")
+        name = "mcp__package_refresh__peek"
+        definitions = [
+            item.get("function", item)
+            for item in body["tools"]
+            if item.get("function", item).get("name") == name
+        ]
+        if len(definitions) != 1:
+            raise ValueError("package MCP tool missing or duplicated")
+        schema = definitions[0].get("parameters", {})
+        if (
+            set(schema.get("properties", {})) != {version}
+            or schema.get("required") != [version]
+            or schema["properties"][version].get("type") != "string"
+        ):
+            raise ValueError(f"package MCP schema is not {version}")
+
+        def completed(call):
+            return any(
+                item.get("role") == "tool" and item.get("tool_call_id") == call["id"]
+                for item in body.get("messages", [])
+            )
+
+        def result(call):
+            messages = []
+            for item in body.get("messages", []):
+                content = item.get("content")
+                if (
+                    item.get("role") == "tool"
+                    and item.get("tool_call_id") == call["id"]
+                    and isinstance(content, list)
+                    and len(content) == 1
+                    and content[0].get("type") == "text"
+                    and isinstance(content[0].get("text"), str)
+                ):
+                    item = {**item, "content": content[0]["text"]}
+                messages.append(item)
+            return cls._verified_tool_result(
+                {**body, "messages": messages},
+                call["id"],
+                call["function"]["name"],
+                expected=call,
+            )
+
+        def peek_call(selected):
+            return cls._function_tool_call(f"call_package_{selected}", name, {selected: "probe"})
+
+        def verified_peek(selected):
+            payload = json.loads(result(peek_call(selected)))
+            if (
+                payload.get("version") != selected
+                or payload.get("resource") != f"package-tui-resource-{selected}"
+                or payload.get("arguments") != {selected: "probe"}
+                or not re.fullmatch(r"[0-9a-f]{32}", payload.get("nonce", ""))
+            ):
+                raise ValueError(f"package {selected} MCP result differs")
+            return payload
+
+        call = peek_call(version)
+        previous = verified_peek("v1") if version == "v2" else None
+        if not completed(call):
+            return [call]
+        current = verified_peek(version)
+        if preparation:
+            work_call = cls._function_tool_call(
+                "call_package_workspace_work",
+                "exec_command",
+                {"cmd": "printf package-workspace > artifact.txt; cat artifact.txt"},
+            )
+            if version == "v1" and not completed(work_call):
+                return [work_call]
+            work = json.loads(result(work_call))
+            if work.get("exit_code") != 0 or work.get("output", "").strip() != "package-workspace":
+                raise ValueError("initial package workspace work was not created")
+        if version == "v1":
+            return "package v1 MCP schema and resource verified"
+        if current["nonce"] == previous["nonce"]:
+            raise ValueError("package MCP process was not replaced")
+        skill_call = cls._function_tool_call(
+            "call_package_skill_v2", "get_skill", {"skill_name": "example"}
+        )
+        if not completed(skill_call):
+            return [skill_call]
+        skill = result(skill_call)
+        directory = re.search(r"^Sandbox skill directory: ([^\n]+)", skill)
+        if (
+            not directory
+            or not re.fullmatch(r"(?:/[^\n]+/)?\.koder/capabilities/[0-9a-f]{24}", directory[1])
+            or "PACKAGE_SKILL_BODY_V2" not in skill
+        ):
+            raise ValueError("refreshed skill body or workspace resource directory missing")
+        resource_call = cls._function_tool_call(
+            "call_package_resource_v2", "read_file", {"path": directory[1] + "/resource.txt"}
+        )
+        if not completed(resource_call):
+            return [resource_call]
+        if not re.fullmatch(r"\s*1\|package-tui-resource-v2\s*", result(resource_call)):
+            raise ValueError("refreshed skill resource read differs")
+        if preparation:
+            download_call = cls._function_tool_call(
+                "call_package_downloaded",
+                "read_file",
+                {"path": directory[1] + "/downloaded.txt"},
+            )
+            if not completed(download_call):
+                return [download_call]
+            if not re.fullmatch(r"\s*1\|directory-tui-v1\s*", result(download_call)):
+                raise ValueError("package preparation download read differs")
+            work_call = cls._function_tool_call(
+                "call_package_preserved_work", "read_file", {"path": "artifact.txt"}
+            )
+            if not completed(work_call):
+                return [work_call]
+            if not re.fullmatch(r"\s*1\|package-workspace\s*", result(work_call)):
+                raise ValueError("package preparation did not preserve workspace work")
+            return "package preparation schema skill resource download and workspace work verified"
+        return "package refresh same-session schema skill and resource verified"
+
+    @classmethod
+    def _bridge_csv_call(cls, body):
+        prompt = _ux_user_text(body.get("messages"))
+        if "KODER_BRIDGE_SOURCE" in prompt:
+            read = cls._function_tool_call("call_bridge_source", "read_file", {"path": "data.csv"})
+            if not any(
+                item.get("role") == "tool" and item.get("tool_call_id") == read["id"]
+                for item in body.get("messages", [])
+            ):
+                return read
+            value = cls._verified_tool_result(body, read["id"], "read_file", expected=read)
+            if not re.fullmatch(r"\s*1\|name,value\s*\n\s*2\|alpha,1\s*", value):
+                raise ValueError("initial bridge CSV bytes differ")
+            return cls._function_tool_call(
+                "call_bridge_source_write",
+                "apply_patch",
+                {
+                    "patch": "*** Begin Patch\n*** Update File: data.csv\n@@\n-alpha,1\n+alpha,2\n*** End Patch"
+                },
+            )
+        if "KODER_BRIDGE_RETURN" in prompt:
+            matched = re.search(
+                r"KODER_BRIDGE_RETURN\s+(/workspace/inputs/mcp/[0-9a-f]{32}/[^/\s]+)", prompt
+            )
+            if matched is None:
+                raise ValueError("bridge returned workspace path is missing")
+            return cls._function_tool_call(
+                "call_bridge_returned", "read_file", {"path": matched[1]}
+            )
+        return None
+
+    def _sandbox_completion_text(self, body: dict[str, Any]) -> str:
+        if self.scenario == "sandbox_workspace_tool" and (
+            bridge_call := self._bridge_csv_call(body)
+        ):
+            try:
+                value = self._verified_tool_result(
+                    body, bridge_call["id"], bridge_call["function"]["name"], expected=bridge_call
+                )
+                if bridge_call["id"] == "call_bridge_source_write":
+                    if value.strip() != "Done!":
+                        raise ValueError("bridge workspace CSV patch did not complete")
+                    return "bridge workspace CSV prepared"
+                if not re.fullmatch(r"\s*1\|name,value\s*\n\s*2\|alpha,2\s*", value):
+                    raise ValueError("bridge CSV bytes differ")
+                return "bridge returned CSV verified"
+            except (ValueError, TypeError) as error:
+                return f"bridge CSV fixture failed: {error}"
+        environment = _sandbox_environment_case(body.get("messages"))
+        if (
+            self.scenario == "sandbox_workspace_tool"
+            and "KODER_SANDBOX_TRANSFER_READ" in _ux_user_text(body.get("messages"))
+        ):
+            call_id = "call_workspace_transfer_read"
+            command = "cat /workspace/inputs/artifacts/cccccccccccccccccccccccccccccccc/payload"
+            expected_output = "sandbox-workspace"
+            completion = "transferred workspace artifact verified"
+        elif (
+            self.scenario == "sandbox_workspace_tool"
+            and "KODER_SANDBOX_MAINTENANCE_READ" in _ux_user_text(body.get("messages"))
+        ):
+            call_id = "call_workspace_maintenance"
+            command = "cat maintenance.txt artifact.txt; test ! -e rejected-setup.txt"
+            expected_output = "maintenance-installedsandbox-workspace"
+            completion = "maintenance workspace preserved and rejected command absent"
+        elif (
+            self.scenario == "sandbox_workspace_tool"
+            and "KODER_SANDBOX_DIRECTORY_READ" in _ux_user_text(body.get("messages"))
+        ):
+            call_id, command = "call_workspace_directory", "cat notes/base.txt"
+            expected_output = "directory-tui-v1"
+            completion = "refreshed directory workspace verified"
+        elif self.scenario == "sandbox_workspace_tool" and environment is not None:
+            name, expected_output = environment
+            call_id = f"call_workspace_env_{name}"
+            command = 'printf "%s" "${WORKSPACE_INPUT-unset}"'
+            completion = f"sandbox environment {name} verified"
+        elif self.scenario == "sandbox_memory_tool":
+            call_id = "call_memory_consolidate"
+            command = "printf memory-tui-proof > ../memories/memory_summary.md; printf memory-detail > ../memories/MEMORY.md; cat ../memories/memory_summary.md"
+            expected_output = "memory-tui-proof"
+            completion = "sandbox memory consolidation verified"
+        elif self.scenario == "sandbox_skill_tool":
+            try:
+                loaded = self._verified_tool_result(
+                    body,
+                    "call_skill_load",
+                    "get_skill",
+                    expected=self._function_tool_call(
+                        "call_skill_load", "get_skill", {"skill_name": "example"}
+                    ),
+                )
+                if "PRIVATE_SKILL_BODY" not in loaded or ".agents/example" not in loaded:
+                    raise ValueError("sandbox skill body or resource directory was not loaded")
+            except (ValueError, TypeError) as error:
+                return f"sandbox skill fixture failed: {error}"
+            call_id = "call_skill_execute"
+            command = "python3 ../.agents/example/scripts/run.py"
+            expected_output = "resource-from-sandbox"
+            completion = "sandbox skill resource execution finished"
+        elif self.scenario == "sandbox_durable_tool":
+            call_id = "call_durable_effect"
+            command = "printf run-state-once >> durable.txt; cat durable.txt"
+            expected_output = "run-state-once"
+            completion = "durable sandbox continuation finished"
+        elif self.scenario == "sandbox_workspace_tool" and "KODER_SANDBOX_RESUME" in _ux_user_text(
+            body.get("messages")
+        ):
+            call_id, command = "call_workspace_resume", "cat artifact.txt"
+            expected_output = "sandbox-workspace"
+            completion = "restored workspace fixture finished"
+        else:
+            return self.response_text
+        try:
+            result = self._verified_tool_result(
+                body,
+                call_id,
+                "exec_command",
+                expected=self._function_tool_call(call_id, "exec_command", {"cmd": command}),
+            )
+            if (
+                self.scenario == "sandbox_durable_tool"
+                and result == "The user rejected this paused tool call."
+            ):
+                return "durable sandbox rejection finished"
+            if (
+                self.scenario == "sandbox_memory_tool"
+                and result == "The user rejected this paused tool call."
+            ):
+                return "sandbox memory rejection verified"
+            payload = json.loads(result)
+            output = payload.get("output", payload.get("stdout", ""))
+            if call_id != "call_workspace_transfer_read":
+                output = output.strip()
+            if payload.get("exit_code") != 0 or output != expected_output:
+                raise ValueError("restored artifact content or exit code differs")
+        except (ValueError, TypeError, AttributeError) as error:
+            return f"restored workspace fixture failed: {error}"
+        return completion
+
+    def _send_response(self, body: dict[str, Any], *, content: str | None = None) -> None:
+        content = self.response_text if content is None else content
+        part = {"type": "output_text", "text": content, "annotations": []}
         message = {
             "type": "message",
             "id": "msg_koder_fixture",
@@ -3072,8 +4807,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "item": {**message, "status": "in_progress", "content": []},
             },
             {"type": "response.content_part.added", **location, "part": empty_part},
-            {"type": "response.output_text.delta", **location, "delta": self.response_text},
-            {"type": "response.output_text.done", **location, "text": self.response_text},
+            {"type": "response.output_text.delta", **location, "delta": content},
+            {"type": "response.output_text.done", **location, "text": content},
             {"type": "response.content_part.done", **location, "part": part},
             {"type": "response.output_item.done", "output_index": 0, "item": message},
             {"type": "response.completed", "response": response},
@@ -3123,6 +4858,9 @@ def main() -> None:
     parser.add_argument("--ready-file", type=Path)
     parser.add_argument("--retry-workspace", type=Path)
     parser.add_argument("--approval-workspace", type=Path)
+    parser.add_argument("--mcp-oauth-workspace", type=Path)
+    parser.add_argument("--mcp-oauth-legacy", action="store_true")
+    parser.add_argument("--mcp-oauth-reauth", action="store_true")
     parser.add_argument("--record-approval-hook", type=Path)
     parser.add_argument(
         "--record-retry-read",
@@ -3137,6 +4875,9 @@ def main() -> None:
     parser.add_argument("--stream-delay", type=float, default=0.0)
     parser.add_argument("--subagent-delay", type=float, default=0.0)
     parser.add_argument("--stream-lines", type=int, default=2)
+    parser.add_argument("--copilot-home", type=Path)
+    parser.add_argument("--provider-legacy-home", type=Path)
+    parser.add_argument("--provider-native-home", type=Path)
     args = parser.parse_args()
 
     if args.record_approval_hook is not None:
@@ -3170,7 +4911,14 @@ def main() -> None:
             parser.error("approval scenarios require two lines, delay <= 1s and a bounded final")
         _Handler.approval_workspace = args.approval_workspace.resolve()
 
-    if args.scenario in {*_APPROVAL_SCENARIOS, *_RESPONSES_RETRY_SCENARIOS}:
+    if args.scenario in {
+        *_APPROVAL_SCENARIOS,
+        *_RESPONSES_RETRY_SCENARIOS,
+        "sandbox_mcp_oauth",
+        "sandbox_copilot_tool",
+        "sandbox_provider_legacy",
+        "sandbox_provider_native",
+    }:
 
         def stop_approval_provider(_signum, _frame):
             # Opt-in fault/approval runs require graceful SIGTERM evidence.
@@ -3184,15 +4932,68 @@ def main() -> None:
     _Handler.subagent_delay = max(0.0, args.subagent_delay)
     _Handler.stream_delay = max(0.0, args.stream_delay)
     _Handler.stream_lines = max(1, args.stream_lines)
+    if args.scenario == "sandbox_mcp_oauth":
+        if args.mcp_oauth_workspace is None:
+            parser.error("MCP OAuth scenario requires --mcp-oauth-workspace")
+        from tests.fixtures.mcp_oauth_peer import start_peer
+
+        _Handler.mcp_oauth_peer = start_peer(
+            args.mcp_oauth_workspace,
+            legacy=args.mcp_oauth_legacy,
+            reauthorize=args.mcp_oauth_reauth,
+        )
 
     server = _ReusableHTTPServer(("127.0.0.1", args.port), _Handler)
     bound_port = int(server.server_address[1])
+    base = f"http://127.0.0.1:{bound_port}/v1"
+    if args.scenario == "sandbox_copilot_tool":
+        if args.copilot_home is None or not args.copilot_home.is_dir():
+            parser.error("Copilot fixture requires its isolated --copilot-home")
+        base = _prepare_copilot_peer(server, args.copilot_home)
+    if args.scenario == "sandbox_provider_legacy":
+        if args.provider_legacy_home is None or not args.provider_legacy_home.is_dir():
+            parser.error("Provider legacy fixture requires its isolated --provider-legacy-home")
+        from tests.fixtures.provider_legacy_peer import prepare
+
+        base = prepare(server, args.provider_legacy_home)
+    if args.scenario == "sandbox_provider_native":
+        if args.provider_native_home is None or not args.provider_native_home.is_dir():
+            parser.error("Provider native fixture requires its isolated --provider-native-home")
+        from tests.fixtures.provider_native_peer import prepare
+
+        base = prepare(server, args.provider_native_home)
     args.ready_file.parent.mkdir(parents=True, exist_ok=True)
-    args.ready_file.write_text(f"ready http://127.0.0.1:{bound_port}/v1\n", encoding="utf-8")
+    args.ready_file.write_text(f"ready {base}\n", encoding="utf-8")
     try:
         server.serve_forever()
     finally:
         server.server_close()
+        if args.scenario == "sandbox_provider_native":
+            observer = object.__new__(_Handler)
+            observer._write_eight_event(
+                "provider-native-closed",
+                requests=len(server._requests),
+                handlers=len(server._handlers),
+                pid=os.getpid(),
+            )
+        if args.scenario == "sandbox_provider_legacy":
+            observer = object.__new__(_Handler)
+            observer._write_eight_event(
+                "provider-legacy-closed",
+                requests=len(server._requests),
+                handlers=len(server._handlers),
+                pid=os.getpid(),
+            )
+        if args.scenario == "sandbox_copilot_tool":
+            observer = object.__new__(_Handler)
+            observer._write_eight_event(
+                "copilot-provider-closed",
+                requests=len(server._requests),
+                handlers=len(server._handlers),
+                pid=os.getpid(),
+            )
+        if _Handler.mcp_oauth_peer is not None:
+            _Handler.mcp_oauth_peer.close()
         if args.scenario in _APPROVAL_SCENARIOS:
             with _Handler.log_lock, args.log_file.open("a", encoding="utf-8") as handle:
                 handle.write(

@@ -26,6 +26,36 @@ def test_package_init_forces_litellm_local_cost_map(monkeypatch):
     assert os.environ[LITELLM_LOCAL_MODEL_COST_MAP_ENV] == "true"
 
 
+def test_mcp1_responses_guard_keeps_real_gateway_requests_and_is_idempotent(monkeypatch):
+    calls = []
+    marker = object()
+
+    def gateway(**kwargs):
+        calls.append(kwargs)
+        return marker
+
+    module = types.SimpleNamespace(_responses_try_dispatch_mcp_gateway=gateway)
+    original_import = importlib.import_module
+
+    def load(name):
+        return module if name == "litellm.responses.main" else original_import(name)
+
+    monkeypatch.setattr(costs.importlib, "import_module", load)
+    costs._configure_mcp1_responses_gateway()
+    guarded = module._responses_try_dispatch_mcp_gateway
+    assert guarded(tools=None, skip_mcp_handler=False) is None
+    assert guarded(tools=[{"type": "function", "name": "local"}], skip_mcp_handler=False) is None
+    assert not calls
+    mcp_tools = [{"type": "mcp", "server_label": "remote"}]
+    assert guarded(tools=mcp_tools, skip_mcp_handler=False) is marker
+    assert calls == [{"tools": mcp_tools, "skip_mcp_handler": False}]
+    assert guarded(tools=mcp_tools, skip_mcp_handler=True) is None
+    opaque = object()
+    assert guarded(tools=[opaque], skip_mcp_handler=False) is marker
+    costs._configure_mcp1_responses_gateway()
+    assert module._responses_try_dispatch_mcp_gateway is guarded
+
+
 def test_configure_litellm_local_model_cost_map(monkeypatch):
     monkeypatch.delenv(LITELLM_LOCAL_MODEL_COST_MAP_ENV, raising=False)
 

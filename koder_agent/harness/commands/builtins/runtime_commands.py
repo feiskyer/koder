@@ -36,6 +36,7 @@ RUNTIME_COMMAND_SPECS = {
     },
     "release-notes": {"help_text": "Show recent Koder release notes or commits"},
     "sandbox": {"help_text": "Inspect and configure sandbox settings"},
+    "vault": {"help_text": "Unlock or lock this process's credential Vault"},
     "statusline": {"help_text": "Configure or clear the terminal status line"},
     "vim": {"help_text": "Toggle vim input mode"},
     "voice": {"help_text": "Configure or toggle provider-backed voice mode"},

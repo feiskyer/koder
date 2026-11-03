@@ -29,6 +29,146 @@ QUEUED_FIRST = (
 QUEUED_SECOND = "queued-second-line"
 
 
+def test_gateway_fixture_client_keeps_route_headers_in_stdin(monkeypatch, capsys):
+    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["sandbox-gateway"]
+    client = next(
+        item["content"]
+        for item in scenario["prelaunch_files"]
+        if item["path"] == "$REPO/gateway_client.py"
+    )
+    token = "synthetic-gateway-header-value"
+    route = {"base_url": "https://gateway.fixture/r/fixture/", "headers": {"X-Gateway": token}}
+    monkeypatch.setenv("KODER_GATEWAY_ROUTES", json.dumps({"fixture": route}))
+    monkeypatch.setenv("SSL_CERT_FILE", "/owned-fixture/ca.pem")
+    calls = []
+
+    def curl(arguments, **options):
+        calls.append((arguments, options))
+        assert arguments == ["curl", "--config", "-"]
+        assert token not in json.dumps(arguments)
+        config = options["input"].splitlines()
+        assert 'url = "https://gateway.fixture/r/fixture/allowed"' in config
+        assert 'cacert = "/owned-fixture/ca.pem"' in config
+        assert 'noproxy = "*"' in config
+        assert f'header = "X-Gateway: {token}"' in config
+        assert options["capture_output"] is True
+        return SimpleNamespace(stdout="gateway-tui-response\n200", returncode=0)
+
+    monkeypatch.setattr(scenarios.subprocess, "run", curl)
+    with pytest.raises(SystemExit) as result:
+        exec(compile(client, "gateway_client.py", "exec"), {})
+    assert result.value.code == 0
+    assert len(calls) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"status": 200, "body": "gateway-tui-response"}
+    assert token not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("operation", ["show", "transfer"])
+def test_catalog_transfer_output_resolver_binds_saved_native_source(
+    tmp_path, monkeypatch, operation
+):
+    scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["sandbox-catalog-transfer"]
+    turn = next(
+        item
+        for item in scenario["turns"]
+        if f" {operation} $SANDBOX_OUTPUT_ID" in item.get("send", "")
+    )
+    node, root_session = turn["sandbox_output_node"], turn["sandbox_output_session"]
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    repo.mkdir()
+    reference = scenarios.hashlib.sha256(f"{repo.resolve()}\0{root_session}".encode()).hexdigest()
+    node_digest = scenarios.hashlib.sha256(json.dumps(node).encode()).hexdigest()[:24]
+    root = home / ".koder" / "native-agents" / reference
+    root.mkdir(parents=True)
+    graph_id, artifact_id, generation = "a" * 32, "b" * 32, "c" * 32
+    (root / "source.json").write_text(
+        json.dumps({"origin": str(repo), "session_id": root_session, "graph_id": graph_id})
+    )
+    state_path = root / graph_id / "nodes" / node_digest / "workspace" / "state.json"
+    state_path.parent.mkdir(parents=True)
+    identity = {
+        "runtime_id": "catalog-runtime",
+        "session_id": f"{root_session}.native.{node_digest}",
+        "node_id": node,
+        "generation": generation,
+    }
+    record = {
+        "id": artifact_id,
+        "identity": identity,
+        "path": "source.txt",
+        "status": "complete",
+        "save_status": "saved",
+    }
+    state = {
+        "origin": str(repo),
+        "session_id": identity["session_id"],
+        "control": {"identity": identity},
+        "content": {"outputs": [record]},
+    }
+    state_path.write_text(json.dumps(state))
+    original = state_path.read_bytes()
+    visible = f"{artifact_id}: source.txt\n  generation: {generation}"
+    monkeypatch.setattr(scenarios, "_capture_visible", lambda _session: visible)
+    receipt = tmp_path / "receipt.json"
+
+    def resolve():
+        return scenarios._resolve_sandbox_output_turn(
+            turn, home=home, repo=repo, session="private-tmux", receipt=receipt
+        )
+
+    resolved = resolve()
+    assert resolved["send"] == turn["send"].replace("$SANDBOX_OUTPUT_ID", artifact_id).replace(
+        "$SANDBOX_OUTPUT_GENERATION", generation
+    )
+    proof = json.loads(receipt.read_text())
+    assert proof["source_node"] == node
+    assert proof["source_session"] == identity["session_id"]
+    assert proof["identity"] == identity
+    assert proof["state_path"] == str(state_path)
+    assert state_path.read_bytes() == original
+
+    visible = f"{artifact_id}: source.txt"
+    with pytest.raises(ValueError, match="generation must be visible"):
+        resolve()
+    visible = f"another-id: source.txt\n  generation: {generation}"
+    with pytest.raises(ValueError, match="identity and path must be visible"):
+        resolve()
+    visible = f"{artifact_id}: source.txt\n  generation: {generation}"
+    state["session_id"] = "different-native-session"
+    state_path.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="different source node or session"):
+        resolve()
+    state["session_id"] = identity["session_id"]
+    state["content"]["outputs"].append(record)
+    state_path.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="expected one matching"):
+        resolve()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("sandbox_output_node", "root/entry/open_target/target"),
+        ("sandbox_output_session", "../../unrelated-session"),
+        ("sandbox_output_path", "../source.txt"),
+        ("send", "/sandbox artifacts show $SANDBOX_OUTPUT_ID"),
+    ],
+)
+def test_catalog_transfer_manifest_requires_scoped_generation_command(field, value):
+    manifest = copy.deepcopy(_load_manifest(DEFAULT_MANIFEST))
+    turn = next(
+        item
+        for item in manifest["features"]["sandbox-catalog-transfer"]["turns"]
+        if "sandbox_output_node" in item
+    )
+    turn[field] = value
+    assert any(
+        "sandbox-catalog-transfer: sandbox_output_path requires" in error
+        for error in validate_manifest(manifest)
+    )
+
+
 def test_tui_feature_scenario_manifest_covers_all_runtime_commands():
     manifest = _load_manifest(DEFAULT_MANIFEST)
 
@@ -3908,7 +4048,11 @@ def test_prelaunch_source_is_copied_from_repository(tmp_path):
         "mcp-fixture",
         {
             "prelaunch_files": [
-                {"path": "$REPO/peer.py", "source": "tests/fixtures/mcp_stdio_server.py"}
+                {
+                    "path": "$REPO/peer.py",
+                    "source": "tests/fixtures/mcp_stdio_server.py",
+                    "private": True,
+                }
             ]
         },
     )
@@ -3916,6 +4060,7 @@ def test_prelaunch_source_is_copied_from_repository(tmp_path):
     assert (repo / "peer.py").read_bytes() == (
         scenarios.PROJECT_ROOT / "tests/fixtures/mcp_stdio_server.py"
     ).read_bytes()
+    assert (repo / "peer.py").stat().st_mode & 0o777 == 0o600
 
 
 def test_prelaunch_source_cannot_escape_repository():

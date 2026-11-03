@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import posixpath
 import re
 import subprocess
 import threading
@@ -109,7 +110,9 @@ class Skill:
         lines.append(content)
         return "\n".join(lines).strip()
 
-    def render_prompt(self, args: list[str], *, session_id: str | None = None) -> str:
+    def render_prompt(
+        self, args: list[str], *, session_id: str | None = None, inline_renderer=None
+    ) -> str:
         final = self.content
         joined = " ".join(args).strip()
 
@@ -140,10 +143,11 @@ class Skill:
 
             final = expand_plugin_vars(final, self.plugin_name, self.base_dir)
 
-        final = INLINE_COMMAND_RE.sub(lambda m: self._run_inline_command(m.group(1).strip()), final)
+        render_inline = inline_renderer or self._run_inline_command
+        final = INLINE_COMMAND_RE.sub(lambda m: render_inline(m.group(1).strip()), final)
         return final.strip()
 
-    def _run_inline_command(self, command: str) -> str:
+    def prepare_inline_command(self, command: str) -> list[str] | str:
         if not command:
             return ""
 
@@ -214,6 +218,13 @@ class Skill:
                 return f"[blocked: {analysis.reason}]"
 
             argv = ["/bin/bash", "-lc", command]
+
+        return argv
+
+    def _run_inline_command(self, command: str) -> str:
+        argv = self.prepare_inline_command(command)
+        if isinstance(argv, str):
+            return argv
 
         # A hanging command would block prompt rendering forever, so bound it.
         try:
@@ -368,6 +379,22 @@ class SkillLoader:
             logger.warning("Failed to read skill file %s: %s", skill_path, exc)
             return None
 
+        return self.parse_skill(
+            raw, skill_path=skill_path, base_dir=base_dir, source=source, plugin_name=plugin_name
+        )
+
+    def parse_skill(
+        self,
+        raw: str,
+        *,
+        skill_path: Path,
+        base_dir: Path,
+        source: str = "project",
+        plugin_name: str | None = None,
+        sandbox_paths: bool = False,
+    ) -> Optional[Skill]:
+        """Parse an already-read definition, optionally using virtual POSIX resource paths."""
+
         text = raw.lstrip("\ufeff")
         match = self.FRONTMATTER_RE.match(text)
         meta: dict[str, Any] = {}
@@ -425,7 +452,7 @@ class SkillLoader:
         extra_meta = extra if extra else None
 
         body = body.lstrip("\n")
-        body = self._resolve_paths(body, base_dir)
+        body = self._resolve_paths(body, base_dir, lexical=sandbox_paths)
         argument_hint_value = meta.get("argument-hint")
         if isinstance(argument_hint_value, list):
             argument_hint = "[" + " ".join(str(item) for item in argument_hint_value) + "]"
@@ -521,7 +548,7 @@ class SkillLoader:
         self._ensure_discovered()
         return build_skills_metadata_prompt(self._cache)
 
-    def _resolve_paths(self, content: str, skill_dir: Path) -> str:
+    def _resolve_paths(self, content: str, skill_dir: Path, *, lexical: bool = False) -> str:
         def replace_link(m: re.Match[str]) -> str:
             label = m.group(1)
             target = m.group(2).strip()
@@ -531,7 +558,11 @@ class SkillLoader:
                 return m.group(0)
             if re.match(r"^[a-zA-Z]+:", target):
                 return m.group(0)
-            abs_path = (skill_dir / target).resolve()
+            abs_path = (
+                posixpath.normpath(f"{skill_dir.as_posix()}/{target}")
+                if lexical
+                else (skill_dir / target).resolve()
+            )
             return f"[{label}]({abs_path})"
 
         return self.LINK_RE.sub(replace_link, content)

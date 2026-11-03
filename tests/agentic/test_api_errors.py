@@ -36,6 +36,17 @@ def test_auth_error_403():
     assert not err.should_retry
 
 
+def test_wrapped_workspace_oauth_denial_is_not_a_retryable_server_error():
+    from koder_agent.auth.token_storage import OAuthVaultRequiredError
+
+    error = RuntimeError("SDK wrapper")
+    error.original_exception = OAuthVaultRequiredError("explicit binding required")
+    classified = classify_api_error(error, status_code=500)
+    assert classified.category == ApiErrorCategory.PROVIDER_BINDING
+    assert not classified.should_retry
+    assert "/vault bind-provider" in classified.user_message
+
+
 def test_github_copilot_refresh_auth_error():
     err = classify_api_error(
         Exception(

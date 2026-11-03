@@ -124,6 +124,7 @@ async def test_auto_compact_check_after_response(tmp_path):
 
         mock_agent = AsyncMock()
         mock_agent.mcp_servers = []
+        mock_agent._koder_mcp_servers = None
         mock_create.return_value = mock_agent
 
         mock_result = Mock()
@@ -192,6 +193,7 @@ async def test_session_memory_extraction_check(tmp_path):
 
         mock_agent = AsyncMock()
         mock_agent.mcp_servers = []
+        mock_agent._koder_mcp_servers = None
         mock_create.return_value = mock_agent
 
         mock_result = Mock()

@@ -36,6 +36,7 @@ SubagentDisplayEventKind = Literal[
     "completed",
     "failed",
     "cancelled",
+    "awaiting_approval",
 ]
 
 

@@ -230,17 +230,24 @@ def current_usage_scope() -> UsageScope | None:
 
 @contextmanager
 def usage_scope(
-    owner: UsageOwner | None, operation_kind: str = MAIN, *, agent_run: bool = False
+    owner: UsageOwner | None,
+    operation_kind: str = MAIN,
+    *,
+    agent_run: bool = False,
+    run: RunUsage | None = None,
 ) -> Iterator[UsageScope | None]:
     """Bind ``owner`` for requests started in this synchronous or coroutine scope.
 
-    ``agent_run`` scopes also collect the run's observed requests. Without an
-    owner nothing is bound and requests record nothing.
+    ``agent_run`` scopes also collect the run's observed requests. A native
+    SDK child can retain its parent's ``run`` because the SDK aggregates both.
+    Without an owner nothing is bound and requests record nothing.
     """
     if owner is None:
         yield None
         return
-    scope = UsageScope(owner, operation_kind, RunUsage() if agent_run else None)
+    scope = UsageScope(
+        owner, operation_kind, run if run is not None else (RunUsage() if agent_run else None)
+    )
     token = _SCOPE.set(scope)
     try:
         yield scope

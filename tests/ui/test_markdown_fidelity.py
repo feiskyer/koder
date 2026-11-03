@@ -187,7 +187,7 @@ def test_markdown_styles_come_from_theme_tokens():
         assert "bg:" not in style
 
 
-def test_default_theme_is_the_current_theme(monkeypatch):
+def test_default_theme_is_the_current_theme(monkeypatch, color_terminal):
     monkeypatch.setenv("KODER_UI_THEME", "light")
     ui_theme.reset_theme()
     source = "# T\n\n```python\ndef f():\n    return 1\n```\n"

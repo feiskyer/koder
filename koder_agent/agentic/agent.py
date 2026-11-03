@@ -447,10 +447,12 @@ def _allocate_mcp_tool_names(entries, reserved_names: set[str]) -> dict[tuple[in
     return allocated
 
 
-async def _build_prefixed_mcp_tools(mcp_servers, guardrails, reserved_names=None):
+async def _build_prefixed_mcp_tools(mcp_servers, guardrails, reserved_names=None, *, strict=False):
     """Wrap MCP tools as Koder-named FunctionTools with guardrails applied."""
     from agents import FunctionTool
     from agents.mcp.util import MCPUtil
+
+    from koder_agent.mcp.file_bridge_call import MCPToolBinding
 
     if not mcp_servers:
         return []
@@ -462,6 +464,8 @@ async def _build_prefixed_mcp_tools(mcp_servers, guardrails, reserved_names=None
     for server_index, (server, result) in enumerate(zip(mcp_servers, results)):
         server_name = getattr(server, "name", "unknown")
         if isinstance(result, BaseException):
+            if strict:
+                raise result
             logger.warning("MCP server '%s' failed to list tools: %s", server_name, result)
             continue
         for tool_index, mcp_tool in enumerate(result):
@@ -481,6 +485,8 @@ async def _build_prefixed_mcp_tools(mcp_servers, guardrails, reserved_names=None
                 tool_name_override=public_name,
             )
         except Exception as exc:
+            if strict:
+                raise
             logger.warning(
                 "Failed to build MCP tool %s from server %s: %s",
                 mcp_tool.name,
@@ -490,8 +496,39 @@ async def _build_prefixed_mcp_tools(mcp_servers, guardrails, reserved_names=None
             continue
         if isinstance(fn_tool, FunctionTool):
             fn_tool.tool_input_guardrails = list(guardrails)
+            fn_tool._koder_mcp_binding = MCPToolBinding(server, mcp_tool.name)
         built.append(fn_tool)
     return built
+
+
+async def refresh_dev_agent_mcp_tools(agent: Agent) -> list:
+    """Replace only MCP facades after a successful owner schema refresh."""
+    owner = agent._koder_mcp_servers
+    names = agent._koder_mcp_tool_names
+    retained = [tool for tool in agent.tools if getattr(tool, "name", "") not in names]
+    mcp_tools = await _build_prefixed_mcp_tools(
+        owner,
+        agent._koder_mcp_guardrails,
+        reserved_names={getattr(tool, "name", "") for tool in retained},
+        strict=True,
+    )
+    bindings = {tool.name: tool._koder_mcp_binding for tool in mcp_tools}
+    tools = [*retained, *mcp_tools]
+    if agent._koder_tool_filter is not None:
+        # ManagedSandbox's filter records its full tool set as well as filtering.
+        tools = agent._koder_tool_filter(tools)
+    mcp_names = {tool.name for tool in mcp_tools}
+    refreshed = sorted(
+        (tool for tool in tools if getattr(tool, "name", "") in mcp_names),
+        key=lambda tool: tool.name,
+    )
+    # Native Agent.as_tool edges are added after the initial definition filter.
+    # Preserve those approved edges and every existing non-MCP implementation.
+    agent.tools = [*retained, *refreshed]
+    agent._koder_mcp_tool_names = {tool.name for tool in refreshed}
+    agent._koder_mcp_schema_revision = owner.schema_revision
+    agent._koder_mcp_bindings = bindings
+    return refreshed
 
 
 # GITHUB_COPILOT_HEADERS is defined in ..utils.client (single source of truth)
@@ -964,7 +1001,17 @@ class RetryingLitellmModel(OAuthAwareLitellmModel):
             context_window=self._effective_context_window(),
             model=str(self.model),
         )
-        result = await litellm.aresponses(**aresponses_kwargs)
+        from koder_agent.auth.copilot_native import native_call
+        from koder_agent.auth.copilot_session import call_copilot, uses_vault_copilot
+
+        if uses_vault_copilot(self.model):
+            result = await call_copilot("responses", **aresponses_kwargs)
+        else:
+            result = await native_call(
+                self.model,
+                lambda: litellm.aresponses(**aresponses_kwargs),
+                request_kwargs=aresponses_kwargs,
+            )
         binding = binding if binding is not None else self._request_binding()
         if binding is not None:
             # This path keeps passthrough; its requests are still snapshotted and diagnosed.
@@ -1435,6 +1482,7 @@ async def create_dev_agent(
     model_override: str | None = None,
     extra_mcp_server_configs=None,
     tool_filter: Callable[[list], list] | None = None,
+    sandbox=None,
     _mcp_servers: MCPServerSet | None = None,
 ) -> Agent:
     """Create the main development agent or an overridden subagent with MCP servers."""
@@ -1442,10 +1490,13 @@ async def create_dev_agent(
         if os.environ.get("KODER_SIMPLE") == "1":
             owner = MCPServerSet()
         else:
+            sandbox_mcp = (
+                {"sandbox": sandbox} if sandbox is not None and sandbox.policy.enhancement else {}
+            )
             owner = (
-                await load_mcp_servers(extra_configs=extra_mcp_server_configs)
+                await load_mcp_servers(extra_configs=extra_mcp_server_configs, **sandbox_mcp)
                 if extra_mcp_server_configs
-                else await load_mcp_servers()
+                else await load_mcp_servers(**sandbox_mcp)
             )
         try:
             return await create_dev_agent(
@@ -1455,6 +1506,7 @@ async def create_dev_agent(
                 instructions_append=instructions_append,
                 model_override=model_override,
                 tool_filter=tool_filter,
+                sandbox=sandbox,
                 _mcp_servers=owner,
             )
         except BaseException:
@@ -1468,6 +1520,11 @@ async def create_dev_agent(
 
     config = get_config()
     mcp_servers = _mcp_servers
+    if sandbox is not None:
+        from koder_agent.tools import get_all_tools
+
+        tools = get_all_tools(sandbox=sandbox, base_tools=tools)
+        tool_filter = sandbox.filter_tools(tool_filter)
 
     # Populate the ToolSearch index with every tool the agent sends. No schema
     # is deferred: all tools, MCP tools included, are sent in full on every
@@ -1500,6 +1557,7 @@ async def create_dev_agent(
         mcp_guardrails,
         reserved_names={getattr(tool, "name", "") for tool in tools},
     )
+    mcp_bindings = {tool.name: tool._koder_mcp_binding for tool in mcp_tools}
 
     tools = [*tools, *mcp_tools]
     if tool_filter is not None:
@@ -1586,7 +1644,11 @@ async def create_dev_agent(
         model_settings.extra_headers = dict(resolved_extra_headers)
 
     # Build system prompt with skills metadata (Progressive Disclosure Level 1)
-    skills_metadata = _get_skills_metadata(config)
+    skills_metadata = (
+        _get_skills_metadata(config)
+        if sandbox is None
+        else "Use the sandbox skill catalog and get_skill to load workspace resources."
+    )
     agents_metadata = _get_agents_metadata()
     environment_info = _get_environment_info(model_name_str)
     system_prompt = (
@@ -1621,7 +1683,8 @@ async def create_dev_agent(
         if persona_body:
             system_prompt = f"{system_prompt.rstrip()}\n\n{persona_body.strip()}"
 
-    dev_agent = Agent(
+    agent_factory = Agent if sandbox is None else sandbox.agent
+    dev_agent = agent_factory(
         name=name,
         model=model,
         instructions=system_prompt,
@@ -1631,6 +1694,12 @@ async def create_dev_agent(
     )
     # Retained for lifecycle cleanup (scheduler/subagent teardown).
     dev_agent._koder_mcp_servers = mcp_servers
+    dev_agent._koder_mcp_tool_names = {tool.name for tool in tools if id(tool) in mcp_ids}
+    dev_agent._koder_mcp_guardrails = mcp_guardrails
+    dev_agent._koder_tool_filter = tool_filter
+    dev_agent._koder_tool_search_enabled = tool_search_mode != "false"
+    dev_agent._koder_mcp_schema_revision = getattr(mcp_servers, "schema_revision", 0)
+    dev_agent._koder_mcp_bindings = mcp_bindings
 
     if "github_copilot" in model_name_str:
         # NOTE: x-request-id is generated once here and reused for all requests

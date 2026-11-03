@@ -1,0 +1,48 @@
+--- a/bridge/worker/src/index.ts
++++ b/bridge/worker/src/index.ts
+@@ -8,14 +8,15 @@
+  */
+ 
+ import { bridge } from '@cloudflare/sandbox/bridge';
++import { withKoderControl } from './koder-control/control';
+ 
+ // Re-export Sandbox so Wrangler can wire up the Durable Object binding.
+-export { Sandbox } from '@cloudflare/sandbox';
++export { KoderSandbox as Sandbox } from './koder-control/control';
+ 
+ // Re-export WarmPool so Wrangler can wire up its Durable Object binding.
+ export { WarmPool } from '@cloudflare/sandbox/bridge';
+ 
+-export default bridge({
++export default withKoderControl(bridge({
+   async fetch(_request: Request, _env: Env, _ctx: ExecutionContext): Promise<Response> {
+     // Application-specific fetch handling (runs after bridge routes).
+     // Return custom responses here, or remove this handler to let the
+@@ -26,4 +27,4 @@
+   async scheduled(_controller: ScheduledController, _env: Env, _ctx: ExecutionContext): Promise<void> {
+     // Application-specific scheduled logic (runs after pool priming).
+   }
+-});
++}));
+--- a/bridge/worker/wrangler.jsonc
++++ b/bridge/worker/wrangler.jsonc
+@@ -3,7 +3,9 @@
+   "name": "cloudflare-sandbox-bridge",
+   "main": "src/index.ts",
+   "compatibility_date": "2025-05-06",
+-  "compatibility_flags": ["nodejs_compat"],
++  "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
++  "version_metadata": { "binding": "VERSION" },
++  "rules": [{ "type": "Text", "globs": ["**/koder-control/*.py", "**/process_domain.py"], "fallthrough": true }],
+   "observability": {
+     "enabled": true,
+     // Enable distributed tracing so the bridge's custom spans
+@@ -68,6 +70,8 @@
+   // The Python client must send this value as: Authorization: Bearer <token>
+   // Declared here so wrangler generates the Env type; override in .dev.vars for local dev.
+   "vars": {
++    "KODER_RESOURCE_CPU": "4",
++    "KODER_RESOURCE_MEMORY_MIB": "8192",
+     "SANDBOX_TRANSPORT": "rpc",
+     // Target number of pre-warmed containers (0 = disabled, no surprise bills).
+     "WARM_POOL_TARGET": "0",

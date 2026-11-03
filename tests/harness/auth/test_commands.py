@@ -40,16 +40,9 @@ async def test_github_copilot_status_handles_non_numeric_expiry(monkeypatch, tmp
     access_token.write_text("token", encoding="utf-8")
     api_key.write_text('{"expires_at": "not-a-number"}', encoding="utf-8")
 
-    class FakeAuthenticator:
-        def __init__(self):
-            self.token_dir = str(token_dir)
-            self.access_token_file = str(access_token)
-            self.api_key_file = str(api_key)
-
-    monkeypatch.setattr(
-        "litellm.llms.github_copilot.authenticator.Authenticator",
-        FakeAuthenticator,
-    )
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(token_dir))
+    monkeypatch.setenv("GITHUB_COPILOT_ACCESS_TOKEN_FILE", "access-token")
+    monkeypatch.setenv("GITHUB_COPILOT_API_KEY_FILE", "api-key.json")
 
     await commands._print_github_copilot_status()
 

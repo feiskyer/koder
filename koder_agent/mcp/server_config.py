@@ -2,9 +2,11 @@
 
 import json
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+
+from .file_adapters import validate_adapter_id
 
 
 class MCPServerType(str, Enum):
@@ -23,11 +25,66 @@ class MCPServerScope(str, Enum):
     USER = "user"
 
 
+class MCPWorkspaceLaunch(BaseModel):
+    """Target-environment launch declaration; no host environment interpolation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    command: str = Field(min_length=1, max_length=4096)
+    args: List[str] = Field(default_factory=list, max_length=256)
+    cwd: str | None = Field(default=None, min_length=1, max_length=4096)
+    env: Dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_values(self):
+        values = [self.command, *(self.args or []), *(self.env.keys()), *(self.env.values())]
+        if self.cwd is not None:
+            values.append(self.cwd)
+        if any("\0" in value or len(value) > 16384 for value in values) or len(self.env) > 256:
+            raise ValueError("workspace MCP launch values exceed their bounds or contain NUL")
+        if any(not key or "=" in key for key in self.env):
+            raise ValueError("workspace MCP environment contains an invalid name")
+        return self
+
+
+class MCPExecution(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    location: Literal["host", "workspace"]
+    package: str | None = Field(default=None, min_length=1, max_length=256)
+    required: StrictBool = False
+    launch: MCPWorkspaceLaunch | None = None
+    file_adapters: tuple[str, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda value: not value
+    )
+
+    @field_validator("file_adapters")
+    @classmethod
+    def validate_file_adapters(cls, values):
+        for value in values:
+            validate_adapter_id(value)
+        if len(set(values)) != len(values):
+            raise ValueError("MCP file adapter IDs must be unique")
+        return values
+
+    @model_validator(mode="after")
+    def validate_location(self):
+        if self.location == "workspace":
+            if self.file_adapters:
+                raise ValueError("MCP file adapters require host execution")
+            if self.package is None or self.launch is None:
+                raise ValueError("workspace MCP requires its package and launch declaration")
+        elif self.package is not None or self.launch is not None:
+            raise ValueError("host MCP cannot declare a workspace package or launch")
+        return self
+
+
 class MCPServerConfig(BaseModel):
     """Configuration for an MCP server."""
 
     name: str = Field(..., description="Unique name for the server")
     transport_type: MCPServerType = Field(..., description="Transport type (stdio, sse, http)")
+    execution: MCPExecution | None = Field(
+        default=None, description="Explicit MCP execution location"
+    )
 
     # For stdio servers
     command: Optional[str] = Field(None, description="Command to run for stdio servers")
@@ -106,10 +163,32 @@ class MCPServerConfig(BaseModel):
         if (
             hasattr(info, "data")
             and info.data.get("transport_type") == MCPServerType.STDIO
+            and getattr(info.data.get("execution"), "location", None) != "workspace"
             and not v
         ):
             raise ValueError("stdio servers must have a command")
         return v
+
+    @model_validator(mode="after")
+    def validate_execution(self):
+        if self.execution is not None and self.execution.location == "workspace":
+            if self.transport_type != MCPServerType.STDIO:
+                raise ValueError("workspace execution currently requires stdio transport")
+            if any(
+                (
+                    self.command,
+                    self.args,
+                    self.env_vars,
+                    self.url,
+                    self.headers,
+                    self.headers_helper,
+                    self.oauth,
+                )
+            ):
+                raise ValueError(
+                    "workspace MCP launch cannot be mixed with host command, environment, or HTTP fields"
+                )
+        return self
 
     @field_validator("url")
     @classmethod
@@ -136,6 +215,9 @@ class MCPServerConfig(BaseModel):
             "cache_tools_list": int(self.cache_tools_list),
             "allowed_tools": json.dumps(self.allowed_tools) if self.allowed_tools else None,
             "blocked_tools": json.dumps(self.blocked_tools) if self.blocked_tools else None,
+            "execution": self.execution.model_dump_json(exclude_none=True)
+            if self.execution
+            else None,
         }
 
     @classmethod
@@ -154,6 +236,7 @@ class MCPServerConfig(BaseModel):
         return cls(
             name=data["name"],
             transport_type=MCPServerType(data["transport_type"]),
+            execution=json.loads(data["execution"]) if data.get("execution") else None,
             command=data["command"],
             args=args,
             env_vars=env_vars,
@@ -172,6 +255,7 @@ class MCPAddRequest(BaseModel):
 
     name: str
     transport_type: MCPServerType = MCPServerType.STDIO
+    execution: MCPExecution | None = None
     command: Optional[str] = None
     args: List[str] = Field(default_factory=list)
     env_vars: Dict[str, str] = Field(default_factory=dict)
@@ -188,6 +272,7 @@ class MCPAddRequest(BaseModel):
         return MCPServerConfig(
             name=self.name,
             transport_type=self.transport_type,
+            execution=self.execution,
             command=self.command,
             args=self.args,
             env_vars=self.env_vars,

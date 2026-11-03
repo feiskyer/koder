@@ -12,7 +12,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Coroutine
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
@@ -189,8 +189,13 @@ def _redacted_model_config_snapshot(agent_definition: AgentDefinition) -> dict[s
 
 def agent_definition_provenance(agent_definition: AgentDefinition) -> dict[str, Any]:
     """Return stable, non-secret evidence identifying an agent definition."""
+    fields = asdict(agent_definition)
+    # An unset newly-added field does not change an existing definition's identity.
+    for field in ("sandbox", "handoffs", "agent_tools"):
+        if fields.get(field) is None:
+            fields.pop(field, None)
     serialized = json.dumps(
-        asdict(agent_definition),
+        fields,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -281,6 +286,33 @@ def resolve_agent_record_execution_cwd(record: AgentRecord) -> Path:
     if not resolved.is_dir():
         raise ValueError("background agent worktree directory is not a directory")
     return resolved
+
+
+def resolve_agent_record_settings_origin(record: AgentRecord) -> Path:
+    raw = record.settings_origin
+    if raw is None:
+        return resolve_agent_record_origin(record)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("background agent configuration source is invalid")
+    path = Path(raw).expanduser()
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError("background agent configuration source is unavailable")
+    return path.resolve()
+
+
+def _has_persisted_sandbox(cwd, session_id) -> bool:
+    if session_id is None:
+        return False
+    from koder_agent.harness.sandbox.profile import native_graph_directory, remembered_workspace
+
+    try:
+        if (native_graph_directory(Path(cwd), session_id) / "source.json").is_file():
+            return True
+        return remembered_workspace(Path(cwd), session_id) is not None
+    except Exception:
+        # An unreadable recovery reference must not cause its host cwd to be deleted.
+        logger.warning("Retaining worktree with unreadable sandbox recovery reference")
+        return True
 
 
 async def _cleanup_agent_mcp_servers(
@@ -377,6 +409,8 @@ async def _execute_agent_run(
     direct_display: bool = False,
     seed_layout: PromptLayout | None = None,
     fork_prefix: ForkPrefix | None = None,
+    skill_request=None,
+    settings_origin=None,
 ) -> str:
     """Run one child agent turn in its own session.
 
@@ -399,6 +433,9 @@ async def _execute_agent_run(
     agent = None
     shared: ForkPrefix | None = None
     session = None
+    sandbox = None
+    composition = None
+    workflow = None
     perm_token = None
     todo_token = None
     if display_identity is not None:
@@ -416,12 +453,55 @@ async def _execute_agent_run(
     display_status = "failed"
     display_detail = None
     primary_error: BaseException | None = None
+    from koder_agent.harness.sandbox_settings import (
+        inherited_settings_origin,
+        reset_sandbox_settings_context,
+        set_sandbox_settings_context,
+    )
+
     directory_token = set_execution_cwd(cwd)
+    sandbox_settings_token = None
     try:
-        if fork_prefix is not None:
+        settings_origin = settings_origin or inherited_settings_origin(get_execution_cwd())
+        sandbox_settings_token = set_sandbox_settings_context(
+            get_execution_cwd(), settings_origin=settings_origin, overrides=agent_definition.sandbox
+        )
+        from koder_agent.harness.sandbox.run_state import CONTINUE_SANDBOX_RUN, PausedSandboxRun
+        from koder_agent.harness.sandbox_settings import (
+            agent_sandbox_options,
+            create_sandbox_for_agent,
+        )
+
+        def ensure_session():
+            nonlocal session
+            if session is None:
+                session = EnhancedSQLiteSession(session_id=session_id)
+            return session
+
+        sandbox = await create_sandbox_for_agent(
+            origin=get_execution_cwd(),
+            history=session,
+            tools=[tool for tool in tools if tool.name not in SPAWNING_TOOLS],
+            history_factory=ensure_session,
+            **agent_sandbox_options(
+                agent_definition, origin=get_execution_cwd(), settings_origin=settings_origin
+            ),
+        )
+        if fork_prefix is not None and sandbox is None:
             agent = await _shared_prefix_agent(fork_prefix, agent_definition, tools)
             shared = fork_prefix if agent is not None else None
         if agent is None:
+            if sandbox is not None and (agent_definition.handoffs or agent_definition.agent_tools):
+                from .native_graph import prepare_root_authority
+
+                await run_sync_owned(
+                    prepare_root_authority,
+                    definition=agent_definition,
+                    sandbox=sandbox,
+                    origin=get_execution_cwd(),
+                    settings_origin=settings_origin,
+                    history=ensure_session(),
+                )
             agent = await create_dev_agent(
                 # Subagents cannot spawn other subagents
                 [tool for tool in tools if tool.name not in SPAWNING_TOOLS],
@@ -432,8 +512,16 @@ async def _execute_agent_run(
                 model_override=resolve_agent_model(agent_definition),
                 extra_mcp_server_configs=resolve_agent_mcp_server_configs(agent_definition),
                 tool_filter=partial(filter_tools_for_agent_definition, agent_definition),
+                **({"sandbox": sandbox} if sandbox is not None else {}),
             )
-        session = EnhancedSQLiteSession(session_id=session_id)
+        session = ensure_session()
+        if sandbox is not None:
+            await EnhancedSQLiteSession.record_session_cwd(
+                session_id, str(get_execution_cwd()), db_path=session.db_path
+            )
+            await EnhancedSQLiteSession.record_session_agent(
+                session_id, agent_definition.agent_type, db_path=session.db_path
+            )
         # The child session owns its requests' prompt-cache context (design
         # 4.5, D2): its own session key, and no parent layout. A fork sharing
         # its parent's prefix keeps the inherited key and the layout it copied,
@@ -478,6 +566,26 @@ async def _execute_agent_run(
         todo_token = set_todo_context(todo_store)
         perm_ctx = get_tool_permission_context()
         effective_service = perm_ctx.permission_service if perm_ctx else None
+        workflow = sandbox
+        if agent_definition.handoffs or agent_definition.agent_tools:
+            from .native_graph import create_native_graph
+
+            composition = await create_native_graph(
+                definition=agent_definition,
+                root_agent=agent,
+                root_sandbox=sandbox,
+                origin=get_execution_cwd(),
+                settings_origin=settings_origin,
+                history=session,
+            )
+            workflow = composition
+            agent = composition.active_agent
+            await EnhancedSQLiteSession.record_session_cwd(
+                session_id, str(get_execution_cwd()), db_path=session.db_path
+            )
+            await EnhancedSQLiteSession.record_session_agent(
+                session_id, agent_definition.agent_type, db_path=session.db_path
+            )
         if prompt_cache is not None and shared is not None:
             prompt_cache = replace(prompt_cache, layout=await confirmed_layout(session))
             if seeded:
@@ -496,20 +604,72 @@ async def _execute_agent_run(
                 wrapped_hooks=display_hooks,
                 permission_service=effective_service,
             )
+            if composition is not None:
+                from koder_agent.agentic.approval_hooks import ApprovalHooks
+
+                lifecycle_hooks = ApprovalHooks(display_hooks, permission_service=effective_service)
             with skill_run_scope(lifecycle_hooks) as run_hooks:
-                result = await Runner.run(
-                    agent,
-                    run_input,
-                    session=session,
-                    run_config=RunConfig(),
-                    hooks=run_hooks,
-                    max_turns=agent_definition.max_turns or get_max_turns(),
+                if composition is not None:
+                    run_hooks = composition.runner_hooks(run_hooks)
+                if skill_request is not None:
+                    if sandbox is None:
+                        raise ValueError(
+                            "a forked sandbox skill requires sandbox settings in the child workspace"
+                        )
+                    requested_skill, skill_args = skill_request
+                    localized = await sandbox.prepare_skill(requested_skill)
+                    from koder_agent.tools.skill_context import add_skill_restrictions
+
+                    add_skill_restrictions(localized)
+                    run_input = await sandbox.skills.render_prompt(
+                        localized, skill_args, session_id=session_id
+                    )
+                if workflow is not None and workflow.pending_run is not None:
+                    if prompt != CONTINUE_SANDBOX_RUN or not workflow.pending_run.ready:
+                        display_status = "awaiting_approval"
+                        return PausedSandboxRun(
+                            f"Sandbox child paused; resume with /resume {session_id}\n"
+                            + workflow.pending_run.summary(),
+                            session_id=session_id,
+                            resumable=workflow.pending_run.resumable,
+                            consumed_input=False,
+                        )
+                    run_input = await workflow.resume_input(agent)
+                from koder_agent.harness.sandbox.control import workspace_authority_scope
+
+                with (
+                    composition.invocation()
+                    if composition is not None
+                    else workspace_authority_scope(sandbox)
+                ):
+                    result = await Runner.run(
+                        agent,
+                        run_input,
+                        session=session,
+                        run_config=await workflow.run_config(advance=prompt != CONTINUE_SANDBOX_RUN)
+                        if workflow is not None
+                        else RunConfig(),
+                        hooks=run_hooks,
+                        max_turns=agent_definition.max_turns or get_max_turns(),
+                    )
+                notice = (
+                    await workflow.capture_result(result, agent=agent)
+                    if workflow is not None
+                    else None
                 )
+        if notice:
+            display_status = "awaiting_approval"
+            return PausedSandboxRun(
+                f"Sandbox child paused; resume with /resume {session_id}\n" + notice,
+                session_id=session_id,
+            )
         display_status = "completed"
     except BaseException as exc:
         primary_error = exc
         display_status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
         display_detail = str(exc)
+        if workflow is not None:
+            await workflow.capture_failure(exc)
         raise
     finally:
         try:
@@ -524,8 +684,14 @@ async def _execute_agent_run(
                         propagate_cancellation=primary_error is None,
                     )
             finally:
-                if session is not None:
-                    await run_sync_owned(session.close)
+                try:
+                    if composition is not None:
+                        await composition.aclose()
+                    elif sandbox is not None:
+                        await sandbox.aclose()
+                finally:
+                    if session is not None:
+                        await run_sync_owned(session.close)
         except BaseException as exc:
             if primary_error is None:
                 display_status = (
@@ -541,11 +707,75 @@ async def _execute_agent_run(
         finally:
             # The child's snapshots and prefix baselines end with its run.
             forget_prompt_cache_owner(session_id)
+            if sandbox_settings_token is not None:
+                reset_sandbox_settings_context(sandbox_settings_token)
             reset_execution_cwd(directory_token)
             finish_display = getattr(display_hooks, "finish", None)
             if callable(finish_display):
                 finish_display(display_status, display_detail)
     return str(result.final_output)
+
+
+class ForegroundAgentSession:
+    """A foreground scheduler borrowing one managed agent's execution lease."""
+
+    def __init__(self, service, record):
+        self.service = service
+        self.agent_id = record.id
+        self.execution_id = record.execution_id
+        self.plan = PlanModeService()
+        if record.permission_mode == "plan":
+            self.plan.enter_plan_mode(permission_mode="plan")
+
+    @contextmanager
+    def scope(self):
+        from koder_agent.tools.plan_mode import _get_plan_service
+
+        if self.plan.is_plan_mode() and not _get_plan_service().is_plan_mode():
+            with plan_service_scope(self.plan):
+                yield
+        else:
+            yield
+
+    def start_turn(self):
+        self.service._ensure_open()
+        with self.service._record_transaction(self.agent_id) as record:
+            if (
+                record.runtime_owner != self.service._runtime_id
+                or record.execution_id != self.execution_id
+            ):
+                raise RuntimeError("Managed foreground session ownership changed")
+            updated = replace(record, state="in_progress", error=None, updated_at=_utc_now_iso())
+            self.service._save_record(updated)
+            self.service._agents[self.agent_id] = updated
+
+    def finish_turn(self, output, *, paused=False, error=False, cancelled=False):
+        state = (
+            "cancelled"
+            if cancelled
+            else "failed"
+            if error
+            else "awaiting_approval"
+            if paused
+            else "completed"
+        )
+        output = (
+            output
+            or {
+                "cancelled": "Cancelled",
+                "failed": "Agent turn failed",
+                "awaiting_approval": "Waiting for approval",
+                "completed": "Task completed",
+            }[state]
+        )
+        return self.service._finish_record(
+            self.agent_id,
+            state,
+            output,
+            error=output if error else None,
+            expected_execution=self.execution_id,
+            persist_output=True,
+        )
 
 
 class AgentService:
@@ -557,6 +787,7 @@ class AgentService:
         output_root: Path | None = None,
         permission_service: Any = None,
         retain_completed_tasks: bool = True,
+        sandbox_runtime=None,
     ):
         self._agents: dict[str, AgentRecord] = {}
         self._mailboxes: dict[str, list[AgentMessage]] = {}
@@ -572,7 +803,10 @@ class AgentService:
         self.team_tool_runtime = None
         self._retain_completed_tasks = retain_completed_tasks
         self._run_claims: dict[str, FileLock] = {}
+        self._foreground_sessions: dict[str, ForegroundAgentSession] = {}
         self._runtime_id = uuid.uuid4().hex
+        self._sandbox_runtime = sandbox_runtime
+        self._owns_sandbox_runtime = sandbox_runtime is None
         self._owned_temp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._permission_service = permission_service
         self.output_root = (
@@ -591,6 +825,8 @@ class AgentService:
         return service
 
     def close(self) -> None:
+        if self._foreground_sessions:
+            raise RuntimeError("Close foreground agent sessions before their agent service")
         if any(not task.done() for task in (*self._tasks.values(), *self._sync_tasks)):
             raise RuntimeError("Active agent work requires await service.aclose()")
         if self.team_tool_runtime is not None:
@@ -626,8 +862,19 @@ class AgentService:
             self.team_tool_runtime = TeamToolRuntime(self)
         return self.team_tool_runtime
 
+    @property
+    def sandbox_runtime(self):
+        self._ensure_open()
+        if self._sandbox_runtime is None:
+            from koder_agent.harness.sandbox.control import SandboxControlRuntime
+
+            self._sandbox_runtime = SandboxControlRuntime()
+        return self._sandbox_runtime
+
     async def aclose(self) -> None:
         """Stop admission, cancel and join only this service's owned work."""
+        if self._foreground_sessions:
+            raise RuntimeError("Close foreground agent sessions before their agent service")
         current = asyncio.current_task()
         if current in self._tasks.values() or current in self._sync_tasks:
             raise RuntimeError("An owned agent run cannot close its own service")
@@ -650,6 +897,11 @@ class AgentService:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self._sync_tasks.clear()
+        if self._owns_sandbox_runtime and self._sandbox_runtime is not None:
+            try:
+                await self._sandbox_runtime.aclose()
+            except BaseException as exc:
+                errors.append(exc)
         try:
             self.close()
         except BaseException as exc:
@@ -687,7 +939,7 @@ class AgentService:
         task.add_done_callback(settled)
 
     @contextmanager
-    def _reserve_run(self, agent_id: str):
+    def _reserve_run(self, agent_id: str, *, settle_failure: bool = True):
         self._record_path(agent_id)  # Validate before constructing a lock path.
         claim = FileLock(str(self.output_root / f".{agent_id}.run.lock"), mode=0o600)
         try:
@@ -699,26 +951,13 @@ class AgentService:
         previous = self._agents.get(agent_id)
         previous_execution = previous.execution_id if previous is not None else None
         try:
-            yield
+            yield previous_task, previous_execution
         except BaseException as exc:
-            record = self._agents.get(agent_id)
-            if (
-                self._tasks.get(agent_id) is previous_task
-                and record is not None
-                and record.execution_id != previous_execution
-                and record.runtime_owner == self._runtime_id
-                and record.state == "in_progress"
-            ):
+            record = self._aborted_setup_record(agent_id, previous_task, previous_execution)
+            if settle_failure and record is not None:
                 try:
                     removed = self._cleanup_clean_worktree(record)
-                    self._finish_record(
-                        agent_id,
-                        "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
-                        "Agent setup did not complete",
-                        error=f"Agent setup failed ({type(exc).__name__})",
-                        expected_execution=record.execution_id,
-                        worktree_path=None if removed else record.worktree_path,
-                    )
+                    self._finish_aborted_setup(record, exc, removed)
                 except Exception:
                     logger.debug("Failed to record aborted agent setup", exc_info=True)
             raise
@@ -728,6 +967,47 @@ class AgentService:
                 if self._run_claims.get(agent_id) is claim:
                     self._run_claims.pop(agent_id, None)
                 claim.release()
+
+    def _aborted_setup_record(self, agent_id, previous_task, previous_execution):
+        record = self._agents.get(agent_id)
+        if (
+            self._tasks.get(agent_id) is previous_task
+            and record is not None
+            and record.execution_id != previous_execution
+            and record.runtime_owner == self._runtime_id
+            and record.state == "in_progress"
+        ):
+            return record
+        return None
+
+    def _finish_aborted_setup(self, record, error, removed):
+        self._finish_record(
+            record.id,
+            "cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
+            "Agent setup did not complete",
+            error=f"Agent setup failed ({type(error).__name__})",
+            expected_execution=record.execution_id,
+            worktree_path=None if removed else record.worktree_path,
+        )
+
+    @asynccontextmanager
+    async def _reserve_run_async(self, agent_id):
+        with self._reserve_run(agent_id, settle_failure=False) as previous:
+            try:
+                yield
+            except BaseException as error:
+                record = self._aborted_setup_record(agent_id, *previous)
+                if record is not None:
+                    try:
+
+                        async def settle(error=error, record=record):
+                            removed = await self._cleanup_clean_worktree_async(record)
+                            self._finish_aborted_setup(record, error, removed)
+
+                        await await_owned_task(asyncio.create_task(settle()))
+                    except Exception:
+                        logger.debug("Failed to record aborted agent setup", exc_info=True)
+                raise
 
     @contextmanager
     def _record_transaction(self, agent_id: str):
@@ -750,6 +1030,7 @@ class AgentService:
         *,
         error=None,
         expected_execution: str | None = None,
+        persist_output: bool = False,
         **fields,
     ):
         with self._record_transaction(agent_id) as current:
@@ -757,6 +1038,10 @@ class AgentService:
                 raise RuntimeError("Agent ownership changed before completion")
             if expected_execution is not None and current.execution_id != expected_execution:
                 raise RuntimeError("Agent execution changed before completion")
+            if persist_output:
+                output_path = self._output_path(current)
+                if output_path is not None:
+                    write_text_atomic(output_path, output)
             timestamp = _utc_now_iso()
             if state == "completed" and current.pending_messages:
                 state = "delayed"
@@ -767,6 +1052,61 @@ class AgentService:
             self._save_record(updated)
             self._agents[agent_id] = updated
             return updated
+
+    def foreground_session(self, session_id, *, agent_definition, cwd, settings_origin=None):
+        """Return a lease context for a managed session, or None for ordinary sessions."""
+        self._ensure_open()
+        record = next(
+            (item for item in self._agents.values() if item.session_id == session_id), None
+        )
+        if (
+            record is None
+            and isinstance(session_id, str)
+            and session_id.startswith("subagent-agent-")
+        ):
+            candidate = session_id.removeprefix("subagent-")
+            try:
+                record = self._read_record(self._record_path(candidate))
+            except ValueError:
+                record = None
+        if record is None:
+            return None
+        return self._foreground_session(
+            record.id, session_id, agent_definition, Path(cwd), settings_origin
+        )
+
+    @contextmanager
+    def _foreground_session(self, agent_id, session_id, definition, cwd, settings_origin):
+        with self._reserve_run(agent_id):
+            with self._record_transaction(agent_id) as record:
+                if record.session_id != session_id:
+                    raise ValueError("Managed foreground session identity does not match")
+                if definition is None or not agent_definition_matches_record(record, definition):
+                    raise ValueError(
+                        "Managed foreground agent definition provenance does not match"
+                    )
+                if cwd.resolve() != resolve_agent_record_execution_cwd(record):
+                    raise ValueError("Managed foreground cwd does not match persisted origin")
+                source = Path(settings_origin or cwd).resolve()
+                if source != resolve_agent_record_settings_origin(record):
+                    raise ValueError("Managed foreground configuration source does not match")
+                claimed = replace(
+                    record,
+                    runtime_owner=self._runtime_id,
+                    execution_id=uuid.uuid4().hex,
+                    updated_at=_utc_now_iso(),
+                    pending_messages=(*record.inflight_messages, *record.pending_messages),
+                    inflight_messages=(),
+                )
+                self._save_record(claimed)
+                self._agents[agent_id] = claimed
+            owner = ForegroundAgentSession(self, claimed)
+            self._foreground_sessions[agent_id] = owner
+            self._owned_agents.add(agent_id)
+            try:
+                yield owner
+            finally:
+                self._foreground_sessions.pop(agent_id, None)
 
     def spawn(self, profile: str) -> str:
         self._ensure_open()
@@ -874,7 +1214,7 @@ class AgentService:
     ) -> AgentRecord:
         self._ensure_open()
         agent_id = f"agent-{uuid.uuid4().hex}"
-        with self._reserve_run(agent_id):
+        async with self._reserve_run_async(agent_id):
             if self._record_path(agent_id).exists():
                 raise RuntimeError("Generated agent ID already exists")
             return await self._launch_background_reserved(
@@ -917,10 +1257,13 @@ class AgentService:
         if not origin_cwd.is_dir():
             raise ValueError("background agent cwd must be a directory")
         effective_cwd = str(origin_cwd)
+        from koder_agent.harness.sandbox_settings import inherited_settings_origin
+
+        settings_origin = inherited_settings_origin(origin_cwd)
         if agent_definition.isolation == "worktree" and cwd is not None:
             cwd_path = origin_cwd
             service = WorktreeService(worktrees_dir(cwd_path), repo_root=cwd_path)
-            created = service.create(f"agent/{agent_id}")
+            created = await service.create_async(f"agent/{agent_id}")
             worktree_path = str(created.path)
             worktree_branch = created.branch
             effective_cwd = worktree_path
@@ -938,6 +1281,7 @@ class AgentService:
             state="in_progress",
             model_config=_redacted_model_config_snapshot(agent_definition),
             origin_cwd=str(origin_cwd),
+            settings_origin=str(settings_origin),
             definition_provenance=agent_definition_provenance(agent_definition),
         )
         record = self._with_summary(
@@ -977,6 +1321,7 @@ class AgentService:
         display_label: str | None = None,
         seed_layout: PromptLayout | None = None,
         fork_prefix: ForkPrefix | None = None,
+        skill_request=None,
     ) -> str:
         self._ensure_open()
         with agent_session_scope(None):
@@ -990,6 +1335,7 @@ class AgentService:
                     permission_mode=permission_mode,
                     display_label=display_label,
                     fork_prefix=fork_prefix,
+                    skill_request=skill_request,
                 )
             )
         self._sync_tasks.add(task)
@@ -1016,14 +1362,22 @@ class AgentService:
         display_label: str | None,
         seed_layout: PromptLayout | None = None,
         fork_prefix: ForkPrefix | None = None,
+        skill_request=None,
     ) -> str:
         effective_cwd = str(cwd) if cwd is not None else None
+        from koder_agent.harness.sandbox_settings import inherited_settings_origin
+
+        settings_origin = inherited_settings_origin(cwd or get_execution_cwd())
         worktree_service: WorktreeService | None = None
         worktree_created = None
+        session_id = None
+        paused = False
         if agent_definition.isolation == "worktree" and cwd is not None:
             cwd_path = Path(cwd).resolve()
             worktree_service = WorktreeService(worktrees_dir(cwd_path), repo_root=cwd_path)
-            worktree_created = worktree_service.create(f"sync-agent/{uuid.uuid4().hex[:8]}")
+            worktree_created = await worktree_service.create_async(
+                f"sync-agent/{uuid.uuid4().hex[:8]}"
+            )
             effective_cwd = str(worktree_created.path)
         try:
             scoped_service = PlanModeService()
@@ -1043,7 +1397,7 @@ class AgentService:
                     session_id,
                     display_label,
                 )
-                return await _execute_agent_run(
+                result = await _execute_agent_run(
                     agent_definition=agent_definition,
                     prompt=prompt,
                     session_id=session_id,
@@ -1054,6 +1408,8 @@ class AgentService:
                     direct_display=display_identity is None,
                     seed_layout=seed_layout,
                     fork_prefix=fork_prefix,
+                    **({"skill_request": skill_request} if skill_request is not None else {}),
+                    settings_origin=str(settings_origin),
                     todo_store=TodoStore(
                         TodoRuntimeIdentity(
                             session_id=session_id,
@@ -1062,11 +1418,20 @@ class AgentService:
                         )
                     ),
                 )
+                from koder_agent.harness.sandbox.run_state import PausedSandboxRun
+
+                paused = isinstance(result, PausedSandboxRun)
+                return result
         finally:
             # Dirty worktrees are kept so the user can inspect or merge them.
-            if worktree_service is not None and worktree_created is not None:
+            if (
+                worktree_service is not None
+                and worktree_created is not None
+                and not paused
+                and not _has_persisted_sandbox(worktree_created.path, session_id)
+            ):
                 try:
-                    worktree_service.remove_if_clean(
+                    await worktree_service.remove_if_clean_async(
                         worktree_created.path, branch=worktree_created.branch
                     )
                 except Exception:
@@ -1087,7 +1452,7 @@ class AgentService:
         self._ensure_open()
         if agent_id in self._tasks and not self._tasks[agent_id].done():
             raise RuntimeError(f"Agent is still running: {agent_id}")
-        with self._reserve_run(agent_id):
+        async with self._reserve_run_async(agent_id):
             return await self._resume_background_reserved(
                 agent_id=agent_id,
                 agent_definition=agent_definition,
@@ -1125,7 +1490,7 @@ class AgentService:
             # recreate isolation rather than execute in the parent repository.
             origin = resolve_agent_record_origin(record)
             service = WorktreeService(worktrees_dir(origin), repo_root=origin)
-            created = service.create(f"agent/{agent_id}-{uuid.uuid4().hex[:8]}")
+            created = await service.create_async(f"agent/{agent_id}-{uuid.uuid4().hex[:8]}")
             execution_cwd = created.path
             worktree_path = str(created.path)
             worktree_branch = created.branch
@@ -1176,6 +1541,8 @@ class AgentService:
         return self.get(agent_id)
 
     async def cancel_background(self, agent_id: str) -> AgentRecord:
+        if agent_id in self._foreground_sessions:
+            raise RuntimeError("Agent is controlled by a foreground session; cancel its turn there")
         task = self._tasks.get(agent_id)
         if task is None or task.done():
             with self._record_transaction(agent_id) as record:
@@ -1207,9 +1574,33 @@ class AgentService:
         worktrees are kept so the user can inspect or merge the agent's work.
         Returns True when the worktree was removed.
         """
-        if not record.worktree_path:
+        target = self._worktree_cleanup_target(record)
+        if target is None:
             return False
+        service, path = target
+        try:
+            return service.remove_if_clean(path, branch=record.worktree_branch)
+        except Exception:
+            logger.debug("Worktree cleanup failed for %s", record.worktree_path, exc_info=True)
+            return False
+
+    async def _cleanup_clean_worktree_async(self, record: AgentRecord) -> bool:
+        target = self._worktree_cleanup_target(record)
+        if target is None:
+            return False
+        service, path = target
+        try:
+            return await service.remove_if_clean_async(path, branch=record.worktree_branch)
+        except Exception:
+            logger.debug("Worktree cleanup failed for %s", record.worktree_path, exc_info=True)
+            return False
+
+    def _worktree_cleanup_target(self, record: AgentRecord):
+        if not record.worktree_path:
+            return None
         path = Path(record.worktree_path)
+        if _has_persisted_sandbox(path, record.session_id):
+            return None
         repo_root = None
         # The worktree lives under <repo>/.koder/worktrees/<slug>; walk up to
         # find the owning repository root.
@@ -1217,12 +1608,7 @@ class AgentService:
             if (parent / ".git").exists():
                 repo_root = parent
                 break
-        try:
-            service = WorktreeService(path.parent, repo_root=repo_root)
-            return service.remove_if_clean(path, branch=record.worktree_branch)
-        except Exception:
-            logger.debug("Worktree cleanup failed for %s", record.worktree_path, exc_info=True)
-            return False
+        return WorktreeService(path.parent, repo_root=repo_root), path
 
     async def _run_background(
         self,
@@ -1241,6 +1627,7 @@ class AgentService:
     ) -> None:
         record = self.get(agent_id)
         output_path = Path(record.output_path) if record.output_path else None
+        worktree_removed = False
         try:
             scoped_service = PlanModeService()
             effective_permission_mode = (
@@ -1270,6 +1657,10 @@ class AgentService:
                         "permission_service": self._permission_service,
                         "todo_store": todo_store,
                     }
+                    if executor is None:
+                        execute_kwargs["settings_origin"] = str(
+                            resolve_agent_record_settings_origin(record)
+                        )
                     if team_context is not None:
                         execute_kwargs["team_context"] = team_context
                     if seed_layout is not None and initial_prompt is not None:
@@ -1290,6 +1681,27 @@ class AgentService:
                         _BACKGROUND_REQUESTER.reset(requester_token)
                         reset_todo_context(todo_token)
                     outputs.append(result)
+                    from koder_agent.harness.sandbox.run_state import PausedSandboxRun
+
+                    if isinstance(result, PausedSandboxRun):
+                        if result.consumed_input:
+                            self._acknowledge_messages(agent_id, record.execution_id)
+                        output = "\n\n".join(outputs)
+                        if output_path is not None:
+                            write_text_atomic(output_path, output)
+                        self._record_team_run_history(
+                            team_context=team_context,
+                            prompt=next_prompt,
+                            output=result,
+                            state="awaiting_approval",
+                        )
+                        self._finish_record(
+                            agent_id,
+                            "awaiting_approval",
+                            output,
+                            expected_execution=record.execution_id,
+                        )
+                        return
                     self._acknowledge_messages(agent_id, record.execution_id)
                     self._record_team_run_history(
                         team_context=team_context,
@@ -1301,7 +1713,12 @@ class AgentService:
             result = "\n\n".join(outputs)
             if output_path is not None:
                 write_text_atomic(output_path, result)
-            worktree_removed = self._cleanup_clean_worktree(record)
+
+            async def cleanup_worktree():
+                nonlocal worktree_removed
+                worktree_removed = await self._cleanup_clean_worktree_async(record)
+
+            await await_owned_task(asyncio.create_task(cleanup_worktree()))
             self._finish_record(
                 agent_id,
                 "completed",
@@ -1319,7 +1736,11 @@ class AgentService:
                 state="cancelled",
             )
             self._finish_record(
-                agent_id, "cancelled", "Cancelled", expected_execution=record.execution_id
+                agent_id,
+                "cancelled",
+                "Cancelled",
+                expected_execution=record.execution_id,
+                worktree_path=None if worktree_removed else record.worktree_path,
             )
             raise
         except Exception as exc:  # pragma: no cover - defensive runtime path

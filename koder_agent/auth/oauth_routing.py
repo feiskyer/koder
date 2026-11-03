@@ -124,11 +124,12 @@ _WIRE_HANDLERS = {
 
 
 class _PublicModelStream:
-    def __init__(self, stream, public_model: str):
+    def __init__(self, stream, public_model: str, *, legacy_use=None):
         self._stream = stream
         self._iterator = stream.__aiter__()
         self._public_model = public_model
         self._closed = False
+        self._legacy_use = legacy_use
 
     def __getattr__(self, name):
         return getattr(self._stream, name)
@@ -140,17 +141,23 @@ class _PublicModelStream:
         if self._closed:
             raise StopAsyncIteration
         try:
-            chunk = await self._iterator.__anext__()
+            if self._legacy_use is None:
+                chunk = await self._iterator.__anext__()
+            else:
+                chunk = await self._legacy_use.run(self._iterator.__anext__)
         except BaseException:
             await self.aclose()
             raise
         return _public_model_result(chunk, self._public_model)
 
     async def aclose(self):
-        if self._closed:
+        if self._closed and self._legacy_use is None:
             return
         self._closed = True
-        await _close_stream(self._stream)
+        if self._legacy_use is None:
+            await _close_stream(self._stream)
+        else:
+            await self._legacy_use.aclose()
 
 
 async def acompletion(*, model: str, messages: list, **kwargs):
@@ -193,11 +200,25 @@ async def acompletion(*, model: str, messages: list, **kwargs):
     from .providers import _register_handler_mapping
 
     _register_handler_mapping(_WIRE_HANDLERS, ownership_attribute=_WIRE_OWNERSHIP_ATTRIBUTE)
+    from .legacy_session import prepare_legacy_use
+
+    legacy = await prepare_legacy_use(provider)
     token = _USAGE_OBSERVER.set(observer)
     try:
-        result = await sdk.acompletion(model=wire_model, messages=messages, **request)
+        if legacy is None:
+            result = await sdk.acompletion(model=wire_model, messages=messages, **request)
+        else:
+            result = await legacy.run(
+                lambda: sdk.acompletion(model=wire_model, messages=messages, **request)
+            )
+    except BaseException:
+        if legacy is not None:
+            await legacy.aclose()
+        raise
     finally:
         _USAGE_OBSERVER.reset(token)
     if request.get("stream"):
-        return _PublicModelStream(result, model)
+        return _PublicModelStream(result, model, legacy_use=legacy)
+    if legacy is not None:
+        await legacy.aclose()
     return _public_model_result(result, model)

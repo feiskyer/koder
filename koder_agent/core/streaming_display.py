@@ -41,6 +41,8 @@ class ToolCallTracker:
     completed: bool = False
     started_at: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
+    awaiting_approval: bool = False
+    rejected: bool = False
 
 
 @dataclass
@@ -294,6 +296,25 @@ class StreamingDisplayManager:
 
         return True  # Allow display update for immediate tool call feedback
 
+    def handle_tool_approval(self, item) -> bool:
+        call_id = item.call_id
+        tracker = self.active_tool_calls.get(call_id)
+        if tracker is not None and tracker.awaiting_approval:
+            return False
+        if tracker is None:
+            try:
+                inputs = json.loads(item.arguments or "{}")
+            except (ValueError, TypeError):
+                inputs = {"arguments": item.arguments}
+            tracker = ToolCallTracker(tool_name=item.name or "tool", call_id=call_id, inputs=inputs)
+            self.active_tool_calls[call_id] = tracker
+            self.sections.append(OutputSection(type=OutputType.TOOL_CALL, tool_tracker=tracker))
+        else:
+            self.pending_tool_calls = max(0, self.pending_tool_calls - 1)
+        tracker.awaiting_approval = True
+        tracker.finished_at = time.monotonic()
+        return True
+
     def handle_tool_output(self, tool_output_item, call_id: Optional[str] = None) -> bool:
         """
         Handle tool output event from ToolCallOutputItem. Returns True if display should be updated.
@@ -440,7 +461,7 @@ class StreamingDisplayManager:
         elif identity_order is not None:
             agent.order = identity_order
 
-        if agent.status in {"completed", "failed", "cancelled"}:
+        if agent.status in {"completed", "failed", "cancelled", "awaiting_approval"}:
             # Progress emitted late by cleanup cannot resurrect the same run.
             return False
 
@@ -451,7 +472,7 @@ class StreamingDisplayManager:
             agent.status = "running"
             agent.current_tool = None
             agent.tool_uses += 1
-        elif event.kind in {"completed", "failed", "cancelled"}:
+        elif event.kind in {"completed", "failed", "cancelled", "awaiting_approval"}:
             agent.status = event.kind
             agent.current_tool = None
             agent.detail = event.detail
@@ -835,6 +856,7 @@ class StreamingDisplayManager:
         completed = sum(agent.status == "completed" for agent in agents)
         failed = sum(agent.status == "failed" for agent in agents)
         cancelled = sum(agent.status == "cancelled" for agent in agents)
+        awaiting = sum(agent.status == "awaiting_approval" for agent in agents)
         tool_uses = sum(agent.tool_uses for agent in agents)
         tool_use_label = self._count_label(tool_uses, "tool use")
 
@@ -849,10 +871,15 @@ class StreamingDisplayManager:
                 parts.append(f"{failed} failed")
             if cancelled:
                 parts.append(f"{cancelled} cancelled")
+            if awaiting:
+                parts.append(f"{awaiting} awaiting approval")
             header.append(f" · {', '.join(parts)} · {tool_use_label}", style="dim")
         else:
             terminal_outcomes = sum(bool(count) for count in (completed, failed, cancelled))
-            if terminal_outcomes > 1:
+            if awaiting:
+                result_label = "Awaiting approval"
+                result_color = "yellow"
+            elif terminal_outcomes > 1:
                 result_label = "Mixed results"
                 result_color = "magenta"
             elif failed:
@@ -901,6 +928,8 @@ class StreamingDisplayManager:
                 detail = " ".join(agent.detail.split())[:80]
                 if detail:
                     line.append(f" · {detail}", style="dim red")
+        elif agent.status == "awaiting_approval":
+            line.append(" · awaiting approval", style="yellow")
         else:
             line.append(" · cancelled", style="yellow")
         return line
@@ -1337,6 +1366,15 @@ class StreamingDisplayManager:
         """
         if not output:
             return False
+
+        if tool_name in {"exec_command", "write_stdin"}:
+            try:
+                payload = json.loads(output)
+            except (ValueError, TypeError):
+                pass
+            else:
+                if isinstance(payload, dict) and "exit_code" in payload:
+                    return payload["exit_code"] not in (None, 0)
 
         if output.lstrip().startswith(self._SDK_TOOL_ERROR_PREFIXES):
             return True

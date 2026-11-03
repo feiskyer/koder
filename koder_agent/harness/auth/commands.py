@@ -57,71 +57,121 @@ def _normalize_provider_id(provider_id: str) -> str:
     return provider
 
 
-async def handle_login(provider_id: str, timeout: float = 300) -> bool:
-    provider_id = _normalize_provider_id(provider_id)
+async def _acquire_login_tokens(provider_id: str, timeout: float):
     if provider_id == GITHUB_COPILOT_PROVIDER_ID:
-        return await handle_github_copilot_login(timeout=timeout)
+        from koder_agent.auth.copilot_cache import tokens_from_cache
+        from koder_agent.auth.copilot_session import api_base
+        from koder_agent.auth.github_copilot import acquire_credentials
 
-    if provider_id not in SUPPORTED_PROVIDERS:
+        def show_device_code(uri, code):
+            console.print(Text(f"Please visit {uri} and enter code {code} to authenticate."))
+
+        credential = await acquire_credentials(timeout, on_device_code=show_device_code)
+        tokens = tokens_from_cache(
+            credential.github_token, credential.api_key_info, exchange_url=credential.exchange_url
+        )
+        api_base(tokens)
+        return tokens
+    provider = get_provider(provider_id)
+    auth_url, verifier = provider.get_authorization_url()
+    if provider_id == "claude":
+        result = await _handle_manual_code_flow(auth_url, timeout)
+    else:
+        result = await run_oauth_flow(
+            auth_url,
+            port=provider.callback_port,
+            callback_path=provider.callback_path,
+            timeout=timeout,
+        )
+    if not result.success:
+        console.print(
+            f"[red]Authentication failed:[/red] {result.error}\n{result.error_description or ''}"
+        )
+        return None
+    console.print("Exchanging authorization code for tokens...")
+    exchange_result = await provider.exchange_code(result.code, verifier)
+    if not exchange_result.success:
+        console.print(f"[red]Token exchange failed:[/red] {exchange_result.error}")
+        return None
+    tokens = exchange_result.tokens
+    console.print("Fetching available models...")
+    models, _ = await provider.list_models(tokens.access_token)
+    tokens.models = models
+    tokens.models_fetched_at = int(time.time() * 1000)
+    return tokens
+
+
+async def handle_login(
+    provider_id: str,
+    timeout: float = 300,
+    *,
+    runtime=None,
+    source=None,
+    store=None,
+    unlock_fd=None,
+    passphrase=False,
+) -> bool:
+    from koder_agent.auth.oauth_session import uses_vault
+
+    provider_id = _normalize_provider_id(provider_id)
+    if provider_id not in [*SUPPORTED_PROVIDERS, GITHUB_COPILOT_PROVIDER_ID]:
         console.print(
             f"[red]Error:[/red] Unknown provider '{provider_id}'. "
             f"Supported: {', '.join([*SUPPORTED_PROVIDERS, GITHUB_COPILOT_PROVIDER_ID])}"
         )
         return False
-
+    storage = source or await run_sync_owned(get_token_storage)
+    migrated = uses_vault(storage, provider_id)
+    if not migrated and provider_id == GITHUB_COPILOT_PROVIDER_ID:
+        if unlock_fd is not None or passphrase:
+            console.print("[red]Vault unlock options require a migrated provider.[/red]")
+            return False
+        return await handle_github_copilot_login(timeout=timeout)
     console.print(f"\n[bold]Authenticating with {provider_id}...[/bold]\n")
     try:
-        provider = get_provider(provider_id)
-        auth_url, verifier = provider.get_authorization_url()
+        if migrated:
+            from .provider_vault import login_provider
 
-        if provider_id == "claude":
-            result = await _handle_manual_code_flow(auth_url, timeout)
-        else:
-            result = await run_oauth_flow(
-                auth_url,
-                port=provider.callback_port,
-                callback_path=provider.callback_path,
-                timeout=timeout,
+            result = await login_provider(
+                storage,
+                provider_id,
+                lambda: _acquire_login_tokens(provider_id, timeout),
+                runtime=runtime,
+                store=store,
+                unlock_fd=unlock_fd,
+                passphrase=passphrase,
             )
-
-        if not result.success:
+            if result is None:
+                return False
             console.print(
-                f"[red]Authentication failed:[/red] {result.error}\n"
-                f"{result.error_description or ''}"
+                Panel(
+                    f"[green]Successfully authenticated![/green]\nProvider: {provider_id}\n"
+                    f"Vault: {result.record.ref.uri} revision={result.record.revision}\n"
+                    "Authorize a new workspace bind before using this credential.",
+                    title="Authentication Complete",
+                    border_style="green",
+                )
             )
+            return True
+        if unlock_fd is not None or passphrase:
+            raise ValueError("Vault unlock options require a migrated provider")
+        tokens = await _acquire_login_tokens(provider_id, timeout)
+        if tokens is None:
             return False
-
-        console.print("Exchanging authorization code for tokens...")
-        exchange_result = await provider.exchange_code(result.code, verifier)
-        if not exchange_result.success:
-            console.print(f"[red]Token exchange failed:[/red] {exchange_result.error}")
-            return False
-
-        tokens = exchange_result.tokens
-        console.print("Fetching available models...")
-        models, _ = await provider.list_models(tokens.access_token)
-        tokens.models = models
-        tokens.models_fetched_at = int(time.time() * 1000)
-
-        storage = await run_sync_owned(get_token_storage)
         await run_sync_owned(storage.save, tokens)
-
-        email = tokens.email or "Unknown"
-        description = PROVIDER_DESCRIPTIONS.get(provider_id, "")
+        models = tokens.models
         success_msg = (
             f"[green]Successfully authenticated![/green]\n\n"
-            f"Provider: {provider_id} ({description})\n"
-            f"Account: {email}\n"
+            f"Provider: {provider_id} ({PROVIDER_DESCRIPTIONS.get(provider_id, '')})\n"
+            f"Account: {tokens.email or 'Unknown'}\n"
         )
         if models:
             success_msg += f"\n[bold]Available Models ({len(models)}):[/bold]\n"
-            display_models = models[:5]
-            success_msg += ", ".join(display_models)
+            success_msg += ", ".join(models[:5])
             if len(models) > 5:
                 success_msg += f"\n  +{len(models) - 5} more"
         else:
             success_msg += "\n[dim]No models found[/dim]"
-
         console.print(Panel(success_msg, title="Authentication Complete", border_style="green"))
         return True
     except Exception as exc:
@@ -305,10 +355,74 @@ def _print_credentials_unavailable(provider_id: str) -> None:
     )
 
 
+def _provider_route_status(storage, provider_id: str) -> dict | None:
+    """Report the durable route without unlocking or reading credential values."""
+    from pathlib import Path
+
+    from koder_agent.auth.oauth_vault import _read_route
+    from koder_agent.auth.vault import VaultError
+
+    try:
+        path = storage.vault_route_path(provider_id)
+        if not path.exists() and not path.is_symlink():
+            return None
+        route = _read_route(storage, provider_id)
+        if route is None:
+            raise ValueError("Vault route disappeared during status inspection")
+        present = Path(route.vault_path).is_file()
+        status = (
+            "migration_pending"
+            if route.phase == "pending"
+            else "login_pending"
+            if route.login_nonce is not None and present
+            else "vault_managed"
+            if present
+            else "vault_missing"
+        )
+        return {
+            "provider": provider_id,
+            "storage": "vault",
+            "status": status,
+            "credential_ref": route.ref,
+            "vault_path": route.vault_path,
+            "vault_file": "present" if present else "missing",
+            "migration_phase": route.phase,
+            "cleanup_complete": route.cleanup_complete,
+            "login_attempt_recorded": route.login_nonce is not None,
+            "token_status": "not_read",
+        }
+    except (VaultError, OSError, ValueError):
+        return {
+            "provider": provider_id,
+            "storage": "vault",
+            "status": "route_invalid",
+            "token_status": "not_read",
+            "error": "Vault route unavailable or invalid; native fallback is disabled",
+        }
+
+
+def _print_provider_route_status(status: dict) -> None:
+    lines = [f"Storage: Vault\nStatus: {status['status']}"]
+    if "vault_path" in status:
+        lines.extend(
+            (
+                f"Vault: {status['vault_path']}",
+                f"Credential: {status['credential_ref']}",
+                f"Migration: {status['migration_phase']}; cleanup complete: {status['cleanup_complete']}",
+            )
+        )
+    if "error" in status:
+        lines.append(status["error"])
+    lines.append("Token status not read; workspace access requires an explicit Vault bind.")
+    console.print(
+        Panel(Text("\n".join(lines)), title=Text(status["provider"]), border_style="blue")
+    )
+
+
 async def handle_list() -> None:
     storage = await run_sync_owned(get_token_storage)
-    all_tokens = await run_sync_owned(storage.get_all_tokens)
-    if not all_tokens:
+    provider_ids = await run_sync_owned(storage.list_providers)
+    if not provider_ids:
         console.print(
             "\n[yellow]No OAuth providers configured.[/yellow]\n"
             "Use 'koder auth login <provider>' to authenticate.\n"
@@ -316,7 +430,16 @@ async def handle_list() -> None:
         )
         return
 
-    for provider_id, tokens in all_tokens.items():
+    for provider_id in provider_ids:
+        route_status = await run_sync_owned(_provider_route_status, storage, provider_id)
+        if route_status is not None:
+            _print_provider_route_status(route_status)
+            console.print()
+            continue
+        tokens = await run_sync_owned(storage.load, provider_id)
+        if tokens is None:
+            _print_credentials_unavailable(provider_id)
+            continue
         tokens, source = await _tokens_for_display(provider_id, tokens, storage)
         if tokens is None:
             _print_credentials_unavailable(provider_id)
@@ -343,8 +466,40 @@ async def handle_list() -> None:
         console.print()
 
 
-async def handle_revoke(provider_id: str) -> bool:
+async def handle_revoke(
+    provider_id: str, *, runtime=None, source=None, store=None, unlock_fd=None, passphrase=False
+) -> bool:
+    from koder_agent.auth.oauth_session import uses_vault
+
     provider_id = _normalize_provider_id(provider_id)
+    storage = source or await run_sync_owned(get_token_storage)
+    if uses_vault(storage, provider_id):
+        from .provider_vault import revoke_provider
+
+        try:
+            receipt = await revoke_provider(
+                storage,
+                provider_id,
+                runtime=runtime,
+                store=store,
+                unlock_fd=unlock_fd,
+                passphrase=passphrase,
+            )
+        except Exception as error:
+            console.print(f"[red]Unable to revoke provider credentials:[/red] {error}")
+            return False
+        if not receipt:
+            console.print(f"[yellow]No tokens found for provider '{provider_id}'[/yellow]")
+            return False
+        console.print(f"[green]Local Vault credentials revoked for {provider_id}[/green]")
+        if provider_id == GITHUB_COPILOT_PROVIDER_ID:
+            console.print(
+                "GitHub OAuth app authorization is unchanged; manage it in GitHub settings."
+            )
+        return True
+    if unlock_fd is not None or passphrase:
+        console.print("[red]Vault unlock options require a migrated provider.[/red]")
+        return False
     if provider_id == GITHUB_COPILOT_PROVIDER_ID:
         console.print(
             "[yellow]GitHub Copilot tokens are managed by LiteLLM. "
@@ -352,7 +507,6 @@ async def handle_revoke(provider_id: str) -> bool:
         )
         return False
 
-    storage = await run_sync_owned(get_token_storage)
     tokens = await run_sync_owned(storage.load, provider_id)
     if not tokens:
         console.print(f"[yellow]No tokens found for provider '{provider_id}'[/yellow]")
@@ -378,12 +532,15 @@ async def handle_revoke(provider_id: str) -> bool:
 async def handle_status(provider_id: Optional[str] = None) -> None:
     if provider_id:
         provider_id = _normalize_provider_id(provider_id)
-    if provider_id == GITHUB_COPILOT_PROVIDER_ID:
-        await _print_github_copilot_status()
-        return
-
     storage = await run_sync_owned(get_token_storage)
     if provider_id:
+        route_status = await run_sync_owned(_provider_route_status, storage, provider_id)
+        if route_status is not None:
+            _print_provider_route_status(route_status)
+            return
+        if provider_id == GITHUB_COPILOT_PROVIDER_ID:
+            await _print_github_copilot_status(storage)
+            return
         tokens = await run_sync_owned(storage.load, provider_id)
         if not tokens:
             console.print(f"[yellow]No tokens found for provider '{provider_id}'[/yellow]")
@@ -391,12 +548,21 @@ async def handle_status(provider_id: Optional[str] = None) -> None:
         await _print_token_details(provider_id, tokens, storage)
         return
 
-    all_tokens = await run_sync_owned(storage.get_all_tokens)
-    if not all_tokens:
+    provider_ids = await run_sync_owned(storage.list_providers)
+    if not provider_ids:
         console.print("[yellow]No OAuth providers configured.[/yellow]")
         return
 
-    for pid, tokens in all_tokens.items():
+    for pid in provider_ids:
+        route_status = await run_sync_owned(_provider_route_status, storage, pid)
+        if route_status is not None:
+            _print_provider_route_status(route_status)
+            console.print()
+            continue
+        tokens = await run_sync_owned(storage.load, pid)
+        if tokens is None:
+            _print_credentials_unavailable(pid)
+            continue
         await _print_token_details(pid, tokens, storage)
         console.print()
 
@@ -430,25 +596,22 @@ async def handle_status_json(provider_id: Optional[str] = None) -> None:
     if provider_id:
         provider_id = _normalize_provider_id(provider_id)
 
-    payload: dict[str, object]
-
-    if provider_id == GITHUB_COPILOT_PROVIDER_ID:
-        payload = {"providers": [_github_copilot_status_dict()]}
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-
     storage = await run_sync_owned(get_token_storage)
-    if provider_id:
-        tokens = await run_sync_owned(storage.load, provider_id)
-        if not tokens:
-            payload = {"providers": [{"provider": provider_id, "status": "not_configured"}]}
+    provider_ids = [provider_id] if provider_id else await run_sync_owned(storage.list_providers)
+    providers = []
+    for pid in provider_ids:
+        route_status = await run_sync_owned(_provider_route_status, storage, pid)
+        if route_status is not None:
+            providers.append(route_status)
+        elif pid == GITHUB_COPILOT_PROVIDER_ID:
+            providers.append(await run_sync_owned(_github_copilot_status_dict, storage))
         else:
-            payload = {"providers": [_build_token_status_dict(provider_id, tokens)]}
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-
-    all_tokens = await run_sync_owned(storage.get_all_tokens)
-    providers = [_build_token_status_dict(pid, tok) for pid, tok in all_tokens.items()]
+            tokens = await run_sync_owned(storage.load, pid)
+            providers.append(
+                _build_token_status_dict(pid, tokens)
+                if tokens is not None
+                else {"provider": pid, "status": "not_configured"}
+            )
     print(json.dumps({"providers": providers}, ensure_ascii=False, indent=2))
 
 
@@ -490,21 +653,23 @@ async def _print_token_details(provider_id: str, tokens, storage) -> None:
     console.print(Panel(info.strip(), title=f"[bold]{provider_id}[/bold]", border_style="blue"))
 
 
-def _github_copilot_status_dict() -> dict:
+def _github_copilot_status_dict(storage=None) -> dict:
     """Build a JSON-serializable status dict for GitHub Copilot."""
+    storage = storage if storage is not None else get_token_storage()
+    route_status = _provider_route_status(storage, GITHUB_COPILOT_PROVIDER_ID)
+    if route_status is not None:
+        return route_status
     try:
-        from litellm.llms.github_copilot.authenticator import Authenticator
+        from koder_agent.auth.copilot_cache import resolve_cache_paths
 
-        authenticator = Authenticator()
-        access_token_exists = bool(
-            authenticator.access_token_file and os.path.exists(authenticator.access_token_file)
-        )
+        paths = resolve_cache_paths()
+        access_token_exists = paths.access_token_file.exists()
         api_key_info = None
         try:
-            with open(authenticator.api_key_file, encoding="utf-8") as file:
+            with paths.api_key_file.open(encoding="utf-8") as file:
                 api_key_info = json.load(file)
-        except Exception:
-            logger.debug("Failed to read GitHub Copilot API key file", exc_info=True)
+        except (OSError, ValueError):
+            logger.debug("Unable to read GitHub Copilot cache expiry metadata")
 
         raw_expires_at = api_key_info.get("expires_at") if isinstance(api_key_info, dict) else None
         expires_at = raw_expires_at if isinstance(raw_expires_at, numbers.Real) else None
@@ -517,7 +682,7 @@ def _github_copilot_status_dict() -> dict:
             "status": status,
             "has_access_token": access_token_exists,
             "expires_at": float(expires_at) if expires_at else None,
-            "token_cache": str(authenticator.token_dir),
+            "token_cache": str(paths.token_dir),
         }
     except Exception as exc:
         return {
@@ -527,23 +692,16 @@ def _github_copilot_status_dict() -> dict:
         }
 
 
-async def _print_github_copilot_status() -> None:
+async def _print_github_copilot_status(storage=None) -> None:
     try:
-        from litellm.llms.github_copilot.authenticator import Authenticator
-
-        authenticator = Authenticator()
-        access_token_exists = bool(
-            authenticator.access_token_file and os.path.exists(authenticator.access_token_file)
-        )
-        api_key_info = None
-        try:
-            with open(authenticator.api_key_file, encoding="utf-8") as file:
-                api_key_info = json.load(file)
-        except Exception:
-            logger.debug("Failed to read GitHub Copilot API key file", exc_info=True)
-
-        raw_expires_at = api_key_info.get("expires_at") if isinstance(api_key_info, dict) else None
-        expires_at = raw_expires_at if isinstance(raw_expires_at, numbers.Real) else None
+        payload = await run_sync_owned(_github_copilot_status_dict, storage)
+        if payload.get("storage") == "vault":
+            _print_provider_route_status(payload)
+            return
+        if payload["status"] == "unavailable":
+            console.print(f"[red]Unable to inspect GitHub Copilot status:[/red] {payload['error']}")
+            return
+        expires_at = payload["expires_at"]
         status = "[yellow]NEEDS LOGIN[/yellow]"
         expires_line = "Expires: unavailable"
         if expires_at:
@@ -553,9 +711,9 @@ async def _print_github_copilot_status() -> None:
 
         info = (
             f"Status: {status}\n"
-            f"Access token: {'present' if access_token_exists else 'missing'}\n"
+            f"Access token: {'present' if payload['has_access_token'] else 'missing'}\n"
             f"{expires_line}\n"
-            f"Token cache: {authenticator.token_dir}\n\n"
+            f"Token cache: {payload['token_cache']}\n\n"
             "Refresh login: koder auth login github_copilot"
         )
         console.print(Panel(info, title="[bold]github_copilot[/bold]", border_style="blue"))
@@ -578,31 +736,101 @@ Providers:
     console.print(Panel(help_text, title="koder auth", border_style="blue"))
 
 
-async def handle_auth_subcommand(args) -> int:
-    if args.auth_command == "login":
-        token_arg = getattr(args, "token", None)
-        if token_arg is not None or os.environ.get(AUTH_TOKEN_ENV):
-            token = _resolve_ingested_token(token_arg)
-            if not token:
-                console.print(
-                    "[red]No token provided via --token, stdin, or KODER_AUTH_TOKEN.[/red]"
-                )
-                return 1
-            success = await run_sync_owned(handle_token_login, args.provider, token)
+async def handle_auth_subcommand(args, *, runtime=None, source=None, store=None) -> int:
+    from koder_agent.auth.oauth_session import uses_vault
+    from koder_agent.auth.vault import SecretStore, VaultError
+
+    owned_store = None
+    options = {}
+    try:
+        unlock_fd = getattr(args, "unlock_fd", None)
+        passphrase = getattr(args, "passphrase", False)
+        process_fd = getattr(args, "vault_unlock_fd", None)
+        if process_fd is not None and (unlock_fd is not None or passphrase):
+            raise VaultError("Choose one Vault unlocking input")
+        if process_fd is not None:
+            selected = source or await run_sync_owned(get_token_storage)
+            provider = (
+                _normalize_provider_id(args.provider) if getattr(args, "provider", None) else None
+            )
+            if (
+                args.auth_command in {"login", "revoke"}
+                and provider
+                and uses_vault(selected, provider)
+            ):
+                source, unlock_fd = selected, process_fd
+            else:
+                from .vault_commands import unlock_vault
+
+                current = store or (runtime.vault if runtime is not None else None)
+                if current is None:
+                    owned_store = current = SecretStore()
+                await unlock_vault(current, descriptor=process_fd)
+        for name, value in (
+            ("runtime", runtime),
+            ("source", source),
+            ("store", store),
+            ("unlock_fd", unlock_fd),
+        ):
+            if value is not None:
+                options[name] = value
+        if passphrase:
+            options["passphrase"] = True
+        if args.auth_command == "login":
+            token_arg = getattr(args, "token", None)
+            if token_arg is not None or os.environ.get(AUTH_TOKEN_ENV):
+                token = _resolve_ingested_token(token_arg)
+                if not token:
+                    console.print(
+                        "[red]No token provided via --token, stdin, or KODER_AUTH_TOKEN.[/red]"
+                    )
+                    return 1
+                provider = _normalize_provider_id(args.provider)
+                selected = source or await run_sync_owned(get_token_storage)
+                if provider != GITHUB_COPILOT_PROVIDER_ID and uses_vault(selected, provider):
+                    from .provider_vault import login_provider
+
+                    if token_arg not in (None, "-"):
+                        raise VaultError("Migrated token input must use stdin or KODER_AUTH_TOKEN")
+
+                    async def acquire():
+                        return OAuthTokens(
+                            provider, token, "", int(time.time() * 1000) + STDIN_TOKEN_LIFETIME_MS
+                        )
+
+                    managed_options = {
+                        key: value for key, value in options.items() if key != "source"
+                    }
+                    result = await login_provider(selected, provider, acquire, **managed_options)
+                    if result is None:
+                        return 1
+                    console.print(
+                        f"[green]Token saved in Vault for {provider}[/green]; authorize a new workspace bind."
+                    )
+                    return 0
+                if unlock_fd is not None or passphrase:
+                    raise VaultError("Vault unlock options require a migrated provider")
+                success = await run_sync_owned(handle_token_login, args.provider, token)
+                return 0 if success else 1
+            success = await handle_login(args.provider, timeout=args.timeout, **options)
             return 0 if success else 1
-        success = await handle_login(args.provider, timeout=args.timeout)
-        return 0 if success else 1
-    if args.auth_command == "list":
-        await handle_list()
-        return 0
-    if args.auth_command == "revoke":
-        success = await handle_revoke(args.provider)
-        return 0 if success else 1
-    if args.auth_command == "status":
-        if getattr(args, "json_output", False):
-            await handle_status_json(getattr(args, "provider", None))
+        if args.auth_command == "list":
+            await handle_list()
             return 0
-        await handle_status(getattr(args, "provider", None))
+        if args.auth_command == "revoke":
+            success = await handle_revoke(args.provider, **options)
+            return 0 if success else 1
+        if args.auth_command == "status":
+            if getattr(args, "json_output", False):
+                await handle_status_json(getattr(args, "provider", None))
+                return 0
+            await handle_status(getattr(args, "provider", None))
+            return 0
+        show_auth_help()
         return 0
-    show_auth_help()
-    return 0
+    except (VaultError, OSError, ValueError, EOFError, TimeoutError) as error:
+        console.print(f"[red]Authentication operation failed:[/red] {error}")
+        return 1
+    finally:
+        if owned_store is not None:
+            await await_owned_task(asyncio.create_task(owned_store.lock()))

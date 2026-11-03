@@ -3,6 +3,7 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -265,6 +266,45 @@ def test_run_harness_session_flow_uses_piped_stdin_without_args(monkeypatch):
 
     assert exit_code == 0
     assert _FakeScheduler.prompts == [("hello from stdin", True)]
+
+
+@pytest.mark.parametrize("output_format", ["text", "json", "stream-json"])
+def test_print_reports_sandbox_close_failure_before_final_result(
+    monkeypatch, capsys, output_format
+):
+    import json
+    from functools import wraps
+
+    _patch_session_flow(monkeypatch, "")
+    original_init = _FakeScheduler.__init__
+    closed = []
+
+    @wraps(original_init)
+    def initialize(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self.sandbox = object()
+
+    async def close(self):
+        closed.append(self.session.session_id)
+        raise RuntimeError("synthetic-private-cleanup-detail")
+
+    monkeypatch.setattr(_FakeScheduler, "__init__", initialize)
+    monkeypatch.setattr(_FakeScheduler, "close_sandbox", close, raising=False)
+    result = asyncio.run(
+        session_flow.run_harness_session_flow(
+            first_arg=None, argv=["-p", "completed task", "--output-format", output_format]
+        )
+    )
+    captured = capsys.readouterr()
+    assert result == 1
+    assert len(closed) == 1
+    assert "Sandbox cleanup failed" in captured.err
+    assert "synthetic-private-cleanup-detail" not in captured.out + captured.err
+    if output_format != "text":
+        payload = json.loads(captured.out)
+        assert payload["is_error"] is True
+        assert payload["exit_code"] == 1
+        assert "completed task" in payload["result"]
 
 
 def test_run_harness_session_flow_combines_prompt_with_piped_stdin(monkeypatch):
@@ -565,6 +605,12 @@ def test_run_harness_session_flow_dispatches_session_end_when_cron_stop_fails(mo
     monkeypatch.setattr(cron_runtime, "CronPromptRunner", _FailingCronPromptRunner)
     monkeypatch.setattr(session_flow, "dispatch_command_hooks", _fake_dispatch_command_hooks)
 
+    monkeypatch.setattr(
+        session_flow,
+        "dispatch_command_hooks_async",
+        AsyncMock(side_effect=_fake_dispatch_command_hooks),
+    )
+
     exit_code = asyncio.run(session_flow.run_harness_session_flow(first_arg=None, argv=[]))
 
     assert exit_code == 0
@@ -722,6 +768,11 @@ def test_blocked_channel_session_start_uses_unified_resource_cleanup(monkeypatch
         )
 
     monkeypatch.setattr(session_flow, "dispatch_command_hooks", fake_dispatch_command_hooks)
+    monkeypatch.setattr(
+        session_flow,
+        "dispatch_command_hooks_async",
+        AsyncMock(side_effect=fake_dispatch_command_hooks),
+    )
 
     for _ in range(2):
         exit_code = asyncio.run(
@@ -816,6 +867,11 @@ def test_multiple_session_switches_preserve_scheduler_options_and_final_session_
     monkeypatch.setattr("koder_agent.harness.pr_status.PrStatusPoller", _PrStatusPoller)
     monkeypatch.setattr("koder_agent.harness.cron.runtime.CronPromptRunner", _CronPromptRunner)
     monkeypatch.setattr(session_flow, "dispatch_command_hooks", fake_dispatch_command_hooks)
+    monkeypatch.setattr(
+        session_flow,
+        "dispatch_command_hooks_async",
+        AsyncMock(side_effect=fake_dispatch_command_hooks),
+    )
 
     exit_code = asyncio.run(
         session_flow.run_harness_session_flow(

@@ -449,6 +449,7 @@ class TerminalHost:
         self.buffer: Buffer | None = None
         self.response_buffer: Buffer | None = None
         self.response_control: Any = None
+        self.interaction_secret = False
         self.option_control: Any = None
         self.option_index = 0
         self._option_paint: tuple[tuple, list[tuple[str, str]]] | None = None
@@ -1340,7 +1341,9 @@ class TerminalHost:
                 self.choose_option()
                 return
             if self._response_waiter is not None and not self._response_waiter.done():
-                self.state.replace_interaction(interaction.request_id, buffer.text)
+                self.state.replace_interaction(
+                    interaction.request_id, "<hidden>" if self.interaction_secret else buffer.text
+                )
                 self._response_waiter.set_result(buffer.text)
             return
         if self.state.details_open:
@@ -1753,6 +1756,7 @@ class TerminalHost:
         ):
             raise EOFError("Input owner is no longer active")
         self.state.begin_interaction(request.request_id, request.label)
+        self.interaction_secret = request.kind == "secret"
         # The spinner freezes while the user answers, matching tool durations
         # (which exclude interaction time) and showing why nothing moves.
         from koder_agent.core.working_indicator import WAITING_FOR_APPROVAL, working_indicator
@@ -1801,7 +1805,11 @@ class TerminalHost:
             self.interaction_details_open = False
             self.interaction_details = ""
             self.interaction_context = ""
-            self.response_buffer.set_document(Document(""))
+            if self.interaction_secret:
+                self.response_buffer.reset(document=Document(""), append_to_history=False)
+            else:
+                self.response_buffer.set_document(Document(""))
+            self.interaction_secret = False
             if not self.closed and waiter is not None:
                 self.app.layout.focus(previous_focus)
                 self._commit_event.set()

@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from koder_agent.harness.hooks.runtime import dispatch_command_hooks
+from koder_agent.harness.hooks.runtime import dispatch_command_hooks, dispatch_command_hooks_async
+from koder_agent.utils.async_tasks import await_owned_task, run_sync_owned
+
+
+def _workspace_hooks() -> bool:
+    from koder_agent.harness.sandbox.control import current_workspace_owner
+
+    owner = current_workspace_owner()
+    return (
+        owner is not None
+        and owner.policy.enabled
+        and owner.policy.enhancement is not None
+        and owner.policy.raw.get("executionMode", "workspace") == "workspace"
+    )
 
 
 @dataclass(frozen=True)
@@ -42,7 +56,7 @@ class WorktreeService:
         worktree_root.mkdir(parents=True, exist_ok=True)
         return cls(worktree_root, repo_root=repo_root)
 
-    def create(self, branch: str) -> WorktreeCreateResult:
+    def _create(self, branch: str) -> WorktreeCreateResult:
         branch_slug = branch.replace("/", "-")
         path = self.root / branch_slug
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -56,34 +70,63 @@ class WorktreeService:
                 capture_output=True,
                 text=True,
             )
-            hook_result = dispatch_command_hooks(
-                cwd=self.repo_root or path,
-                event_name="WorktreeCreate",
-                match_value=None,
-                payload={
-                    "event": "WorktreeCreate",
-                    "branch": branch,
-                    "worktree_path": str(path),
-                },
-            )
-            if hook_result.worktree_path:
-                path = Path(hook_result.worktree_path)
-            return WorktreeCreateResult(path=path, branch=branch, repo_root=self.repo_root)
-
-        path.mkdir(parents=True)
-        hook_result = dispatch_command_hooks(
-            cwd=self.repo_root or path,
-            event_name="WorktreeCreate",
-            match_value=None,
-            payload={
-                "event": "WorktreeCreate",
-                "branch": branch,
-                "worktree_path": str(path),
-            },
-        )
-        if hook_result.worktree_path:
-            path = Path(hook_result.worktree_path)
+        else:
+            path.mkdir(parents=True)
         return WorktreeCreateResult(path=path, branch=branch, repo_root=self.repo_root)
+
+    def _create_hook(self, created: WorktreeCreateResult) -> dict:
+        return {
+            "cwd": self.repo_root or created.path,
+            "event_name": "WorktreeCreate",
+            "match_value": None,
+            "payload": {
+                "event": "WorktreeCreate",
+                "branch": created.branch,
+                "worktree_path": str(created.path),
+            },
+        }
+
+    def create(self, branch: str) -> WorktreeCreateResult:
+        created = self._create(branch)
+        hook_result = dispatch_command_hooks(**self._create_hook(created))
+        if hook_result.worktree_path:
+            created = replace(created, path=Path(hook_result.worktree_path))
+        return created
+
+    async def create_async(self, branch: str) -> WorktreeCreateResult:
+        """Keep workspace model hooks on their loop and own creation through cancellation."""
+        if not _workspace_hooks():
+            return self.create(branch)
+        created = None
+
+        def create():
+            nonlocal created
+            created = self._create(branch)
+            return created
+
+        try:
+            await run_sync_owned(create)
+            hook_result = await dispatch_command_hooks_async(**self._create_hook(created))
+            return (
+                replace(created, path=Path(hook_result.worktree_path))
+                if hook_result.worktree_path
+                else created
+            )
+        except BaseException as error:
+            if created is not None:
+                try:
+                    await await_owned_task(
+                        asyncio.create_task(
+                            self.remove_if_clean_async(created.path, branch=created.branch)
+                        )
+                    )
+                except BaseException as cleanup_error:
+                    error.add_note(
+                        f"Worktree cleanup failed ({type(cleanup_error).__name__}): {created.path}"
+                    )
+                if created.path.exists():
+                    error.add_note(f"Worktree preserved at {created.path}")
+            raise
 
     def enter(self, path: Path) -> WorktreeTransitionResult:
         self._active.add(path)
@@ -99,6 +142,19 @@ class WorktreeService:
                 "event": "WorktreeRemove",
                 "worktree_path": str(path),
             },
+        )
+        return WorktreeTransitionResult(ok=True, path=path)
+
+    async def exit_async(self, path: Path) -> WorktreeTransitionResult:
+        """Await workspace lifecycle hooks without changing standalone host behavior."""
+        if not _workspace_hooks():
+            return self.exit(path)
+        self._active.discard(path)
+        await dispatch_command_hooks_async(
+            cwd=self.repo_root or path,
+            event_name="WorktreeRemove",
+            match_value=None,
+            payload={"event": "WorktreeRemove", "worktree_path": str(path)},
         )
         return WorktreeTransitionResult(ok=True, path=path)
 
@@ -164,6 +220,21 @@ class WorktreeService:
         Unmerged commits, changed checkouts and unassessable state are kept.
         Git removal remains non-forcing to protect changes made after inspection.
         """
+        if not self._remove_if_clean(path, branch=branch):
+            return False
+        self.exit(path)
+        return True
+
+    async def remove_if_clean_async(self, path: Path, *, branch: str | None = None) -> bool:
+        """Retain conservative Git cleanup while awaiting workspace model hooks."""
+        if not _workspace_hooks():
+            return self.remove_if_clean(path, branch=branch)
+        if not await run_sync_owned(self._remove_if_clean, path, branch=branch):
+            return False
+        await self.exit_async(path)
+        return True
+
+    def _remove_if_clean(self, path: Path, *, branch: str | None = None) -> bool:
         if not self.is_clean(path):
             return False
         if self.repo_root and (self.repo_root / ".git").exists():
@@ -201,5 +272,4 @@ class WorktreeService:
                 path.rmdir()
             except OSError:
                 return False
-        self.exit(path)
         return True

@@ -34,6 +34,7 @@ from koder_agent.auth.constants import (
     GOOGLE_TOKEN_URL,
     GOOGLE_USERINFO_URL,
 )
+from koder_agent.auth.oauth_session import oauth_client_session, oauth_consumer_cache
 from koder_agent.auth.tool_utils import merge_optional_params, system_text_blocks
 from koder_agent.core.usage_accounting import normalize_gemini_usage
 
@@ -348,11 +349,13 @@ class GoogleOAuthLLM(CustomLLM):
         Returns:
             Managed project ID
         """
-        # Return cached project ID if available
-        if prefer_managed and self._managed_project_id:
-            return self._managed_project_id
-        if not prefer_managed and self._stored_project_id:
-            return self._stored_project_id
+        cache = oauth_consumer_cache(self.provider_id)
+        managed = cache.get("managed_project_id") if cache is not None else self._managed_project_id
+        stored = cache.get("stored_project_id") if cache is not None else self._stored_project_id
+        if prefer_managed and managed:
+            return managed
+        if not prefer_managed and stored:
+            return stored
 
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -361,7 +364,7 @@ class GoogleOAuthLLM(CustomLLM):
         }
 
         # Try to load existing project
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             # First, try loadCodeAssist
             load_body = {
                 "metadata": {
@@ -379,8 +382,12 @@ class GoogleOAuthLLM(CustomLLM):
                 if response.ok:
                     data = await response.json()
                     if data.get("cloudaicompanionProject"):
-                        self._managed_project_id = data["cloudaicompanionProject"]
-                        return self._managed_project_id
+                        project_id = data["cloudaicompanionProject"]
+                        if cache is not None:
+                            cache["managed_project_id"] = project_id
+                        else:
+                            self._managed_project_id = project_id
+                        return project_id
 
             # If no project, try to onboard with FREE tier
             onboard_body = {
@@ -407,8 +414,11 @@ class GoogleOAuthLLM(CustomLLM):
                                 .get("id")
                             )
                             if project_id:
-                                self._managed_project_id = project_id
-                                return self._managed_project_id
+                                if cache is not None:
+                                    cache["managed_project_id"] = project_id
+                                else:
+                                    self._managed_project_id = project_id
+                                return project_id
 
                 # Wait before retrying
                 await asyncio.sleep(3)
@@ -638,7 +648,7 @@ class GoogleOAuthLLM(CustomLLM):
             **CODE_ASSIST_HEADERS,
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             async with session.post(
                 url,
                 json=body,
@@ -776,7 +786,7 @@ class GoogleOAuthLLM(CustomLLM):
             **CODE_ASSIST_HEADERS,
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             async with session.post(
                 url,
                 json=body,

@@ -2,7 +2,16 @@ from koder_agent.harness.sandbox.registry import BACKEND_IDS, get_backend_status
 
 
 def test_backend_registry_covers_user_facing_backends():
-    assert BACKEND_IDS == ("unix-local", "docker", "cloudflare", "e2b", "modal", "vercel")
+    assert BACKEND_IDS == (
+        "unix-local",
+        "docker",
+        "cloudflare",
+        "e2b",
+        "modal",
+        "vercel",
+        "blaxel",
+        "daytona",
+    )
 
 
 def test_backend_statuses_are_lazy_and_structured(monkeypatch):

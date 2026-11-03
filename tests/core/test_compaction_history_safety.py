@@ -42,12 +42,16 @@ async def runtime(tmp_path, monkeypatch):
     scheduler._replace_session_items = AsyncMock(wraps=scheduler._replace_session_items)
     hooks = []
     monkeypatch.setattr(
-        scheduler, "_dispatch_compact_hooks", lambda event, payload: hooks.append((event, payload))
+        scheduler,
+        "_dispatch_compact_hooks",
+        AsyncMock(side_effect=lambda event, payload: hooks.append((event, payload))),
     )
     monkeypatch.setattr(
         interactive,
-        "dispatch_command_hooks",
-        lambda **kwargs: hooks.append((kwargs["event_name"], kwargs["payload"])),
+        "dispatch_command_hooks_async",
+        AsyncMock(
+            side_effect=lambda **kwargs: hooks.append((kwargs["event_name"], kwargs["payload"]))
+        ),
     )
 
     async def refresh(items=None):

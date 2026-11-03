@@ -135,6 +135,9 @@ class MCPServerConfigYaml(BaseModel):
 
     name: str = Field(..., description="Unique name for the server")
     transport_type: str = Field(default="stdio", description="Transport type (stdio, sse, http)")
+    execution: Optional[Dict[str, object]] = Field(
+        default=None, description="MCP execution location and workspace launch"
+    )
     command: Optional[str] = Field(default=None, description="Command for stdio servers")
     args: Optional[List[str]] = Field(default_factory=list, description="Arguments for command")
     env_vars: Optional[Dict[str, str]] = Field(
@@ -142,6 +145,7 @@ class MCPServerConfigYaml(BaseModel):
     )
     url: Optional[str] = Field(default=None, description="URL for SSE/HTTP servers")
     headers: Optional[Dict[str, str]] = Field(default_factory=dict, description="HTTP headers")
+    oauth: Optional[Dict[str, object]] = Field(default=None, description="MCP OAuth configuration")
     cache_tools_list: bool = Field(default=False, description="Cache tools list")
     allowed_tools: Optional[List[str]] = Field(default=None, description="Allowed tools whitelist")
     blocked_tools: Optional[List[str]] = Field(default=None, description="Blocked tools blacklist")

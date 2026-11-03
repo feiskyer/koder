@@ -11,6 +11,7 @@ class ApiErrorCategory(Enum):
     OVERLOADED = "overloaded"
     AUTH = "auth"
     GITHUB_COPILOT_AUTH = "github_copilot_auth"
+    PROVIDER_BINDING = "provider_binding"
     CONTEXT_OVERFLOW = "context_overflow"
     TIMEOUT = "timeout"
     CONNECTION = "connection"
@@ -37,6 +38,10 @@ _USER_MESSAGES = {
         "GitHub Copilot authentication expired or failed. Run "
         "`koder auth login github_copilot` to complete GitHub device login again, "
         "then retry the Copilot model."
+    ),
+    ApiErrorCategory.PROVIDER_BINDING: (
+        "Provider OAuth binding required. Use /vault unlock, then "
+        "/vault bind-provider <provider> for this workspace."
     ),
     ApiErrorCategory.CONTEXT_OVERFLOW: "Context window exceeded. Try /compact to reduce conversation size.",
     ApiErrorCategory.TIMEOUT: "Request timed out.",
@@ -76,6 +81,21 @@ def is_explicit_context_overflow(error: BaseException) -> bool:
     return any(phrase in msg for phrase in _CONTEXT_OVERFLOW_PHRASES)
 
 
+def _provider_binding_required(error: BaseException) -> bool:
+    pending, seen = [error], set()
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if getattr(current, "provider_oauth_binding_required", False):
+            return True
+        pending.extend(
+            (getattr(current, "original_exception", None), current.__cause__, current.__context__)
+        )
+    return False
+
+
 def classify_api_error(
     error: Exception,
     status_code: int | None = None,
@@ -90,7 +110,9 @@ def classify_api_error(
 
     msg = str(error).lower()
 
-    if prompt_cache_error_hint(error) is not None:
+    if _provider_binding_required(error):
+        category = ApiErrorCategory.PROVIDER_BINDING
+    elif prompt_cache_error_hint(error) is not None:
         category = ApiErrorCategory.UNKNOWN
     elif "github_copilot" in msg and (
         "failed to refresh api key" in msg

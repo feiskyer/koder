@@ -16,11 +16,18 @@ from typing import Dict, List, Optional
 from filelock import FileLock
 
 from koder_agent.auth.base import OAuthTokens
-from koder_agent.auth.constants import SUPPORTED_PROVIDERS
+from koder_agent.auth.constants import SUPPORTED_PROVIDERS, VAULT_PROVIDERS
 from koder_agent.auth.secure_storage import KeychainMutationUncertainError, SecureStorage
 from koder_agent.utils.atomic_file import write_text_atomic
 
 TOKEN_LOCK_TIMEOUT_SECONDS = 5
+
+
+class OAuthVaultRequiredError(RuntimeError):
+    """This record has a durable Vault route and cannot use legacy storage."""
+
+    unsafe_to_replay = True
+    provider_oauth_binding_required = True
 
 
 def _decode_keychain_record(value: str) -> dict:
@@ -77,6 +84,17 @@ class TokenStorage:
             raise ValueError("Refusing symlink token file")
         return path
 
+    def vault_route_path(self, provider: str) -> Path:
+        """Return the non-secret migration marker for one selected provider."""
+        return self._get_token_path(provider).with_name(f".{provider}.vault.json")
+
+    def _require_legacy(self, provider: str) -> None:
+        route = self.vault_route_path(provider)
+        if route.exists() or route.is_symlink():
+            raise OAuthVaultRequiredError(
+                "OAuth record uses Vault; unlock its configured Vault and use the async OAuth store"
+            )
+
     def save(self, tokens: OAuthTokens) -> None:
         """Save tokens for a provider.
 
@@ -113,6 +131,7 @@ class TokenStorage:
 
     def _save(self, tokens: OAuthTokens) -> None:
         """Publish while the caller holds the provider lock."""
+        self._require_legacy(tokens.provider)
         token_path = self._get_token_path(tokens.provider)
         # Serialize before touching either backing store.
         # Keep stable single-line ASCII JSON for legacy consumers. The native
@@ -157,6 +176,11 @@ class TokenStorage:
 
     def _load(self, provider: str, *, strict: bool = False) -> Optional[OAuthTokens]:
         """Read under the provider lock; CAS must not mistake a failed read for absence."""
+        self._require_legacy(provider)
+        return self._load_legacy(provider, strict=strict)
+
+    def _load_legacy(self, provider: str, *, strict: bool = False) -> Optional[OAuthTokens]:
+        """Read the selected migration source while its caller holds the provider lock."""
         token_path = self._get_token_path(provider)
         file_tokens = None
         if token_path.exists():
@@ -220,6 +244,7 @@ class TokenStorage:
 
     def _delete(self, provider: str) -> bool:
         """Remove both stores without inferring absence from a failed read."""
+        self._require_legacy(provider)
         token_path = self._get_token_path(provider)
         deleted = False
         if self._use_keychain:
@@ -239,6 +264,10 @@ class TokenStorage:
         for token_file in self.base_dir.glob("*.json"):
             provider = token_file.stem
             if provider in SUPPORTED_PROVIDERS:
+                providers.add(provider)
+        for provider in VAULT_PROVIDERS:
+            route = self.vault_route_path(provider)
+            if route.exists() or route.is_symlink():
                 providers.add(provider)
         if self._use_keychain:
             for provider in SUPPORTED_PROVIDERS:

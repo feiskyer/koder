@@ -483,7 +483,7 @@ def test_rich_markdown_supports_headings_lists_code_and_tables():
     assert "•" in rendered
 
 
-def test_diff_fence_uses_rich_syntax_highlighting():
+def test_diff_fence_uses_rich_syntax_highlighting(color_terminal):
     segments = _segments("```diff\n-old line\n+new line\n```\n")
     removed = [segment.style for segment in segments if "-old line" in segment.text]
     added = [segment.style for segment in segments if "+new line" in segment.text]

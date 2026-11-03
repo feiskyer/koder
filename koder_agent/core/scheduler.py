@@ -17,6 +17,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 from agents import (
@@ -163,6 +164,7 @@ from ..tools.todo import (
     set_todo_context,
 )
 from ..utils.async_tasks import await_owned_task as _await_owned_task
+from ..utils.async_tasks import run_sync_owned
 from ..utils.client import get_configured_context_window, get_model_name, get_small_model_name
 from ..utils.model_info import get_maximum_output_tokens
 from ..utils.terminal_theme import get_adaptive_console
@@ -333,6 +335,9 @@ class _GoalTurnLifecycle:
         self.scheduler = scheduler
         self.error = False
         self.cancelled = False
+        self.output = None
+        self._managed_owner = None
+        self._managed_scope = None
         self._finish_task: asyncio.Task[None] | None = None
         self._perm_token = None
         self._goal_token = None
@@ -341,11 +346,29 @@ class _GoalTurnLifecycle:
         self._agent_service_token = None
         self._agent_session_token = None
         self._permission_session_token = None
+        self._sandbox_settings_token = None
 
     async def __aenter__(self) -> "_GoalTurnLifecycle":
         self.scheduler._last_turn_cancelled = False
         self.scheduler._last_turn_errored = False
+        self.scheduler._last_turn_paused = False
+        self.scheduler._last_sandbox_approvals = []
         try:
+            if callable(inspect.getattr_static(self.scheduler, "_claim_managed_session", None)):
+                self._managed_owner = self.scheduler._claim_managed_session()
+                if self._managed_owner is not None:
+                    self._managed_scope = self._managed_owner.scope()
+                    self._managed_scope.__enter__()
+                    self._managed_owner.start_turn()
+            from ..harness.sandbox_settings import set_sandbox_settings_context
+
+            self._sandbox_settings_token = set_sandbox_settings_context(
+                getattr(self.scheduler, "project_root", None) or Path.cwd(),
+                settings_origin=getattr(self.scheduler, "settings_origin", None),
+                overrides=getattr(
+                    getattr(self.scheduler, "agent_definition", None), "sandbox", None
+                ),
+            )
             self._plugin_token = set_plugin_root(self.scheduler.plugin_root)
             self._perm_token = set_tool_permission_context(
                 self.scheduler.permission_service,
@@ -365,8 +388,16 @@ class _GoalTurnLifecycle:
             await self.scheduler.goal_runtime.on_turn_start(
                 self.scheduler._goal_cumulative_tokens()
             )
-        except BaseException:
-            self._reset_contexts()
+        except BaseException as error:
+            try:
+                if self._managed_owner is not None:
+                    self._managed_owner.finish_turn(
+                        f"Agent setup failed ({type(error).__name__})",
+                        error=not isinstance(error, asyncio.CancelledError),
+                        cancelled=isinstance(error, asyncio.CancelledError),
+                    )
+            finally:
+                self._reset_contexts()
             raise
         return self
 
@@ -380,6 +411,8 @@ class _GoalTurnLifecycle:
 
     async def __aexit__(self, exc_type, _exc, _traceback) -> bool:
         if exc_type is not None:
+            if self.output is None:
+                self.output = f"Agent turn failed ({exc_type.__name__})"
             if issubclass(exc_type, asyncio.CancelledError):
                 self.mark_cancelled()
             else:
@@ -394,15 +427,28 @@ class _GoalTurnLifecycle:
         if self._finish_task is None:
             # Some paths return diagnostics or partial text instead of raising.
             # Freeze their status before releasing ownership of this turn.
-            self._finish_task = asyncio.create_task(
-                self.scheduler._finish_goal_turn(
+            async def finish_owned():
+                await self.scheduler._finish_goal_turn(
                     error=self.error or self.scheduler._last_turn_errored,
                     cancelled=self.cancelled or self.scheduler._last_turn_cancelled,
                 )
-            )
+                if self._managed_owner is not None:
+                    self._managed_owner.finish_turn(
+                        str(self.output) if self.output is not None else None,
+                        paused=self.scheduler._last_turn_paused,
+                        error=self.error or self.scheduler._last_turn_errored,
+                        cancelled=self.cancelled or self.scheduler._last_turn_cancelled,
+                    )
+
+            self._finish_task = asyncio.create_task(finish_owned())
         await _await_owned_task(self._finish_task)
 
     def _reset_contexts(self) -> None:
+        if self._sandbox_settings_token is not None:
+            from ..harness.sandbox_settings import reset_sandbox_settings_context
+
+            reset_sandbox_settings_context(self._sandbox_settings_token)
+            self._sandbox_settings_token = None
         if self._permission_session_token is not None:
             reset_permission_session_id(self._permission_session_token)
             self._permission_session_token = None
@@ -424,6 +470,9 @@ class _GoalTurnLifecycle:
         if self._plugin_token is not None:
             reset_plugin_root(self._plugin_token)
             self._plugin_token = None
+        if self._managed_scope is not None:
+            self._managed_scope.__exit__(None, None, None)
+            self._managed_scope = None
 
 
 async def _run_sync_and_join(function) -> Any:
@@ -548,6 +597,10 @@ _ERROR_COPY: dict[ApiErrorCategory, tuple[str, str]] = {
     ApiErrorCategory.OVERLOADED: ("Provider is overloaded", f"Try again shortly · {_SWITCH_MODEL}"),
     ApiErrorCategory.SERVER: ("Provider server error", f"Try again shortly · {_SWITCH_MODEL}"),
     ApiErrorCategory.AUTH: ("Authentication failed", "Check your API key, or run koder auth login"),
+    ApiErrorCategory.PROVIDER_BINDING: (
+        "Provider OAuth binding required",
+        "Use /vault unlock, then /vault bind-provider <provider>",
+    ),
     ApiErrorCategory.GITHUB_COPILOT_AUTH: (
         "GitHub Copilot sign-in expired",
         "Run koder auth login github_copilot, then send again",
@@ -929,10 +982,20 @@ class AgentScheduler:
         plugin_root: str | Path | None = None,
         agent_service: Any = None,
         queued_input: QueuedInputManager | None = None,
+        settings_origin: str | Path | None = None,
     ):
         runtime_cwd = Path(project_root or os.getcwd()).expanduser().resolve()
+        if settings_origin is None:
+            from ..harness.sandbox.profile import remembered_settings_origin
+
+            remembered_origin = remembered_settings_origin(runtime_cwd, session_id)
+            if remembered_origin != runtime_cwd:
+                settings_origin = remembered_origin
         self.session = EnhancedSQLiteSession(session_id=session_id)
         self.project_root = runtime_cwd
+        self.settings_origin = (
+            Path(settings_origin).resolve() if settings_origin is not None else None
+        )
         self.plugin_root = (
             get_plugin_root() if plugin_root is None else Path(plugin_root).expanduser()
         )
@@ -952,10 +1015,17 @@ class AgentScheduler:
             for tool in base_tools
         ]
         self.dev_agent = None  # Will be initialized in async method
+        self.sandbox = None
+        self.composition = None
+        self._sandbox_checked = False
+        self._sandbox_turn_number = 0
         self.streaming = streaming
         self.permission_service = permission_service
         self._agent_service = agent_service
         self._owns_agent_service = agent_service is None
+        self._managed_session_context = None
+        self._managed_session_owner = None
+        self._managed_claim_checked = False
         # Interactive approver seam: when a call requires approval, this callback
         # (tool_name, arguments, decision) -> "allow"/"always"/"deny" is consulted
         # by enforce_tool_permission. Passing it through to the permission context
@@ -964,7 +1034,9 @@ class AgentScheduler:
         self.approver = approver
         # Create hooks that wrap display hooks with permission checking
         display_hooks = get_display_hooks(streaming_mode=streaming)
-        if agent_definition is not None:
+        if agent_definition is not None and not (
+            agent_definition.handoffs or agent_definition.agent_tools
+        ):
             self.hooks = SubagentLifecycleHooks(
                 agent_definition=agent_definition,
                 cwd=runtime_cwd,
@@ -1031,6 +1103,8 @@ class AgentScheduler:
         self.goal_runtime = GoalRuntime(session_id=session_id, store=self.goal_store)
         self._last_turn_cancelled = False
         self._last_turn_errored = False
+        self._last_turn_paused = False
+        self._last_sandbox_approvals = []
         self._cancelled_stream_settlement: asyncio.Future[Any] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
         self._background_shell_cleanup_ids: frozenset[str] | None = None
@@ -1092,7 +1166,24 @@ class AgentScheduler:
         return ""
 
     async def _ensure_agent_initialized(self):
+        """Initialization may need the same explicit approvals as a model turn."""
+        from ..tools.permission_context import get_tool_permission_context
+
+        if get_tool_permission_context() is not None:
+            return await self._initialize_agent()
+        service = getattr(self, "permission_service", None)
+        approver = getattr(self, "approver", None)
+        if service is None and approver is None:
+            return await self._initialize_agent()
+        token = set_tool_permission_context(service, approver=approver)
+        try:
+            return await self._initialize_agent()
+        finally:
+            reset_tool_permission_context(token)
+
+    async def _initialize_agent(self):
         """Initialize the agent after attempting the legacy import once."""
+        self._claim_managed_session()
         if not self._migration_done:
             try:
                 await migrate_legacy_sessions(self.session.db_path)
@@ -1109,6 +1200,9 @@ class AgentScheduler:
             self._migration_done = True
 
         if not self._agent_initialized:
+            origin = getattr(self, "project_root", None) or Path.cwd()
+            settings_origin = getattr(self, "settings_origin", None)
+            self.composition = getattr(self, "composition", None)
             instructions_override = None
             model_override = None
             name = "Koder"
@@ -1123,6 +1217,44 @@ class AgentScheduler:
             else:
                 instructions_override = self.instructions_override
             with plugin_root_scope(self.plugin_root):
+                if not getattr(self, "_sandbox_checked", False):
+                    from ..harness.sandbox_settings import (
+                        agent_sandbox_options,
+                        create_sandbox_for_agent,
+                    )
+
+                    self.sandbox = await create_sandbox_for_agent(
+                        origin=origin,
+                        history=getattr(self, "session", None),
+                        tools=self.tools,
+                        control_runtime=self._agent_service.sandbox_runtime
+                        if getattr(self, "_agent_service", None) is not None
+                        else None,
+                        **agent_sandbox_options(
+                            self.agent_definition,
+                            origin=origin,
+                            settings_origin=settings_origin,
+                        ),
+                    )
+                    self._sandbox_checked = True
+                    if self.sandbox is not None:
+                        source = self.sandbox.settings_origin
+                        self.settings_origin = source if source != origin else None
+                if (
+                    self.sandbox is not None
+                    and self.agent_definition is not None
+                    and (self.agent_definition.handoffs or self.agent_definition.agent_tools)
+                ):
+                    from ..harness.agents.native_graph import prepare_root_authority
+
+                    await run_sync_owned(
+                        prepare_root_authority,
+                        definition=self.agent_definition,
+                        sandbox=self.sandbox,
+                        origin=origin,
+                        settings_origin=settings_origin,
+                        history=self.session,
+                    )
                 dev_agent = await create_dev_agent(
                     self.tools,
                     name=name,
@@ -1139,26 +1271,39 @@ class AgentScheduler:
                         if self.agent_definition is not None
                         else None
                     ),
+                    **({"sandbox": self.sandbox} if self.sandbox is not None else {}),
                 )
+                if self.agent_definition is not None and (
+                    self.agent_definition.handoffs or self.agent_definition.agent_tools
+                ):
+                    from ..harness.agents.native_graph import create_native_graph
+
+                    try:
+                        self.composition = await create_native_graph(
+                            definition=self.agent_definition,
+                            root_agent=dev_agent,
+                            root_sandbox=self.sandbox,
+                            origin=origin,
+                            settings_origin=settings_origin,
+                            history=self.session,
+                            definitions=getattr(self, "agent_definitions", None),
+                        )
+                    except BaseException:
+                        from ..harness.agents.service import _cleanup_agent_mcp_servers
+
+                        await _cleanup_agent_mcp_servers(dev_agent, propagate_cancellation=False)
+                        if self.sandbox is not None:
+                            await self.sandbox.aclose()
+                        self.sandbox = None
+                        self._sandbox_checked = False
+                        raise
+                    dev_agent = self.composition.active_agent
+                    self.sandbox = self.composition.active_node.sandbox
             try:
                 tracked_servers = getattr(dev_agent, "_koder_mcp_servers", None)
-                self._bind_queued_input_to_agent_tools(dev_agent)
-                # Initialize AutoCompactManager with model's context window
-                model_name = model_override or get_model_name()
-                self._context_model_name = model_name
-                context_window = getattr(dev_agent.model, "context_window", None)
-                if not isinstance(context_window, int) or context_window <= 0:
-                    context_window = get_configured_context_window(model_name)
-                max_output_tokens = getattr(dev_agent.model_settings, "max_tokens", None)
-                if not isinstance(max_output_tokens, int) or max_output_tokens < 0:
-                    max_output_tokens = get_maximum_output_tokens(
-                        model_name,
-                        max_context_size=context_window,
-                    )
-                self._auto_compact = AutoCompactManager(
-                    context_window=context_window,
-                    max_output_tokens=max_output_tokens,
-                )
+                for node_agent in self.composition.agents if self.composition else [dev_agent]:
+                    self._bind_queued_input_to_agent_tools(node_agent)
+                self._configure_context_budget(dev_agent, model_override)
             except BaseException:
                 from koder_agent.harness.agents.service import _cleanup_agent_mcp_servers
 
@@ -1169,6 +1314,24 @@ class AgentScheduler:
             self._mcp_servers = tracked_servers if tracked_servers is not None else []
             self._agent_initialized = True
             self._note_prompt_cache_endpoint(dev_agent)
+
+    def _configure_context_budget(self, agent, fallback_model=None):
+        model = agent.model
+        model_name = model if isinstance(model, str) else getattr(model, "model", None)
+        if not isinstance(model_name, str) or not model_name:
+            model_name = fallback_model or get_model_name()
+        self._context_model_name = model_name
+        context_window = getattr(model, "context_window", None)
+        if not isinstance(context_window, int) or context_window <= 0:
+            context_window = get_configured_context_window(model_name)
+        max_output_tokens = getattr(agent.model_settings, "max_tokens", None)
+        if not isinstance(max_output_tokens, int) or max_output_tokens < 0:
+            max_output_tokens = get_maximum_output_tokens(
+                model_name, max_context_size=context_window
+            )
+        self._auto_compact = AutoCompactManager(context_window, max_output_tokens)
+        if self._active_compaction() is not None:
+            self._active_compaction().todo_provider = self._active_todo_preserved_message
 
     def _bind_queued_input_to_agent_tools(self, dev_agent: Any) -> None:
         """Deliver steer messages at every tool boundary, MCP tools included (§13.1).
@@ -1184,6 +1347,39 @@ class AgentScheduler:
         dev_agent.tools = [
             wrap_function_tool_for_queued_input(tool, queued_input) for tool in tools
         ]
+
+    async def refresh_mcp_tools(self) -> bool:
+        """Publish reinitialized MCP schemas on the same agents and workspaces."""
+        from contextlib import nullcontext
+
+        from ..agentic.agent import refresh_dev_agent_mcp_tools
+        from ..agentic.request_context import current_request_context
+        from ..tools.tool_search import _set_deferred_tools
+
+        graph = getattr(self, "composition", None)
+        nodes = list(graph.nodes.values()) if graph is not None else [None]
+        changed = False
+        for node in nodes:
+            agent = node.agent if node is not None else self.dev_agent
+            owner = getattr(agent, "_koder_mcp_servers", None)
+            revision = getattr(owner, "schema_revision", None)
+            if revision is None or revision == getattr(agent, "_koder_mcp_schema_revision", None):
+                continue
+            self._declare_prefix_event("agent_rebuild")
+            with node.scope() if node is not None else nullcontext():
+                context = current_request_context()
+                if context is not None:
+                    declare_prefix_event(context.owner_id, "agent_rebuild")
+                new_tools = await refresh_dev_agent_mcp_tools(agent)
+                if node is not None:
+                    graph.scope_mcp_tools(node, new_tools)
+                self._bind_queued_input_to_agent_tools(agent)
+            changed = True
+        if changed:
+            _set_deferred_tools(
+                self.dev_agent.tools if self.dev_agent._koder_tool_search_enabled else None
+            )
+        return changed
 
     async def _reconnect_unhealthy_mcp_servers(self) -> None:
         """Probe retained MCP servers and reconnect any that dropped.
@@ -1234,6 +1430,7 @@ class AgentScheduler:
         if not asyncio.isfuture(settlement):
             settlement = asyncio.create_task(settlement)
         self._cancelled_stream_settlement = settlement
+        self._cancelled_stream_result = result
 
     async def _await_cancelled_stream_settlement(self) -> None:
         """Wait for late SDK persistence, preserving repeated caller cancellation."""
@@ -1265,12 +1462,19 @@ class AgentScheduler:
             except BaseException:
                 logger.debug("Cancelled stream settlement failed", exc_info=True)
 
+        result = getattr(self, "_cancelled_stream_result", None)
+        self._cancelled_stream_result = None
+        if result is not None:
+            await self._capture_sandbox_failure(asyncio.CancelledError(), result)
+
         if caller_cancelled:
             raise asyncio.CancelledError
 
     async def _generate_title_background(self, user_input: str) -> None:
         """Background task to generate and save session title."""
         try:
+            if self._sandbox_model_admission_error() is not None:
+                return
             # Bound when the task starts: a title finishing after a session
             # switch still records into this session.
             with self.usage_scope(TITLE):
@@ -1308,6 +1512,9 @@ class AgentScheduler:
 
     async def _stage_prompt_layout(self, layout: PromptLayout) -> None:
         """Stage the first turn's layout before the SDK persists that input."""
+        compaction = self._active_compaction()
+        if compaction is not None:
+            compaction.stage_layout(layout)
         stage = getattr(self.session, "stage_prompt_layout", None)
         if not callable(stage):
             return
@@ -1430,6 +1637,11 @@ class AgentScheduler:
         """
         async with self._turn_lock:
             with skill_invocation_scope(), console_output_scope(render_output):
+                from ..harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+                continuing = user_input == CONTINUE_SANDBOX_RUN
+                if not continuing:
+                    self._sandbox_turn_number = getattr(self, "_sandbox_turn_number", 0) + 1
                 # Bind file checkpointing to this session and open a new checkpoint
                 # for this user turn, so file tools snapshot pre-edit content that
                 # /rewind (code mode) can restore. Hidden goal continuations below
@@ -1438,7 +1650,8 @@ class AgentScheduler:
                     from ..harness import checkpoint as _checkpoint
 
                     _checkpoint.set_active_session(self.session.session_id)
-                    _checkpoint.begin_turn()
+                    if not continuing:
+                        _checkpoint.begin_turn()
                 except Exception:
                     logger.debug("Failed to begin file checkpoint turn", exc_info=True)
 
@@ -1474,6 +1687,8 @@ class AgentScheduler:
         token_baseline = self._goal_cumulative_tokens()
         continuations = 0
         while continuations < max_continuations:
+            if getattr(getattr(self, "sandbox", None), "pending_run", None) is not None:
+                break
             # Primary guard: stop once the continuation turns have collectively
             # spent more than the configured token budget beyond the baseline.
             if max_tokens and (self._goal_cumulative_tokens() - token_baseline) > max_tokens:
@@ -1523,7 +1738,7 @@ class AgentScheduler:
         try:
             async with escape_listener(on_escape=handle_escape, enabled=esc_enabled):
                 async with _GoalTurnLifecycle(self) as goal_turn:
-                    return await self._run_turn_unlocked(
+                    goal_turn.output = await self._run_turn_unlocked(
                         user_input,
                         render_output=render_output,
                         streaming_ui=streaming_ui,
@@ -1531,6 +1746,7 @@ class AgentScheduler:
                         prepared_turn=prepared_turn,
                         goal_turn=goal_turn,
                     )
+                    return goal_turn.output
         except asyncio.CancelledError:
             if cancellation_scope.is_cancelled:
                 self._last_turn_cancelled = True
@@ -1562,7 +1778,7 @@ class AgentScheduler:
         """
         if goal_turn is None:
             async with _GoalTurnLifecycle(self) as owned_goal_turn:
-                return await self._run_turn_unlocked(
+                owned_goal_turn.output = await self._run_turn_unlocked(
                     user_input,
                     render_output=render_output,
                     streaming_ui=streaming_ui,
@@ -1570,6 +1786,7 @@ class AgentScheduler:
                     prepared_turn=prepared_turn,
                     goal_turn=owned_goal_turn,
                 )
+                return owned_goal_turn.output
 
         turn_user_input = user_input
 
@@ -1582,12 +1799,26 @@ class AgentScheduler:
         await self._ensure_agent_initialized()
         # Best-effort: reconnect any MCP server that dropped since the last turn.
         await self._reconnect_unhealthy_mcp_servers()
+        await self.refresh_mcp_tools()
 
         if self.dev_agent is None:
             goal_turn.mark_error()
             if render_output:
                 console.print("[dim red]Agent not initialized[/dim red]")
             return "Agent not initialized"
+
+        from ..harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+        resuming = user_input == CONTINUE_SANDBOX_RUN
+        if notice := self._sandbox_pause_notice(user_input):
+            return notice
+
+        if error := self._sandbox_model_admission_error():
+            goal_turn.mark_error()
+            response = f"Execution error: {error}\n\nPlease provide new instructions."
+            if render_output:
+                print_reflowable(console, Text(response, style="red"))
+            return response
 
         try:
             await self._check_prompt_cache_settings()
@@ -1611,7 +1842,8 @@ class AgentScheduler:
                 print_reflowable(console, Text(cost_error, style="red"))
             return cost_error
 
-        await self._repair_unreplayable_session_items()
+        if not resuming:
+            await self._repair_unreplayable_session_items()
         if cancellation_scope is not None:
             cancellation_scope.raise_if_cancelled()
 
@@ -1621,15 +1853,17 @@ class AgentScheduler:
         # Reject an intrinsically impossible input before either auxiliary call
         # can reach a provider.
         history = await self.session.get_items()
-        first_turn = not history and self._title_generation_task is None
-        turn = prepared_turn
+        first_turn = not resuming and not history and self._title_generation_task is None
+        turn = None if resuming else prepared_turn
         if turn is None and first_turn:
             turn = self._direct_first_turn(user_input, multimodal_input)
-        if prepared_turn is not None:
+        if prepared_turn is not None and not resuming:
             # The prepared turn holds the entry's whole task, images included.
             entry_input = prepared_turn.plain_input()
         else:
-            entry_input = multimodal_input if multimodal_input is not None else user_input
+            entry_input = (
+                "" if resuming else multimodal_input if multimodal_input is not None else user_input
+            )
 
         initial_run_input, _ = self._first_turn_input(turn, entry_input)
         initial_estimate = await self._estimate_main_call_preflight(
@@ -1661,7 +1895,8 @@ class AgentScheduler:
         run_input, layout = self._first_turn_input(turn, entry_input)
 
         try:
-            await self._preflight_main_model_call(run_input)
+            if not resuming:
+                await self._preflight_main_model_call(run_input)
         except ContextPreflightError as error:
             goal_turn.mark_error()
             response = str(error)
@@ -1700,26 +1935,33 @@ class AgentScheduler:
             # The run's model requests record into this session as they finish.
             with self.usage_scope(MAIN, agent_run=True), request_context_scope(prompt_cache):
                 with skill_run_scope(self.hooks) as run_hooks:
-                    coro = Runner.run(
+                    config = await self._sandbox_run_config(user_input)
+                    sdk_input = await self._sandbox_run_input(user_input, run_input)
+                    coro = self._runner_run(
                         self.dev_agent,
-                        run_input,  # Just current input - session handles history
+                        sdk_input,
                         session=self.session,  # Automatic history management
-                        run_config=RunConfig(),
+                        run_config=config,
                         hooks=run_hooks,
                         max_turns=get_max_turns(),
                     )
-                    if turn_timeout > 0:
-                        result = await asyncio.wait_for(
-                            await_with_turn_cancellation(coro),
-                            timeout=turn_timeout,
-                        )
-                    else:
-                        result = await await_with_turn_cancellation(coro)
+                    try:
+                        if turn_timeout > 0:
+                            result = await asyncio.wait_for(
+                                await_with_turn_cancellation(coro),
+                                timeout=turn_timeout,
+                            )
+                        else:
+                            result = await await_with_turn_cancellation(coro)
+                    except BaseException as error:
+                        await self._capture_sandbox_failure(error)
+                        raise
+                    pause_notice = await self._capture_sandbox_result(result)
                 # Capture token usage from result
                 await self._capture_usage(result)
 
             # Filter output for security
-            turn_response = self._filter_output(result.final_output)
+            turn_response = self._filter_output(pause_notice or result.final_output)
 
             # Clean response output without heavy panels
             if render_output:
@@ -1746,6 +1988,8 @@ class AgentScheduler:
             except Exception as e:
                 if (
                     not context_overflow_retried
+                    and not resuming
+                    and not self._uses_sdk_compaction()
                     and _is_context_overflow_error(e)
                     and self._auto_compact is not None
                     and not self._auto_compact.is_circuit_broken()
@@ -1820,12 +2064,16 @@ class AgentScheduler:
         turn_timeout = get_turn_timeout()
         async with self._turn_lock:
             with skill_invocation_scope(), console_output_scope(False):
+                from ..harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+                if user_input != CONTINUE_SANDBOX_RUN:
+                    self._sandbox_turn_number = getattr(self, "_sandbox_turn_number", 0) + 1
                 deadline = (
                     asyncio.get_running_loop().time() + turn_timeout if turn_timeout > 0 else None
                 )
 
                 async def run_turn(prompt: str, turn: PreparedUserTurn | None = None) -> str:
-                    async with _GoalTurnLifecycle(self):
+                    async with _GoalTurnLifecycle(self) as goal_turn:
                         turn_coro = self._handle_stream_json_unlocked(
                             prompt,
                             on_event=on_event,
@@ -1833,12 +2081,14 @@ class AgentScheduler:
                             prepared_turn=turn,
                         )
                         if deadline is None:
-                            return await turn_coro
+                            goal_turn.output = await turn_coro
+                            return goal_turn.output
                         remaining = deadline - asyncio.get_running_loop().time()
                         if remaining <= 0:
                             turn_coro.close()
                             raise asyncio.TimeoutError
-                        return await asyncio.wait_for(turn_coro, timeout=remaining)
+                        goal_turn.output = await asyncio.wait_for(turn_coro, timeout=remaining)
+                        return goal_turn.output
 
                 response = await run_turn(user_input, prepared_turn)
 
@@ -1860,21 +2110,33 @@ class AgentScheduler:
         await self._ensure_agent_initialized()
         # Best-effort: reconnect any MCP server that dropped since the last turn.
         await self._reconnect_unhealthy_mcp_servers()
+        await self.refresh_mcp_tools()
 
         if self.dev_agent is None:
             raise RuntimeError("Agent not initialized")
+        from ..harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+        resuming = user_input == CONTINUE_SANDBOX_RUN
+        if notice := self._sandbox_pause_notice(user_input):
+            return notice
+        if error := self._sandbox_model_admission_error():
+            self._last_turn_errored = True
+            response = f"Execution error: {error}"
+            on_event({"type": "error", "error": response})
+            return response
         await self._check_prompt_cache_settings()
 
-        await self._repair_unreplayable_session_items()
+        if not resuming:
+            await self._repair_unreplayable_session_items()
 
         history = await self.session.get_items()
-        first_turn = not history and self._title_generation_task is None
-        turn = prepared_turn
+        first_turn = not resuming and not history and self._title_generation_task is None
+        turn = None if resuming else prepared_turn
         if turn is None and first_turn:
             turn = self._direct_first_turn(user_input, None)
         # Stream-json never recalls memories; only a project context can
         # structure its first turn.
-        run_input, layout = self._first_turn_input(turn, user_input)
+        run_input, layout = self._first_turn_input(turn, "" if resuming else user_input)
 
         initial_estimate = await self._estimate_main_call_preflight(run_input, history_tokens=0)
         if not initial_estimate.fits:
@@ -1884,7 +2146,8 @@ class AgentScheduler:
             return response
 
         try:
-            await self._preflight_main_model_call(run_input)
+            if not resuming:
+                await self._preflight_main_model_call(run_input)
         except ContextPreflightError as error:
             self._last_turn_errored = True
             response = str(error)
@@ -1910,11 +2173,13 @@ class AgentScheduler:
                 self.usage_scope(MAIN, agent_run=True) as run_usage,
                 request_context_scope(prompt_cache),
             ):
-                result = Runner.run_streamed(
+                config = await self._sandbox_run_config(user_input)
+                sdk_input = await self._sandbox_run_input(user_input, run_input)
+                result = self._runner_run_streamed(
                     self.dev_agent,
-                    run_input,
+                    sdk_input,
                     session=self.session,
-                    run_config=RunConfig(),
+                    run_config=config,
                     hooks=run_hooks,
                     max_turns=get_max_turns(),
                 )
@@ -2014,9 +2279,13 @@ class AgentScheduler:
                         },
                     }
                     on_event(payload)
+            pause_notice = await self._capture_sandbox_result(result)
         except asyncio.CancelledError:
             if result is not None:
                 self._retain_cancelled_stream_settlement(result)
+            raise
+        except Exception as error:
+            await self._capture_sandbox_failure(error, result)
             raise
         finally:
             skill_scope.close()
@@ -2024,6 +2293,22 @@ class AgentScheduler:
                 await self._capture_available_usage(result, run_usage)
 
         # Check session cost ceiling after each headless turn
+        if notice := pause_notice:
+            for row in self._last_sandbox_approvals:
+                on_event(
+                    {
+                        "type": "stream_event",
+                        "event": {
+                            "type": "approval_requested",
+                            "approval_id": row["id"],
+                            "tool_name": row["tool"],
+                            "call_id": row["call_id"],
+                            "arguments": row["arguments"],
+                        },
+                    }
+                )
+            on_event({"type": "sandbox_paused", "approvals": self._last_sandbox_approvals})
+            return notice
         cost_error = self._check_session_cost_limit()
         if cost_error:
             self._last_turn_errored = True
@@ -2192,11 +2477,30 @@ class AgentScheduler:
         try:
             # The streamed run's task inherits this session's usage scope.
             with self.usage_scope(MAIN, agent_run=True) as run_usage:
-                result = Runner.run_streamed(
+                config = await self._sandbox_run_config(user_input)
+                sdk_input = await self._sandbox_run_input(user_input, run_input)
+                pending = getattr(self._sandbox_workflow(), "pending_run", None)
+                if pending is not None and pending.data["phase"] == "executing":
+                    # The SDK resumes the approved call without emitting its old call event.
+                    display_manager.strict_identity = True
+                    for row in pending.data["approvals"]:
+                        display_manager.handle_tool_called(
+                            SimpleNamespace(
+                                raw_item=SimpleNamespace(
+                                    name=row["tool"],
+                                    call_id=row["call_id"],
+                                    arguments=row["arguments"],
+                                )
+                            )
+                        )
+                        display_manager.active_tool_calls[row["call_id"]].rejected = (
+                            pending.data["decisions"][row["id"]] == "rejected"
+                        )
+                result = self._runner_run_streamed(
                     self.dev_agent,
-                    run_input,  # Just current input - session handles history
+                    sdk_input,
                     session=self.session,  # Automatic history management
-                    run_config=RunConfig(),
+                    run_config=config,
                     hooks=run_hooks,
                     max_turns=get_max_turns(),
                 )
@@ -2399,6 +2703,13 @@ class AgentScheduler:
                         await consume_stream_events(live.refresh)
                 else:
                     await consume_stream_events(refresh_external_display)
+                if execution_error is not None:
+                    await self._capture_sandbox_failure(execution_error, result)
+                pause_notice = (
+                    await self._capture_sandbox_result(result)
+                    if execution_error is None and not cancellation_scope.is_cancelled
+                    else None
+                )
             except asyncio.CancelledError:
                 self._retain_cancelled_stream_settlement(result)
                 await self._capture_available_usage(result, run_usage)
@@ -2501,6 +2812,17 @@ class AgentScheduler:
 
             # Return partial text for session history
             return partial_text or "Operation cancelled. You can provide additional instructions."
+
+        if pause_notice:
+            for item in result.interruptions:
+                display_manager.handle_tool_approval(item)
+            display_manager.handle_notice(pause_notice, source_id="sandbox-run-pause")
+            if semantic_ui is not None:
+                refresh_external_display()
+                finish_external_display()
+            elif render_console:
+                print_reflowable(console, display_manager.get_display_content())
+            return pause_notice
 
         if semantic_ui is not None:
             final_response = display_manager.get_final_text()
@@ -2659,6 +2981,9 @@ class AgentScheduler:
     async def _estimate_session_tokens(self) -> int:
         """Estimate tokens persisted in the conversation session."""
         session_items = await self.session.get_items()
+        if self._uses_sdk_compaction():
+            await self._active_compaction().refresh_pins()
+            session_items = self._active_compaction().project(session_items)
         if not session_items:
             return 0
         complete_item_estimate = estimate_messages_tokens(
@@ -2713,6 +3038,10 @@ class AgentScheduler:
             return estimate
         if not estimate.history_recoverable:
             raise ContextPreflightError(estimate, subject="Current input")
+        if self._uses_sdk_compaction():
+            raise ContextPreflightError(
+                estimate, subject="Request history (use /compact before continuing)"
+            )
         if self._auto_compact is None or self._auto_compact.is_circuit_broken():
             raise ContextPreflightError(estimate, subject="Request history")
 
@@ -2721,6 +3050,16 @@ class AgentScheduler:
         if not compacted_estimate.fits:
             raise ContextPreflightError(compacted_estimate, subject="Request after compaction")
         return compacted_estimate
+
+    def _uses_sdk_compaction(self):
+        return getattr(self._active_compaction(), "enabled", False) is True
+
+    def _active_compaction(self):
+        graph = getattr(self, "composition", None)
+        if graph is not None:
+            return graph.compaction
+        sandbox = getattr(self, "sandbox", None)
+        return getattr(sandbox, "compaction", None)
 
     async def refresh_context_usage_from_session(
         self,
@@ -2735,6 +3074,9 @@ class AgentScheduler:
             except Exception:
                 session_items = []
 
+        if self._uses_sdk_compaction():
+            await self._active_compaction().refresh_pins()
+            session_items = self._active_compaction().project(session_items)
         session_tokens = estimate_messages_tokens(session_items) if session_items else 0
         context_tokens = self._estimate_static_context_tokens() + session_tokens
         self.usage_tracker.session_usage.current_context_tokens = context_tokens
@@ -3035,7 +3377,14 @@ class AgentScheduler:
             self._save_usage_snapshot()
 
             # Check auto-compact threshold
-            if self._auto_compact and context_tokens:
+            interruptions = getattr(result, "interruptions", None)
+            paused = isinstance(interruptions, list) and bool(interruptions)
+            if (
+                self._auto_compact
+                and context_tokens
+                and not paused
+                and not self._uses_sdk_compaction()
+            ):
                 if self._auto_compact.should_compact(context_tokens):
                     await self._run_auto_compact()
 
@@ -3210,6 +3559,8 @@ class AgentScheduler:
         ``same_prefix=False`` skips the same-prefix summary (design 7.2.1), as
         after the provider refused this history as too long for the main model.
         """
+        if self._uses_sdk_compaction():
+            return
         try:
             items = await self.session.get_items()
             # Keep only items worth summarizing so compacted history stays small.
@@ -3220,7 +3571,7 @@ class AgentScheduler:
             context_before = await self.refresh_context_usage_from_session(
                 [item for item in items if isinstance(item, dict)]
             )
-            self._dispatch_compact_hooks(
+            await self._dispatch_compact_hooks(
                 "PreCompact",
                 {
                     "event": "PreCompact",
@@ -3295,7 +3646,7 @@ class AgentScheduler:
 
                 self._auto_compact.record_success()
 
-                self._dispatch_compact_hooks(
+                await self._dispatch_compact_hooks(
                     "PostCompact",
                     {
                         "event": "PostCompact",
@@ -3355,8 +3706,7 @@ class AgentScheduler:
             logger.debug("Post-compact file restoration failed", exc_info=True)
             return []
 
-    @staticmethod
-    def _dispatch_compact_hooks(event_name: str, payload: dict) -> None:
+    async def _dispatch_compact_hooks(self, event_name: str, payload: dict) -> None:
         """Best-effort PreCompact/PostCompact dispatch for automatic compaction.
 
         Matches the payload contract of the manual /compact command with
@@ -3365,14 +3715,13 @@ class AgentScheduler:
         try:
             from pathlib import Path
 
-            from koder_agent.harness.hooks.runtime import dispatch_command_hooks
+            from koder_agent.harness.hooks.runtime import dispatch_command_hooks_async
+            from koder_agent.harness.sandbox.control import workspace_authority_scope
 
-            dispatch_command_hooks(
-                cwd=Path.cwd(),
-                event_name=event_name,
-                match_value="auto",
-                payload=payload,
-            )
+            with workspace_authority_scope(getattr(self, "sandbox", None)):
+                await dispatch_command_hooks_async(
+                    cwd=Path.cwd(), event_name=event_name, match_value="auto", payload=payload
+                )
         except Exception:
             logger.debug("%s hook dispatch failed", event_name, exc_info=True)
 
@@ -3392,10 +3741,35 @@ class AgentScheduler:
             return
         if not self._session_memory.should_extract(context_tokens, tool_call_count):
             return
-        self._session_memory_task = asyncio.create_task(
-            self._run_session_memory_extraction(context_tokens, tool_call_count),
-            context=contextvars.Context(),
-        )
+        from ..harness.sandbox.control import workspace_authority_scope
+
+        graph = getattr(self, "composition", None)
+        sandbox = graph.active_node.sandbox if graph is not None else getattr(self, "sandbox", None)
+        control = getattr(sandbox, "control", None)
+        admission = None
+        if control is not None:
+            control.require_model()
+            admission = control.capture()
+
+        def provider_context():
+            # Capture only this node and its current consumer in a fresh context;
+            # later handoffs/rebinds cannot lend this job another owner's grant.
+            with workspace_authority_scope(sandbox):
+                return contextvars.copy_context()
+
+        context = contextvars.Context().run(provider_context)
+
+        async def extract():
+            if control is not None:
+                control.recheck(admission)
+            await self._run_session_memory_extraction(context_tokens, tool_call_count)
+
+        task = self._session_memory_task = asyncio.create_task(extract(), context=context)
+        if control is not None:
+            # History/config preparation can await before the provider captures
+            # its own request admission. Revoke that pending work at this epoch.
+            remove = control.add_revoker(task.cancel)
+            task.add_done_callback(lambda _task: remove())
 
     async def _stop_session_memory_extraction(self) -> None:
         """Wait a bounded time for a running extraction, then cancel it.
@@ -3413,6 +3787,130 @@ class AgentScheduler:
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+    async def _sandbox_run_config(self, user_input: str = ""):
+        from ..harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+        sandbox = self._sandbox_workflow()
+        if sandbox is None:
+            return RunConfig()
+        if user_input == CONTINUE_SANDBOX_RUN:
+            return await sandbox.run_config(advance=False)
+        return await sandbox.run_config(checkpoint=max(1, getattr(self, "_sandbox_turn_number", 1)))
+
+    def _sandbox_pause_notice(self, user_input):
+        from ..harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+        sandbox = self._sandbox_workflow()
+        pending = sandbox.pending_run if sandbox is not None else None
+        if pending is None:
+            if user_input == CONTINUE_SANDBOX_RUN:
+                self._last_turn_errored = True
+                return "This conversation has no paused sandbox run."
+            return None
+        if user_input == CONTINUE_SANDBOX_RUN and pending.ready:
+            return None
+        if user_input != CONTINUE_SANDBOX_RUN:
+            self._sandbox_turn_number = max(0, getattr(self, "_sandbox_turn_number", 1) - 1)
+        self._last_turn_paused = pending.resumable
+        self._last_turn_errored = not pending.resumable
+        self._last_sandbox_approvals = pending.data["approvals"]
+        return pending.summary()
+
+    async def _sandbox_run_input(self, user_input, ordinary_input):
+        from ..harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+        if user_input == CONTINUE_SANDBOX_RUN:
+            return await self._sandbox_workflow().resume_input(self.dev_agent)
+        return ordinary_input
+
+    async def _capture_sandbox_result(self, result):
+        sandbox = self._sandbox_workflow()
+        if sandbox is None:
+            return None
+        notice = await sandbox.capture_result(result, agent=self.dev_agent)
+        self._adopt_sandbox_agent()
+        if notice:
+            self._last_turn_paused = True
+            self._last_sandbox_approvals = sandbox.pending_run.data["approvals"]
+        return notice
+
+    def _adopt_sandbox_agent(self):
+        if getattr(self, "composition", None) is not None:
+            changed_agent = self.dev_agent is not self.composition.active_agent
+            self.dev_agent = self.composition.active_agent
+            self.sandbox = self.composition.active_node.sandbox
+            if changed_agent:
+                self._configure_context_budget(self.dev_agent)
+            self._instruction_context_tokens_cache = None
+            self._tool_schema_tokens_cache = None
+            self._static_context_tokens_cache = None
+
+    async def _capture_sandbox_failure(self, error, result=None):
+        sandbox = self._sandbox_workflow()
+        if sandbox is not None:
+            await sandbox.capture_failure(error, result)
+            self._adopt_sandbox_agent()
+
+    async def close_sandbox(self):
+        sandbox = self._sandbox_workflow()
+        if sandbox is not None:
+            from ..tools.permission_context import get_tool_permission_context
+
+            token = None
+            if get_tool_permission_context() is None:
+                token = set_tool_permission_context(
+                    getattr(self, "permission_service", None),
+                    approver=getattr(self, "approver", None),
+                )
+            try:
+                await sandbox.aclose()
+            except Exception:
+                self._last_turn_errored = True
+                raise
+            finally:
+                if token is not None:
+                    reset_tool_permission_context(token)
+            self.sandbox = None
+            self.composition = None
+        self._sandbox_checked = False
+
+    def _sandbox_workflow(self):
+        return getattr(self, "composition", None) or getattr(self, "sandbox", None)
+
+    def _sandbox_model_admission_error(self) -> str | None:
+        """Keep first-turn auxiliary calls behind the active workspace's gate."""
+        graph = getattr(self, "composition", None)
+        sandbox = graph.active_node.sandbox if graph is not None else getattr(self, "sandbox", None)
+        control = getattr(sandbox, "control", None)
+        if control is not None:
+            try:
+                control.require_model()
+            except PermissionError as error:
+                return _format_execution_error(error)
+        return None
+
+    async def _runner_run(self, *args, **kwargs):
+        from ..harness.sandbox.control import workspace_authority_scope
+
+        graph = getattr(self, "composition", None)
+        if graph is None:
+            with workspace_authority_scope(getattr(self, "sandbox", None)):
+                return await Runner.run(*args, **kwargs)
+        kwargs["hooks"] = graph.runner_hooks(kwargs.get("hooks"))
+        with graph.invocation():
+            return await Runner.run(*args, **kwargs)
+
+    def _runner_run_streamed(self, *args, **kwargs):
+        from ..harness.sandbox.control import workspace_authority_scope
+
+        graph = getattr(self, "composition", None)
+        if graph is None:
+            with workspace_authority_scope(getattr(self, "sandbox", None)):
+                return Runner.run_streamed(*args, **kwargs)
+        kwargs["hooks"] = graph.runner_hooks(kwargs.get("hooks"))
+        with graph.invocation():
+            return Runner.run_streamed(*args, **kwargs)
 
     async def _run_session_memory_extraction(
         self, context_tokens: int, tool_call_count: int
@@ -3480,6 +3978,40 @@ class AgentScheduler:
             self._agent_service = AgentService(permission_service=self.permission_service)
         return self._agent_service
 
+    def _claim_managed_session(self):
+        if getattr(self, "_managed_claim_checked", False):
+            return getattr(self, "_managed_session_owner", None)
+        session_id = getattr(getattr(self, "session", None), "session_id", None)
+        service = getattr(self, "_agent_service", None)
+        if (
+            service is None
+            and isinstance(session_id, str)
+            and session_id.startswith("subagent-agent-")
+        ):
+            service = self.get_agent_service()
+        if service is not None and callable(
+            inspect.getattr_static(service, "foreground_session", None)
+        ):
+            context = service.foreground_session(
+                session_id,
+                agent_definition=getattr(self, "agent_definition", None),
+                cwd=getattr(self, "project_root", None) or Path.cwd(),
+                settings_origin=getattr(self, "settings_origin", None),
+            )
+            if context is not None:
+                owner = context.__enter__()
+                self._managed_session_context = context
+                self._managed_session_owner = owner
+        self._managed_claim_checked = True
+        return getattr(self, "_managed_session_owner", None)
+
+    def _release_managed_session(self):
+        context = getattr(self, "_managed_session_context", None)
+        self._managed_session_context = None
+        self._managed_session_owner = None
+        if context is not None:
+            context.__exit__(None, None, None)
+
     def prepare_uncommitted_cleanup(self) -> None:
         """Mark an aborted replacement as owning no pre-existing shells."""
         if self._background_shell_cleanup_ids is None:
@@ -3515,8 +4047,10 @@ class AgentScheduler:
         )
         await self._cleanup_guard("title generation task", self._stop_title_generation)
         await self._cleanup_guard("session memory extraction", self._stop_session_memory_extraction)
-        await self._cleanup_guard("owned agent service", self._stop_owned_agent_service)
+        await self._cleanup_guard("sandbox workspace", self.close_sandbox)
         await self._cleanup_guard("MCP agent reset", self.reset_agent)
+        await self._cleanup_guard("managed session lease", self._release_managed_session)
+        await self._cleanup_guard("owned agent service", self._stop_owned_agent_service)
         await self._cleanup_guard("background shells", self._stop_background_shells)
         await self._cleanup_guard("goal store", self.goal_store.close)
         await self._cleanup_guard("session", self._close_session)
@@ -3572,6 +4106,8 @@ class AgentScheduler:
 
     async def reset_agent(self):
         """Dispose the current agent so config changes apply on the next prompt."""
+        if getattr(self, "composition", None) is not None:
+            await self.close_sandbox()
         retiring = getattr(self, "_cleanup_task", None) is not None
         if not retiring and (
             getattr(self, "dev_agent", None) is not None

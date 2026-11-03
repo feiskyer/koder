@@ -75,7 +75,10 @@ class _OwnedOAuthStream:
     async def aclose(self) -> None:
         # New SDK releases also close their input stream, sometimes in a
         # background task. Both owners must join the same physical close.
-        if self._close_task is None:
+        if self._close_task is None or (
+            self._close_task.done()
+            and (self._close_task.cancelled() or self._close_task.exception() is not None)
+        ):
             transport = self.transport
             if transport is None:
                 return
@@ -202,6 +205,8 @@ class OAuthAwareLitellmModel(LitellmModel):
 
         ``koder_binding`` renders the request for its prompt-cache owner.
         """
+        from koder_agent.auth.copilot_fallback import needs_managed_fallback
+        from koder_agent.auth.copilot_session import uses_vault_copilot
         from koder_agent.auth.oauth_routing import is_oauth_model
 
         kwargs = dict(
@@ -216,7 +221,11 @@ class OAuthAwareLitellmModel(LitellmModel):
             conversation_id=conversation_id,
             prompt=prompt,
         )
-        if not is_oauth_model(self.model):
+        if (
+            not is_oauth_model(self.model)
+            and not uses_vault_copilot(self.model)
+            and not needs_managed_fallback(self.model, model_settings.extra_args)
+        ):
             if koder_observation is None and koder_binding is None:
                 return super().stream_response(**kwargs)
             request_model = copy(self)
@@ -358,24 +367,34 @@ class OAuthAwareLitellmModel(LitellmModel):
         prompt: Any | None = None,
     ) -> litellm.types.utils.ModelResponse | tuple[Response, AsyncStream[ChatCompletionChunk]]:
         # Import at the request boundary, not during package/model discovery.
+        from koder_agent.auth.copilot_fallback import managed_fallback, needs_managed_fallback
+        from koder_agent.auth.copilot_native import native_call
+        from koder_agent.auth.copilot_session import call_copilot, uses_vault_copilot
         from koder_agent.auth.oauth_routing import acompletion, is_oauth_model
 
         oauth = is_oauth_model(self.model)
+        managed_copilot = uses_vault_copilot(self.model)
+        managed_fallbacks = needs_managed_fallback(self.model, model_settings.extra_args)
         observation = self._usage_observation()
         binding = self._request_binding()
-        if not oauth and binding is None:
+        if not oauth and not managed_copilot and not managed_fallbacks and binding is None:
             # Nothing to render for an unbound request: the SDK's own, unchanged.
-            result = await super()._fetch_response(
-                system_instructions,
-                input,
-                model_settings,
-                tools,
-                output_schema,
-                handoffs,
-                span,
-                tracing,
-                stream=stream,
-                prompt=prompt,
+            fetch = super()._fetch_response
+            result = await native_call(
+                self.model,
+                lambda: fetch(
+                    system_instructions,
+                    input,
+                    model_settings,
+                    tools,
+                    output_schema,
+                    handoffs,
+                    span,
+                    tracing,
+                    stream=stream,
+                    prompt=prompt,
+                ),
+                request_kwargs=model_settings.extra_args,
             )
             if observation is None:
                 return result
@@ -465,13 +484,24 @@ class OAuthAwareLitellmModel(LitellmModel):
         for name, value in request.body_fields.items():
             # Top-level body fields of the owner's cache policy; a caller's own win.
             extra_kwargs.setdefault(name, value)
-        if oauth and observation is not None:
+        if oauth and observation is not None and not managed_fallbacks:
             # One observer per provider request; routing hands it to the handler only.
             extra_kwargs["koder_usage_observer"] = observation.oauth_observer()
 
         dispatch = acompletion if oauth else litellm.acompletion
         try:
-            result = await dispatch(**request_kwargs, **extra_kwargs)
+            if managed_fallbacks:
+                result = await managed_fallback(
+                    **request_kwargs, **extra_kwargs, koder_observation=observation
+                )
+            elif managed_copilot:
+                result = await call_copilot("chat", **request_kwargs, **extra_kwargs)
+            else:
+                result = await native_call(
+                    self.model,
+                    lambda: dispatch(**request_kwargs, **extra_kwargs),
+                    request_kwargs={**request_kwargs, **extra_kwargs},
+                )
         except Exception as error:
             request.record_rejected(error)
             raise
@@ -482,7 +512,7 @@ class OAuthAwareLitellmModel(LitellmModel):
             result = _SentOnFirstChunk(result, request, settings)
         else:
             request.record_sent(settings)
-        if not oauth and observation is not None:
+        if not oauth and observation is not None and not managed_fallbacks:
             # OAuth handlers report usage themselves; other routes keep LiteLLM's raw usage.
             if isinstance(result, litellm.types.utils.ModelResponse):
                 observation.observe_chat_usage(getattr(result, "usage", None))

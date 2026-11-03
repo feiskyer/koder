@@ -295,6 +295,14 @@ def create_auth_subparsers(subparsers):
         choices=auth_provider_choices,
         help="OAuth provider to revoke",
     )
+    for action in (login_parser, revoke_parser):
+        unlocking = action.add_mutually_exclusive_group()
+        unlocking.add_argument(
+            "--unlock-fd", type=int, help="Protected passphrase descriptor for the migrated Vault"
+        )
+        unlocking.add_argument(
+            "--passphrase", action="store_true", help="Prompt to unlock the migrated Vault"
+        )
 
     # koder auth status [provider]
     status_parser = auth_subparsers.add_parser("status", help="Show OAuth token status")
@@ -359,9 +367,49 @@ def _build_runtime_request_for_test(argv: list[str]):
     return build_runtime_request(argv)
 
 
+def create_vault_subparsers(subparsers):
+    from koder_agent.auth.constants import VAULT_PROVIDERS
+
+    vault = subparsers.add_parser("vault", help="Manage encrypted credentials")
+    actions = vault.add_subparsers(dest="vault_action")
+    for action in ("init", "import", "list", "remove", "migrate-provider", "migrate-mcp"):
+        command = actions.add_parser(action)
+        unlocking = command.add_mutually_exclusive_group()
+        unlocking.add_argument("--unlock-fd", type=int, help="Protected passphrase descriptor")
+        unlocking.add_argument("--passphrase", action="store_true", help="Prompt for a passphrase")
+        if action in {"import", "remove"}:
+            command.add_argument(
+                "credential", help="Credential reference, e.g. vault://github/work"
+            )
+            command.add_argument(
+                "--expected-revision", type=int, help="Require this current revision"
+            )
+        if action == "import":
+            command.add_argument(
+                "--secret-fd", type=int, help="Protected UTF-8 credential descriptor"
+            )
+        if action == "migrate-provider":
+            command.add_argument("provider", choices=VAULT_PROVIDERS)
+        if action == "migrate-mcp":
+            command.add_argument("server", help="Exact configured MCP server name")
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument(
+                "--plugin", dest="mcp_plugin", help="Read this installed plugin's MCP declaration"
+            )
+            selection.add_argument(
+                "--agent-file", dest="mcp_agent_file", help="Read this user or project agent file"
+            )
+
+
 def _build_cli_parser(first_arg: Optional[str]) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Koder - AI Coding Assistant")
     parser.add_argument("--session", "-s", default=None, help="Session ID for context")
+    parser.add_argument(
+        "--vault-unlock-fd",
+        type=int,
+        default=None,
+        help="Unlock this process's Vault from a protected passphrase descriptor",
+    )
     parser.add_argument(
         "--agents",
         default=None,
@@ -505,6 +553,7 @@ def _build_cli_parser(first_arg: Optional[str]) -> argparse.ArgumentParser:
     )
 
     if first_arg in (
+        "vault",
         "mcp",
         "config",
         "auth",
@@ -526,6 +575,7 @@ def _build_cli_parser(first_arg: Optional[str]) -> argparse.ArgumentParser:
         create_review_subparser(subparsers)
         create_completion_subparser(subparsers)
         create_upgrade_subparser(subparsers)
+        create_vault_subparsers(subparsers)
     else:
         parser.add_argument(
             "prompt", nargs="*", help="Prompt text (if not provided, starts interactive mode)"
@@ -539,6 +589,7 @@ def _append_subcommand_help(help_text: str) -> str:
         "",
         "Commands:",
         "  auth                Manage OAuth authentication",
+        "  vault               Manage encrypted credentials",
         "                      auth <login|list|revoke|status>",
         "  mcp                 Manage MCP servers",
         "                      mcp <add|add-json|list|get|remove|approve|reset-project-choices|serve>",
@@ -610,12 +661,15 @@ def _format_fatal_error(error: Exception) -> str:
 
 def run():
     """Run the Koder CLI."""
+    from .auth.copilot_native import install_native_executor
     from .harness.termination import install_termination_handlers
 
     # Kill running tool process trees on SIGHUP/SIGTERM instead of orphaning them.
     install_termination_handlers()
     try:
-        exit_code = asyncio.run(main())
+        with asyncio.Runner() as runner:
+            install_native_executor(runner.get_loop())
+            exit_code = runner.run(main())
         exit(exit_code)
     except (KeyboardInterrupt, EOFError, asyncio.CancelledError):
         # Silently exit on Ctrl+C, Ctrl+D, or task cancellation

@@ -75,8 +75,8 @@ def match_permission_rule(rule: PermissionRule, command: str) -> bool:
 # The derivation below is deliberately CONSERVATIVE: it only widens commands it
 # can positively prove are safe verbs, and refuses to widen anything
 # destructive, privileged, chained, or otherwise ambiguous. When it cannot
-# derive a safe prefix it returns ``None`` and the caller should fall back to an
-# exact rule.
+# derive a safe prefix it returns ``None``. The caller may use an exact rule
+# only when the evaluator can reuse that form; otherwise approval stays one-time.
 
 # Safe base commands whose invocations are widened to a bare-command prefix
 # (``<cmd>:*``). These run project build/test tooling that the user must already
@@ -189,8 +189,8 @@ def derive_shell_prefix_rule(command: str, *, segmenter=None) -> str | None:
     """Derive a conservative prefix rule for an approved shell command.
 
     Returns a ``<prefix>:*`` rule string when the command is a single, clearly
-    safe verb we can widen, else ``None`` (the caller then persists the exact
-    command instead).
+    safe verb we can widen, else ``None``. Callers separately check whether an
+    exact rule would be reusable before offering to persist it.
 
     Refuses to widen when:
       * the command chains multiple segments (``a && b``) — widening one segment

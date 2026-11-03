@@ -11,6 +11,41 @@ from koder_agent.harness.sandbox.backend import (
 from koder_agent.harness.sandbox.policy import SandboxPolicy
 from koder_agent.harness.sandbox.registry import get_backend_status
 from koder_agent.harness.sandbox.sdk_backend import execute_with_sdk_backend
+from koder_agent.harness.session_env import build_sandbox_env
+
+
+@pytest.mark.asyncio
+async def test_sdk_unix_local_does_not_inherit_host_credentials(tmp_path, monkeypatch):
+    status = get_backend_status("unix-local")
+    if not status.available:
+        pytest.skip(status.reason)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key-not-for-network-use")
+    monkeypatch.setenv("AUDIT_UNKNOWN_HOST_VALUE", "synthetic-private-value")
+    env = build_sandbox_env()
+    env["LANG"] = "C"
+
+    result = await execute_with_sdk_backend(
+        SandboxExecutionContext(
+            cwd=tmp_path,
+            repo_root=tmp_path,
+            command=(
+                "printf '%s\\n' \"${OPENAI_API_KEY-unset}\" "
+                '"${AUDIT_UNKNOWN_HOST_VALUE-unset}" "$LANG"'
+            ),
+            env=env,
+            timeout=10,
+            background=False,
+            session_id=None,
+            policy=SandboxPolicy(mode="workspace-write", backend="unix-local"),
+            degradation_approved=True,
+        )
+    )
+
+    if "sandbox_apply: Operation not permitted" in result.stderr:
+        pytest.skip("nested macOS sandbox-exec is unavailable in this test environment")
+    assert result.status == "success", result.reason
+    assert result.stdout.splitlines() == ["unset", "unset", "C"]
 
 
 @pytest.mark.asyncio

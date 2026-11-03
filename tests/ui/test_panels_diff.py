@@ -93,7 +93,7 @@ def test_hunks_are_separated_by_vertical_ellipsis():
 
 
 @pytest.mark.parametrize("name", ["dark", "light", "ansi"])
-def test_add_and_delete_rows_use_background_tokens(monkeypatch, name):
+def test_add_and_delete_rows_use_background_tokens(monkeypatch, name, color_terminal):
     monkeypatch.setenv("KODER_UI_THEME", name)
     theme.reset_theme()
     palette = theme.THEMES[name]
@@ -125,7 +125,7 @@ def test_unknown_background_paints_no_block(monkeypatch):
     assert all(not row.plain.endswith(" ") for row in rows)
 
 
-def test_syntax_highlight_is_kept_without_theme_background(monkeypatch):
+def test_syntax_highlight_is_kept_without_theme_background(monkeypatch, color_terminal):
     monkeypatch.setenv("KODER_UI_THEME", "dark")
     theme.reset_theme()
     files, _ = parse_unified_diff("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-def f():\n+def g():\n")

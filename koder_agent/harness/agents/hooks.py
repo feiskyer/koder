@@ -144,6 +144,37 @@ def dispatch_project_hook_event(
     )
 
 
+async def dispatch_project_hook_event_async(
+    *,
+    cwd: str | Path,
+    event_name: str,
+    match_value: str | None,
+    payload: dict[str, Any],
+) -> Any:
+    """Keep workspace model hooks on their owner's loop and host hooks unchanged."""
+    from ..sandbox.control import current_workspace_owner
+
+    workspace = current_workspace_owner()
+    if (
+        workspace is not None
+        and workspace.policy.enabled
+        and workspace.policy.enhancement is not None
+        and workspace.policy.raw.get("executionMode", "workspace") == "workspace"
+    ):
+        return await dispatch_command_hooks_async(
+            cwd=cwd,
+            event_name=event_name,
+            match_value=match_value,
+            payload=payload,
+        )
+    return dispatch_project_hook_event(
+        cwd=cwd,
+        event_name=event_name,
+        match_value=match_value,
+        payload=payload,
+    )
+
+
 class SubagentLifecycleHooks(RunHooks):
     """Lifecycle hooks for subagent runs."""
 

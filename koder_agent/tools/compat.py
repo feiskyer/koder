@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import Any
 
@@ -331,7 +331,11 @@ def _validate_declared_tool_arguments(tool: FunctionTool, input_json: str) -> st
     return f"Invalid JSON input for tool {tool.name}: undeclared argument(s): {fields}"
 
 
-def _wrap_none_context(tool: FunctionTool) -> FunctionTool:
+def wrap_function_tool(
+    tool: FunctionTool,
+    *,
+    permission_check: Callable[[str, str], Awaitable[str | None]] | None = None,
+) -> FunctionTool:
     """Allow direct test/harness invocation of SDK tools without a runner context."""
 
     original_on_invoke_tool = tool.on_invoke_tool
@@ -359,7 +363,7 @@ def _wrap_none_context(tool: FunctionTool) -> FunctionTool:
                 # Argument-level permission enforcement for the main agent chain. Returns a
                 # denial string (fed back to the model) when the active permission service
                 # blocks this specific call; None when allowed or when no service is active.
-                blocked = await enforce_tool_permission(tool.name, input_json)
+                blocked = await (permission_check or enforce_tool_permission)(tool.name, input_json)
                 if blocked is not None:
                     return _bound_tool_output(blocked, max_chars)
                 result = await original_on_invoke_tool(ctx, input_json)
@@ -371,7 +375,7 @@ def _wrap_none_context(tool: FunctionTool) -> FunctionTool:
     return tool
 
 
-def _dispatching_tool_error_function(ctx: Any, error: Exception) -> str:
+async def _dispatching_tool_error_function(ctx: Any, error: Exception) -> str:
     """SDK ``failure_error_function`` that dispatches ``PostToolUseFailure`` hooks.
 
     The SDK converts tool exceptions into a model-facing error string via this
@@ -390,9 +394,9 @@ def _dispatching_tool_error_function(ctx: Any, error: Exception) -> str:
         except (json.JSONDecodeError, TypeError):
             pass
     try:
-        from koder_agent.harness.hooks.runtime import dispatch_command_hooks
+        from koder_agent.harness.hooks.runtime import dispatch_command_hooks_async
 
-        dispatch_command_hooks(
+        await dispatch_command_hooks_async(
             cwd=get_execution_cwd(),
             event_name="PostToolUseFailure",
             match_value=tool_name,
@@ -408,15 +412,20 @@ def _dispatching_tool_error_function(ctx: Any, error: Exception) -> str:
     return default_tool_error_function(ctx, error)
 
 
-def function_tool(func: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
+def function_tool(
+    func: Callable[..., Any] | None = None,
+    *,
+    permission_check: Callable[[str, str], Awaitable[str | None]] | None = None,
+    **kwargs: Any,
+) -> Any:
     """Wrap ``agents.function_tool`` while preserving legacy ``ctx=None`` invocations."""
 
     kwargs.setdefault("failure_error_function", _dispatching_tool_error_function)
     decorated = _agents_function_tool(func, **kwargs)
     if isinstance(decorated, FunctionTool):
-        return _wrap_none_context(decorated)
+        return wrap_function_tool(decorated, permission_check=permission_check)
 
     def _decorator(real_func: Callable[..., Any]) -> FunctionTool:
-        return _wrap_none_context(decorated(real_func))
+        return wrap_function_tool(decorated(real_func), permission_check=permission_check)
 
     return _decorator

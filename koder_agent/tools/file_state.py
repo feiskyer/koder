@@ -34,6 +34,34 @@ class ReadFileState:
 
     def __init__(self) -> None:
         self._records: dict[str, _FileReadRecord] = {}
+        self._workspace_records: dict[tuple[str, str], tuple[str, bool]] = {}
+
+    def record_workspace_read(
+        self, workspace: str, path: str, content: bytes, *, is_partial: bool
+    ) -> None:
+        self._workspace_records[(workspace, path)] = (
+            hashlib.sha256(content).hexdigest(),
+            is_partial,
+        )
+
+    def workspace_read_is_current(self, workspace: str, path: str, content: bytes) -> bool:
+        record = self._workspace_records.get((workspace, path))
+        return record == (hashlib.sha256(content).hexdigest(), False)
+
+    def forget_workspace_read(self, workspace: str, path: str) -> None:
+        self._workspace_records.pop((workspace, path), None)
+
+    def export_workspace_evidence(self, workspace: str) -> dict[str, list]:
+        return {
+            path: list(record)
+            for (owner, path), record in self._workspace_records.items()
+            if owner == workspace
+        }
+
+    def restore_workspace_evidence(self, workspace: str, records: dict) -> None:
+        """Restore trusted paused-run evidence; edits still compare the actual content hash."""
+        for path, (content_hash, is_partial) in records.items():
+            self._workspace_records[(workspace, path)] = (content_hash, is_partial)
 
     def _normalize(self, path: str) -> str:
         return str(execution_path(path).resolve())
@@ -121,9 +149,10 @@ class ReadFileState:
     def invalidate_all(self) -> None:
         """Clear all state after compaction (context no longer has file contents)."""
         self._records.clear()
+        self._workspace_records.clear()
 
     def clear(self, path: Optional[str] = None) -> None:
         if path:
             self._records.pop(self._normalize(path), None)
         else:
-            self._records.clear()
+            self.invalidate_all()

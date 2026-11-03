@@ -6,7 +6,9 @@ import json
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +16,66 @@ from koder_agent.harness.managed_settings import load_managed_settings, managed_
 from koder_agent.harness.paths import harness_home_dir, settings_path
 from koder_agent.harness.permissions.rules import match_permission_rule, parse_permission_rule
 from koder_agent.harness.sandbox.backend import SandboxBackendStatus
+from koder_agent.harness.sandbox.config import SANDBOX_KEYS, normalize_sandbox_source
 from koder_agent.harness.sandbox.policy import SandboxPolicy
 from koder_agent.harness.sandbox.registry import get_backend_statuses, normalize_backend_id
+
+_UNSET = object()
+_ACTIVE_SANDBOX_SETTINGS = ContextVar("active_agent_sandbox_settings", default=None)
+
+
+@dataclass(frozen=True)
+class AgentSandboxSettingsContext:
+    origin: Path
+    settings_origin: Path
+    overrides: Any = field(repr=False)
+
+
+def current_sandbox_settings_context():
+    return _ACTIVE_SANDBOX_SETTINGS.get()
+
+
+def inherited_settings_origin(origin):
+    origin = Path(origin).resolve()
+    context = current_sandbox_settings_context()
+    return context.settings_origin if context is not None and context.origin == origin else origin
+
+
+def set_sandbox_settings_context(origin, *, settings_origin=None, overrides=None):
+    from copy import deepcopy
+
+    return _ACTIVE_SANDBOX_SETTINGS.set(
+        AgentSandboxSettingsContext(
+            Path(origin).resolve(), Path(settings_origin or origin).resolve(), deepcopy(overrides)
+        )
+    )
+
+
+def reset_sandbox_settings_context(token):
+    try:
+        _ACTIVE_SANDBOX_SETTINGS.reset(token)
+    except (LookupError, ValueError):
+        _ACTIVE_SANDBOX_SETTINGS.set(None)
+
+
+@contextmanager
+def sandbox_settings_context(origin, *, settings_origin=None, overrides=None):
+    token = set_sandbox_settings_context(
+        origin, settings_origin=settings_origin, overrides=overrides
+    )
+    try:
+        yield
+    finally:
+        reset_sandbox_settings_context(token)
+
+
+def _context_values(settings_origin, overrides):
+    context = current_sandbox_settings_context()
+    if settings_origin is _UNSET:
+        settings_origin = context.settings_origin if context is not None else None
+    if overrides is _UNSET:
+        overrides = context.overrides if context is not None else None
+    return settings_origin, overrides
 
 
 @dataclass(frozen=True)
@@ -76,30 +136,24 @@ def _iter_project_settings_paths(cwd: str | Path) -> list[Path]:
     return paths
 
 
-def _iter_effective_sources(cwd: str | Path) -> list[Path]:
+def _iter_effective_sources(cwd: str | Path, settings_origin=None) -> list[Path]:
     managed = managed_settings_path()
     sources: list[Path] = []
     if managed.exists():
         sources.append(managed)
     sources.extend(_iter_project_settings_paths(cwd))
+    if settings_origin is not None and Path(settings_origin).resolve() != Path(cwd).resolve():
+        sources.extend(_iter_project_settings_paths(settings_origin))
     user = harness_home_dir() / "settings.json"
     if user.exists():
         sources.append(user)
-    return sources
+    return list(dict.fromkeys(sources))
 
 
-def _resolve_sandbox_value(cwd: str | Path, key: str, default: Any) -> Any:
-    for path in _iter_effective_sources(cwd):
-        sandbox = _load_json(path).get("sandbox")
-        if isinstance(sandbox, dict) and key in sandbox:
-            return sandbox.get(key)
-    return default
-
-
-def _collect_excluded_commands(cwd: str | Path) -> tuple[str, ...]:
+def _collect_excluded_commands(cwd: str | Path, settings_origin=None) -> tuple[str, ...]:
     seen: set[str] = set()
     collected: list[str] = []
-    for path in _iter_effective_sources(cwd):
+    for path in _iter_effective_sources(cwd, settings_origin):
         sandbox = _load_json(path).get("sandbox")
         values = sandbox.get("excludedCommands") if isinstance(sandbox, dict) else None
         if not isinstance(values, list):
@@ -115,32 +169,82 @@ def _collect_excluded_commands(cwd: str | Path) -> tuple[str, ...]:
     return tuple(collected)
 
 
-def _resolve_sandbox_dict(cwd: str | Path) -> dict[str, Any]:
-    keys = (
-        "enabled",
-        "mode",
-        "backend",
-        "networkAccess",
-        "allowedDomains",
-        "deniedDomains",
-        "writableRoots",
-        "allowRead",
-        "denyRead",
-        "allowWrite",
-        "denyWrite",
-        "protectedPaths",
-        "autoAllowBashIfSandboxed",
-        "enabledPlatforms",
-    )
+def _resolve_sandbox_dict(
+    cwd: str | Path, *, settings_origin=None, overrides=None
+) -> dict[str, Any]:
+    sources = [
+        value
+        for path in _iter_effective_sources(cwd, settings_origin)
+        if isinstance(value := _load_json(path).get("sandbox"), dict)
+    ]
+    if isinstance(overrides, bool):
+        overrides = {"enabled": overrides}
+    authority = None
+    if overrides is not None:
+        if not isinstance(overrides, dict) or set(overrides) - SANDBOX_KEYS:
+            raise ValueError("agent sandbox contains unsupported configuration fields")
+        managed = load_managed_settings()
+        authority = managed.data.get("sandbox") if managed.valid else None
+        if (
+            isinstance(authority, dict)
+            and authority.get("enabled") is False
+            and overrides.get("enabled", True) is True
+        ):
+            raise ValueError("managed settings disable the requested agent sandbox")
+    precedence = [
+        *([authority] if isinstance(authority, dict) else []),
+        *([overrides] if overrides is not None else []),
+        *sources,
+    ]
+    version = next((source["version"] for source in precedence if "version" in source), None)
+    enhanced = version == 1
+    inherited_hosts = None
+    for source in precedence:
+        network = source.get("network")
+        if isinstance(network, dict) and "allowedHosts" in network:
+            inherited_hosts = network["allowedHosts"]
+            break
+        if "allowedDomains" in source:
+            inherited_hosts = source["allowedDomains"]
+            break
+
+    def normalize(source):
+        return normalize_sandbox_source(
+            source, enhanced=enhanced, inherited_allowed_domains=inherited_hosts
+        )
+
+    def merge(target, source):
+        for key, value in normalize(source).items():
+            if key not in SANDBOX_KEYS:
+                continue
+            if enhanced and key == "network":
+                network = {**target.get("network", {}), **value}
+                if isinstance(value.get("setup"), dict):
+                    network["setup"] = {
+                        **target.get("network", {}).get("setup", {}),
+                        **value["setup"],
+                    }
+                target[key] = network
+            else:
+                target[key] = value
+
     resolved: dict[str, Any] = {}
-    for key in keys:
-        marker = object()
-        value = _resolve_sandbox_value(cwd, key, marker)
-        if value is not marker:
-            resolved[key] = value
-    excluded = _collect_excluded_commands(cwd)
+    for source in reversed(sources):
+        merge(resolved, source)
+    excluded = _collect_excluded_commands(cwd, settings_origin)
     if excluded:
         resolved["excludedCommands"] = list(excluded)
+    if overrides is not None:
+        # SDK manifests and provider options are complete per-agent values,
+        # avoiding accidental cross-provider or cross-workspace field merging.
+        if "backend" in overrides and normalize_backend_id(
+            overrides["backend"]
+        ) != normalize_backend_id(resolved.get("backend")):
+            resolved.pop("clientOptions", None)
+        resolved["enabled"] = True
+        merge(resolved, overrides)
+        if isinstance(authority, dict):
+            merge(resolved, authority)
     return resolved
 
 
@@ -188,9 +292,89 @@ def _normalize_enabled_platforms(value: Any) -> tuple[str, ...] | None:
     return tuple(normalized)
 
 
-def resolve_sandbox_settings(cwd: str | Path) -> SandboxSettingsState:
-    raw_sandbox = _resolve_sandbox_dict(cwd)
-    policy = SandboxPolicy.from_config(raw_sandbox)
+def resolve_sandbox_policy(
+    cwd: str | Path, *, settings_origin=_UNSET, overrides=_UNSET
+) -> SandboxPolicy:
+    """Read policy with active agent defaults, without probing compute providers.
+
+    Explicit None source/override values bypass the corresponding scoped default.
+    """
+    settings_origin, overrides = _context_values(settings_origin, overrides)
+    return SandboxPolicy.from_config(
+        _resolve_sandbox_dict(cwd, settings_origin=settings_origin, overrides=overrides)
+    )
+
+
+def agent_sandbox_options(definition=None, *, origin=None, settings_origin=None):
+    options = {}
+    if settings_origin is not None and (
+        origin is None or Path(settings_origin).resolve() != Path(origin).resolve()
+    ):
+        options["settings_origin"] = settings_origin
+    override = getattr(definition, "sandbox", None)
+    if override is not None:
+        options["overrides"] = override
+    return options
+
+
+async def create_sandbox_for_agent(
+    *,
+    origin: Path,
+    history,
+    tools,
+    history_factory=None,
+    settings_origin=_UNSET,
+    overrides=_UNSET,
+    control_runtime=None,
+):
+    """Keep SDK workspace imports and provider probes out of ordinary host mode."""
+    from koder_agent.utils.async_tasks import run_sync_owned
+
+    settings_origin, overrides = _context_values(settings_origin, overrides)
+
+    history_id = getattr(history, "session_id", None)
+    if settings_origin is None and isinstance(history_id, str) and history_id:
+        from koder_agent.harness.sandbox.profile import remembered_settings_origin
+
+        settings_origin = await run_sync_owned(remembered_settings_origin, origin, history_id)
+    policy = await run_sync_owned(
+        resolve_sandbox_policy, origin, settings_origin=settings_origin, overrides=overrides
+    )
+    from koder_agent.harness.sandbox.control import current_workspace_owner
+
+    parent = current_workspace_owner()
+    if (
+        parent is not None
+        and parent.policy.enhancement is not None
+        and (
+            not policy.enabled
+            or policy.enhancement is None
+            or policy.raw.get("executionMode") == "shell"
+        )
+    ):
+        raise PermissionError(
+            "a controlled sandbox parent cannot delegate into an uncontrolled host or legacy workspace"
+        )
+    if not policy.enabled or policy.raw.get("executionMode") == "shell":
+        return None
+    if history is None and history_factory is not None:
+        history = history_factory()
+    from koder_agent.harness.sandbox.sdk_binding import ManagedSandbox
+
+    return await ManagedSandbox.from_settings(
+        origin=origin,
+        history=history,
+        allowed_tools=tools,
+        settings_origin=settings_origin,
+        overrides=overrides,
+        control_runtime=control_runtime,
+    )
+
+
+def resolve_sandbox_settings(
+    cwd: str | Path, *, settings_origin=_UNSET, overrides=_UNSET
+) -> SandboxSettingsState:
+    policy = resolve_sandbox_policy(cwd, settings_origin=settings_origin, overrides=overrides)
     platform = _detect_platform()
     enabled_platforms = policy.enabled_platforms
     platform_supported = _is_supported_platform(platform)
@@ -206,6 +390,11 @@ def resolve_sandbox_settings(cwd: str | Path) -> SandboxSettingsState:
                 "mode",
                 "backend",
                 "networkAccess",
+                "version",
+                "network",
+                "credentials",
+                "bootstrap",
+                "limits",
                 "writableRoots",
                 "allowRead",
                 "denyRead",
@@ -217,7 +406,12 @@ def resolve_sandbox_settings(cwd: str | Path) -> SandboxSettingsState:
         )
 
     backend = normalize_backend_id(policy.backend)
-    backend_statuses = tuple(get_backend_statuses(backend))
+    client_options = policy.raw.get("clientOptions")
+    backend_statuses = tuple(
+        get_backend_statuses(
+            backend, client_options=client_options if isinstance(client_options, dict) else None
+        )
+    )
     backend_status = next(
         (status for status in backend_statuses if status.backend_id == backend),
         None,

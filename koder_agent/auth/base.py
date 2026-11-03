@@ -280,6 +280,8 @@ class OAuthProvider(ABC):
         Returns:
             OAuthResult with new tokens or error
         """
+        from .oauth_session import oauth_refresh_client_session
+
         try:
             data = {
                 "grant_type": "refresh_token",
@@ -290,7 +292,7 @@ class OAuthProvider(ABC):
             if self.client_secret:
                 data["client_secret"] = self.client_secret
 
-            async with aiohttp.ClientSession() as session:
+            async with oauth_refresh_client_session(self.provider_id) as session:
                 async with session.post(
                     self.token_url,
                     data=data,

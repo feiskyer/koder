@@ -36,6 +36,7 @@ from koder_agent.auth.constants import (
     OPENAI_SCOPES,
     OPENAI_TOKEN_URL,
 )
+from koder_agent.auth.oauth_session import oauth_client_session, oauth_consumer_cache
 from koder_agent.auth.tool_utils import merge_optional_params
 from koder_agent.core.usage_accounting import normalize_responses_usage
 
@@ -375,9 +376,10 @@ class ChatGPTOAuthLLM(CustomLLM):
         Returns:
             Account ID string or None
         """
-        # Return cached account ID
-        if self._account_id:
-            return self._account_id
+        cache = oauth_consumer_cache(self.provider_id)
+        cached_account = cache.get("account_id") if cache is not None else self._account_id
+        if cached_account:
+            return cached_account
 
         try:
             parts = token.split(".")
@@ -398,7 +400,10 @@ class ChatGPTOAuthLLM(CustomLLM):
             auth_claim = data.get(JWT_CLAIM_PATH, {})
             account_id = auth_claim.get("chatgpt_account_id")
             if account_id:
-                self._account_id = account_id
+                if cache is not None:
+                    cache["account_id"] = account_id
+                else:
+                    self._account_id = account_id
             return account_id
         except Exception:
             return None
@@ -1042,7 +1047,7 @@ class ChatGPTOAuthLLM(CustomLLM):
             headers["conversation_id"] = prompt_cache_key
             headers["session_id"] = prompt_cache_key
 
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             async with await self._post_codex(session, body, headers) as response:
                 # Collect all SSE lines
                 response_lines = []
@@ -1101,7 +1106,7 @@ class ChatGPTOAuthLLM(CustomLLM):
             headers["conversation_id"] = prompt_cache_key
             headers["session_id"] = prompt_cache_key
 
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             async with await self._post_codex(session, body, headers) as response:
                 chunk_index = 0
                 has_tool_calls = False

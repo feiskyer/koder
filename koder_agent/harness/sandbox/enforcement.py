@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from .backend import SandboxBackendCapabilities
+from .config import config_digest_data
 from .policy import SandboxPolicy
 
 EnforcementSource = Literal["backend", "preflight", "unenforced"]
@@ -21,6 +22,11 @@ class PolicyEnforcement:
     restriction: str
     source: EnforcementSource
     detail: str
+    requested: object = None
+    effective: object = None
+    executor: str | None = None
+    evidence: tuple[str, ...] = ()
+    unmet: tuple[str, ...] = ()
 
     @property
     def enforced(self) -> bool:
@@ -70,13 +76,17 @@ def active_policy_enforcements(
         )
 
     if policy.allowed_domains or policy.denied_domains:
-        domains_enforced = capabilities.supports_domain_policy == "enforced"
+        domains_enforced = capabilities.supports_domain_policy == "enforced" or (
+            capabilities.supports_domain_policy == "allow-list"
+            and bool(policy.allowed_domains)
+            and not policy.denied_domains
+        )
         items.append(
             PolicyEnforcement(
                 restriction="domain network policy",
                 source="backend" if domains_enforced else "unenforced",
                 detail=(
-                    "backend enforces domain allow/deny policy"
+                    "backend enforces the configured domain policy"
                     if domains_enforced
                     else "allowedDomains/deniedDomains are not translated to the backend"
                 ),
@@ -340,7 +350,13 @@ def _stable_digest(value: object) -> str:
 def sandbox_policy_digest(policy: SandboxPolicy) -> str:
     """Digest every resolved policy field, including the raw source mapping."""
 
-    return _stable_digest(asdict(policy))
+    data = asdict(policy)
+    if data.get("enhancement") is None:
+        # Existing recovery records predate the versioned enhancement contract.
+        data.pop("enhancement", None)
+    else:
+        data["enhancement"] = config_digest_data(policy.enhancement)
+    return _stable_digest(data)
 
 
 def backend_capability_digest(capabilities: SandboxBackendCapabilities) -> str:

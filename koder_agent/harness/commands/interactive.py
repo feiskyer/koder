@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from contextlib import AbstractContextManager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
@@ -75,7 +75,7 @@ from koder_agent.harness.commands.workflow_helpers import (
 )
 from koder_agent.harness.config.service import RuntimeConfigService
 from koder_agent.harness.hooks.runtime import (
-    dispatch_command_hooks,
+    dispatch_command_hooks_async,
     list_configured_hooks,
     resolve_hook_project_root,
 )
@@ -172,7 +172,8 @@ _COMMAND_USAGE_OPERATIONS = {
 }
 
 
-def _command_usage_scope(scheduler, command_name: str) -> AbstractContextManager:
+@contextmanager
+def _command_usage_scope(scheduler, command_name: str):
     """Bind the session's usage owner while one slash command runs.
 
     The command's model calls record into the session that ran it, even when
@@ -180,7 +181,13 @@ def _command_usage_scope(scheduler, command_name: str) -> AbstractContextManager
     nothing is recorded.
     """
     operation_kind = _COMMAND_USAGE_OPERATIONS.get(command_name, AUXILIARY)
-    return scheduler_usage_scope(scheduler, operation_kind)
+    from koder_agent.harness.sandbox.control import workspace_authority_scope
+
+    with (
+        scheduler_usage_scope(scheduler, operation_kind),
+        workspace_authority_scope(getattr(scheduler, "sandbox", None)),
+    ):
+        yield
 
 
 def _output_style_settings_path() -> Path:
@@ -420,6 +427,7 @@ class HarnessInteractiveCommandHandler:
             "color": self._execute_color,
             "btw": self._execute_btw,
             "sandbox": self._execute_sandbox,
+            "vault": self._execute_vault,
             "loop": self._execute_loop,
             "fork": self._execute_fork,
             "pr-comments": self._execute_pr_comments,
@@ -549,6 +557,17 @@ class HarnessInteractiveCommandHandler:
         args = parts[1:]
         if command_name not in self.commands and exact_mcp_prompt is None:
             command_name, args = self.registry.resolve(command_name, args)
+
+        if command_name == "sandbox" and (
+            args[:1] in (["setup"], ["bridge"])
+            or (len(args) >= 3 and args[0] == "node" and args[2] in {"setup", "bridge"})
+        ):
+            import shlex
+
+            try:
+                args = shlex.split(user_input[1:])[1:]
+            except ValueError as error:
+                return f"Invalid /sandbox {args[2] if args[0] == 'node' else args[0]} arguments: {error}"
 
         if command_name not in self.commands:
             if exact_mcp_prompt is not None:
@@ -2824,21 +2843,50 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return await options()
 
     async def _execute_compact(self, scheduler, _args: list[str]) -> str:
+        from koder_agent.harness.sandbox.control import workspace_authority_scope
+
         if _args:
             return "Usage: /compact"
         if scheduler is None:
             return "No active conversation state to compact yet."
         session = scheduler.session
-        dispatch_command_hooks(
-            cwd=Path.cwd(),
-            event_name="PreCompact",
-            match_value="manual",
-            payload={
-                "event": "PreCompact",
-                "trigger": "manual",
-                "session_id": session.session_id,
-            },
-        )
+        sandbox = getattr(scheduler, "sandbox", None)
+        temporary_sandbox = None
+        if sandbox is None and hasattr(scheduler, "tools"):
+            from koder_agent.harness.sandbox_settings import (
+                agent_sandbox_options,
+                create_sandbox_for_agent,
+            )
+
+            temporary_sandbox = sandbox = await create_sandbox_for_agent(
+                origin=getattr(scheduler, "project_root", None) or Path.cwd(),
+                history=session,
+                tools=scheduler.tools,
+                **agent_sandbox_options(
+                    getattr(scheduler, "agent_definition", None),
+                    origin=getattr(scheduler, "project_root", None) or Path.cwd(),
+                    settings_origin=getattr(scheduler, "settings_origin", None),
+                ),
+            )
+        try:
+            if sandbox is not None and sandbox.pending_run is not None:
+                return (
+                    "Cannot compact a paused sandbox workflow. Continue or discard its run first."
+                )
+        finally:
+            if temporary_sandbox is not None:
+                await temporary_sandbox.aclose()
+        with workspace_authority_scope(getattr(scheduler, "sandbox", None)):
+            await dispatch_command_hooks_async(
+                cwd=Path.cwd(),
+                event_name="PreCompact",
+                match_value="manual",
+                payload={
+                    "event": "PreCompact",
+                    "trigger": "manual",
+                    "session_id": session.session_id,
+                },
+            )
         items = await session.get_items()
         context_before = (
             await scheduler.refresh_context_usage_from_session(
@@ -2891,21 +2939,22 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 persisted = True
             except Exception as exc:
                 persistence_error = str(exc)
-        dispatch_command_hooks(
-            cwd=Path.cwd(),
-            event_name="PostCompact",
-            match_value="manual",
-            payload={
-                "event": "PostCompact",
-                "trigger": "manual",
-                "session_id": session.session_id,
-                "summary": result.summary or "",
-                "original_count": result.original_count,
-                "kept_count": len(result.kept_messages),
-                "final_count": final_count,
-                "persisted": persisted,
-            },
-        )
+        with workspace_authority_scope(getattr(scheduler, "sandbox", None)):
+            await dispatch_command_hooks_async(
+                cwd=Path.cwd(),
+                event_name="PostCompact",
+                match_value="manual",
+                payload={
+                    "event": "PostCompact",
+                    "trigger": "manual",
+                    "session_id": session.session_id,
+                    "summary": result.summary or "",
+                    "original_count": result.original_count,
+                    "kept_count": len(result.kept_messages),
+                    "final_count": final_count,
+                    "persisted": persisted,
+                },
+            )
         if persistence_error:
             return f"compact failed: {persistence_error}"
         return (
@@ -3053,9 +3102,27 @@ Koder understands your codebase, edits files with your permission, and runs loca
             result_lines.append(f"Restored input: {selected_prompt}")
 
         if mode in {"code", "both"}:
-            result_lines.extend(
-                self._restore_code_checkpoint(session, target_checkpoint, selection)
-            )
+            sandbox = getattr(scheduler, "sandbox", None)
+            if sandbox is not None:
+                from koder_agent.tools.permission_context import (
+                    reset_tool_permission_context,
+                    set_tool_permission_context,
+                )
+
+                token = set_tool_permission_context(
+                    scheduler.permission_service, approver=scheduler.approver
+                )
+                try:
+                    restored = await sandbox.rewind(target_checkpoint)
+                finally:
+                    reset_tool_permission_context(token)
+                result_lines.append(
+                    f"Restored {len(restored)} sandbox file(s) to before prompt {selection}."
+                )
+            else:
+                result_lines.extend(
+                    self._restore_code_checkpoint(session, target_checkpoint, selection)
+                )
 
         return "\n".join(result_lines) if result_lines else self._REWIND_USAGE
 
@@ -3416,6 +3483,11 @@ Koder understands your codebase, edits files with your permission, and runs loca
             cwd=Path.cwd(),
             plugin_root=self.plugin_root,
             cli_agents_json=self.cli_agents_json,
+            **(
+                {"settings_origin": _scheduler.settings_origin}
+                if getattr(_scheduler, "settings_origin", None) is not None
+                else {}
+            ),
         )
         if _args:
             action = _args[0]
@@ -3961,7 +4033,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 if task_action == "create":
                     if len(_args) < 4:
                         return "peers: usage /peers task create <team-id> <subject>"
-                    task = task_service.create_task(" ".join(_args[3:]).strip())
+                    task = await task_service.create_task_async(" ".join(_args[3:]).strip())
                     return (
                         "peers: task created\n"
                         f"team_id: {team_id}\n"
@@ -3988,7 +4060,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 if task_action == "complete":
                     if len(_args) < 4:
                         return "peers: usage /peers task complete <team-id> <task-id>"
-                    task = task_service.update_status(_args[3], "completed")
+                    task = await task_service.update_status_async(_args[3], "completed")
                     return (
                         "peers: task completed\n"
                         f"team_id: {team_id}\n"
@@ -4207,16 +4279,475 @@ Koder understands your codebase, edits files with your permission, and runs loca
         # The per-model breakdown is part of the /usage summary above.
         return "\n".join(lines)
 
+    async def _execute_vault(self, scheduler, args: list[str]) -> str:
+        from koder_agent.auth.vault import VaultError
+        from koder_agent.harness.auth.vault_commands import vault_session_command
+        from koder_agent.ui.interactions import input_port_scope
+
+        node_key = None
+        if args and args[0] == "node":
+            if len(args) < 3:
+                return "Usage: /vault node <node> <action>"
+            node_key, args = args[1], args[2:]
+        service = getattr(scheduler, "_agent_service", None) or self.agent_service
+        host = getattr(self.interactive_prompt, "_terminal_host", None)
+        from koder_agent.tools.permission_context import (
+            reset_tool_permission_context,
+            set_tool_permission_context,
+        )
+
+        permission_token = set_tool_permission_context(
+            scheduler.permission_service, approver=scheduler.approver
+        )
+        try:
+            with input_port_scope(host.input_port) if host is not None else nullcontext():
+                binding = bool(args and args[0] in {"bind-mcp", "rebind-mcp"} and len(args) == 2)
+                if binding and getattr(scheduler, "sandbox", None) is None:
+                    from koder_agent.harness.sandbox_settings import agent_sandbox_options
+
+                    options = agent_sandbox_options(
+                        getattr(scheduler, "agent_definition", None),
+                        origin=scheduler.project_root,
+                        settings_origin=getattr(scheduler, "settings_origin", None),
+                    )
+                    policy = resolve_sandbox_settings(scheduler.project_root, **options).policy
+                    if (
+                        not policy.enabled
+                        or policy.enhancement is None
+                        or policy.raw.get("executionMode", "workspace") != "workspace"
+                    ):
+                        return "MCP OAuth binding requires a prepared version 1 workspace."
+                    await scheduler._ensure_agent_initialized()
+                selected = getattr(scheduler, "sandbox", None)
+                selected_scope = nullcontext
+                if node_key is not None:
+                    graph = getattr(scheduler, "composition", None)
+                    node = graph.nodes.get(node_key) if graph is not None else None
+                    if node is None:
+                        return f"No prepared native agent node named {node_key}."
+                    selected, selected_scope = node.sandbox, node.scope
+                with selected_scope():
+                    result = await vault_session_command(
+                        service.sandbox_runtime, args, sandbox=selected
+                    )
+                if binding:
+                    await scheduler.refresh_mcp_tools()
+                return result
+        except (VaultError, OSError, ValueError, EOFError, TimeoutError, RuntimeError) as error:
+            return f"Vault operation failed: {error}"
+        finally:
+            reset_tool_permission_context(permission_token)
+
     async def _execute_sandbox(self, _scheduler, _args: list[str]) -> str:
         """Show and update sandbox settings."""
         from pathlib import Path
 
         from koder_agent.harness.sandbox.registry import BACKEND_IDS, normalize_backend_id
 
+        dispatcher = _scheduler
+        # The session dispatcher forwards reads, but runtime ownership writes belong
+        # on its active scheduler, not on the dispatcher itself.
+        if isinstance(inspect.getattr_static(_scheduler, "scheduler", None), property):
+            _scheduler = _scheduler.scheduler
         cwd = Path.cwd()
+        if callable(inspect.getattr_static(_scheduler, "_claim_managed_session", None)):
+            _scheduler._claim_managed_session()
+
+        from koder_agent.harness.sandbox_settings import agent_sandbox_options
+
+        sandbox_options = agent_sandbox_options(
+            getattr(_scheduler, "agent_definition", None),
+            origin=cwd,
+            settings_origin=getattr(_scheduler, "settings_origin", None),
+        )
+        selected = getattr(_scheduler, "sandbox", None)
+        graph = getattr(_scheduler, "composition", None)
+        control_args = list(_args)
+        selected_scope = nullcontext
+        if len(control_args) >= 3 and control_args[0] == "node" and graph is not None:
+            node = graph.nodes.get(control_args[1])
+            if node is not None:
+                selected, selected_scope = node.sandbox, node.scope
+                control_args = control_args[2:]
+        if control_args[:1] == ["node"] and control_args[2:3] == ["artifacts"]:
+            return f"Unknown native agent node: {control_args[1]}."
+        control_action = control_args[0] if control_args else "status"
+        if control_action in {"artifacts", "import"}:
+            from koder_agent.harness.commands.sandbox_control import (
+                archived_artifact_command,
+                artifact_command,
+                artifact_transfer_request,
+                input_refresh_command,
+                load_archived_artifact_catalog,
+            )
+            from koder_agent.tools.permission_context import (
+                reset_tool_permission_context,
+                set_tool_permission_context,
+            )
+
+            token = set_tool_permission_context(
+                _scheduler.permission_service, approver=_scheduler.approver
+            )
+
+            async def archived_options():
+                from koder_agent.harness.sandbox.profile import remembered_workspace
+
+                session_id = (
+                    selected.history.session_id
+                    if selected is not None
+                    else _scheduler.session.session_id
+                )
+                origin = selected.origin if selected is not None else cwd
+                return {
+                    "data_root": selected.data_root
+                    if selected is not None
+                    else await run_sync_owned(remembered_workspace, origin, session_id),
+                    "origin": origin,
+                    "session_id": session_id,
+                    "node_id": selected.node_id if selected is not None else "main",
+                    "policy": selected.policy
+                    if selected is not None
+                    else resolve_sandbox_settings(cwd, **sandbox_options).policy,
+                    "allowed_tools": selected.allowed
+                    if selected is not None
+                    else {tool.name for tool in _scheduler.tools},
+                    "settings_origin": selected.settings_origin
+                    if selected is not None
+                    else getattr(_scheduler, "settings_origin", None),
+                    "bounds": selected._base_authorities if selected is not None else None,
+                }
+
+            try:
+                try:
+                    transfer = (
+                        artifact_transfer_request(control_args[1:])
+                        if control_action == "artifacts"
+                        else None
+                    )
+                except ValueError as error:
+                    return str(error)
+                if transfer is not None:
+                    import asyncio
+                    from contextvars import copy_context
+                    from functools import partial
+
+                    if graph is not None and graph.pending_run is not None:
+                        return "Finish the paused native SDK run before starting a new artifact transfer."
+                    source_scope = selected_scope
+                    if graph is not None and selected is not None:
+                        source_scope = next(
+                            (
+                                node.scope
+                                for node in graph.nodes.values()
+                                if node.sandbox is selected
+                            ),
+                            selected_scope,
+                        )
+                    target_key = transfer[1]
+                    if target_key == "main":
+                        target = getattr(_scheduler, "sandbox", None)
+                        target_scope = (
+                            next(
+                                (
+                                    node.scope
+                                    for node in graph.nodes.values()
+                                    if node.sandbox is target
+                                ),
+                                nullcontext,
+                            )
+                            if graph is not None
+                            else nullcontext
+                        )
+                    else:
+                        node = graph.nodes.get(target_key) if graph is not None else None
+                        if node is None:
+                            return f"Unknown native agent node: {target_key}."
+                        target, target_scope = node.sandbox, node.scope
+                    base_context = copy_context()
+
+                    async def transfer_from_source():
+                        with source_scope():
+                            source_transfer = None
+                            if (
+                                selected is None
+                                or selected.control is None
+                                or selected.files is None
+                            ):
+                                if selected is None and _args[:1] == ["node"]:
+                                    return "Output artifact source has no saved workspace metadata."
+                                options = await archived_options()
+                                policy = options["policy"]
+                                if (
+                                    not policy.enabled
+                                    or policy.enhancement is None
+                                    or policy.raw.get("executionMode", "workspace") != "workspace"
+                                ):
+                                    return (
+                                        "Output artifacts require a prepared version 1 workspace."
+                                    )
+                                if options["data_root"] is None:
+                                    return "No saved workspace artifacts for this conversation."
+                                catalog = await load_archived_artifact_catalog(
+                                    action="transfer", **options
+                                )
+                                generation = (
+                                    control_args[2]
+                                    if control_args[1:2] == ["--generation"]
+                                    else None
+                                )
+                                source_transfer = partial(
+                                    catalog.transfer_to, generation=generation
+                                )
+                            source_context = copy_context()
+
+                            async def transfer_to_target():
+                                with target_scope():
+                                    return await artifact_command(
+                                        selected,
+                                        control_args[1:],
+                                        target=target,
+                                        source_context=source_context,
+                                        source_transfer=source_transfer,
+                                    )
+
+                            return await asyncio.create_task(
+                                transfer_to_target(), context=base_context.copy()
+                            )
+
+                    return await asyncio.create_task(transfer_from_source())
+                with selected_scope():
+                    if control_action == "artifacts" and (
+                        selected is None
+                        or selected.control is None
+                        or selected.files is None
+                        or selected.closed
+                        and selected.policy.enabled
+                        and selected.policy.enhancement is not None
+                        and selected.policy.raw.get("executionMode", "workspace") == "workspace"
+                    ):
+                        options = await archived_options()
+                        policy = options["policy"]
+                        artifact_args = control_args[1:]
+                        if artifact_args[:1] == ["--generation"]:
+                            artifact_args = artifact_args[2:]
+                        audit = None
+                        if (
+                            len(artifact_args) == 2
+                            and artifact_args[0] in {"save", "reconcile"}
+                            and options["data_root"] is not None
+                            and policy.enabled
+                            and policy.enhancement is not None
+                            and policy.raw.get("executionMode", "workspace") == "workspace"
+                        ):
+                            runtime = (
+                                selected.control_runtime if selected is not None else None
+                            ) or _scheduler.get_agent_service().sandbox_runtime
+                            audit = runtime.audit_for(policy.enhancement.audit)
+                        return await archived_artifact_command(
+                            args=control_args[1:],
+                            audit=audit,
+                            **options,
+                        )
+                    command = (
+                        artifact_command if control_action == "artifacts" else input_refresh_command
+                    )
+                    result = await command(selected, control_args[1:])
+                if control_action == "import":
+                    refresh_tools = getattr(_scheduler, "refresh_mcp_tools", None)
+                    if callable(refresh_tools):
+                        await refresh_tools()
+                return result
+            finally:
+                reset_tool_permission_context(token)
+        if control_action in {"network", "audit", "lock", "stop", "changes"}:
+            from koder_agent.harness.commands.sandbox_control import (
+                audit_summary,
+                changes_summary,
+                network_summary,
+                preservation_receipts,
+                preservation_summary,
+            )
+
+            if control_action == "network":
+                state = resolve_sandbox_settings(cwd, **sandbox_options)
+                return network_summary(selected, policy=state.policy)
+            if control_action == "stop" and control_args == ["stop", "--all-owned"]:
+                service = getattr(_scheduler, "_agent_service", None) or self.agent_service
+                results = await service.sandbox_runtime.stop_all()
+                return (
+                    "Owned sandbox stop results:\n"
+                    + (
+                        "\n".join(
+                            f"{result.status}: {result.reason}"
+                            if not isinstance(result, BaseException)
+                            else f"unconfirmed: {type(result).__name__}"
+                            for result in results
+                        )
+                        or "No active workspaces."
+                    )
+                    + "\n"
+                    + preservation_receipts(None, stopping=True)
+                )
+            if selected is None and control_action == "stop":
+                from koder_agent.harness.sandbox.recovery import cleanup_allocations
+
+                session_id = getattr(getattr(_scheduler, "session", None), "session_id", None)
+                if session_id is not None:
+                    results = await cleanup_allocations(
+                        settings_origin=getattr(_scheduler, "settings_origin", None) or cwd,
+                        root_session_id=session_id,
+                    )
+                    return (
+                        "Saved sandbox stop results:\n"
+                        + (
+                            "\n".join(
+                                f"{item['generation']}: {item['status']} ({item['reason']})"
+                                for item in results
+                            )
+                            or "No recorded allocations."
+                        )
+                        + "\n"
+                        + preservation_receipts(None, stopping=True)
+                    )
+            if selected is None:
+                return "No sandbox workspace is active." + (
+                    "\n" + preservation_receipts(None, stopping=True)
+                    if control_action == "stop"
+                    else ""
+                )
+            if control_action == "changes":
+                from koder_agent.tools.permission_context import (
+                    reset_tool_permission_context,
+                    set_tool_permission_context,
+                )
+
+                permission_token = set_tool_permission_context(
+                    _scheduler.permission_service, approver=_scheduler.approver
+                )
+                try:
+                    with selected_scope():
+                        return await changes_summary(selected, control_args[1:] or None)
+                finally:
+                    reset_tool_permission_context(permission_token)
+            if len(control_args) != 1:
+                return f"Usage: /sandbox {control_action}" + (
+                    " [--all-owned]" if control_action == "stop" else ""
+                )
+            if control_action == "audit":
+                return await audit_summary(selected)
+            if selected.control is None:
+                if control_action == "stop":
+                    results = await selected.cleanup_saved_allocations()
+                    return (
+                        "Saved sandbox stop results:\n"
+                        + (
+                            "\n".join(
+                                f"{item['generation']}: {item['status']} ({item['reason']})"
+                                for item in results
+                            )
+                            or "No recorded allocations."
+                        )
+                        + "\n"
+                        + await preservation_summary(selected, stopping=True)
+                    )
+                return "No active version 1 workspace control."
+            if control_action == "lock":
+                await selected.control.lock_network("manual")
+                return network_summary(selected)
+            result = await selected.control.emergency_stop()
+            return (
+                f"Sandbox stop: {result.status} ({result.reason}). Outputs require saved artifact/snapshot receipts.\n"
+                + await preservation_summary(selected, stopping=True)
+            )
+        if control_action == "status":
+            state = resolve_sandbox_settings(cwd, **sandbox_options)
+            if state.policy.enhancement is not None:
+                from koder_agent.harness.commands.sandbox_control import (
+                    network_summary,
+                    preservation_summary,
+                    workspace_details,
+                )
+
+                return (
+                    network_summary(selected, policy=state.policy)
+                    + "\n"
+                    + workspace_details(selected)
+                    + "\n"
+                    + await preservation_summary(selected)
+                )
+        if control_action in {"setup", "bridge"}:
+            from koder_agent.harness.commands.sandbox_control import (
+                bridge_command,
+                maintenance_command,
+            )
+            from koder_agent.tools.permission_context import (
+                reset_tool_permission_context,
+                set_tool_permission_context,
+            )
+            from koder_agent.ui.interactions import input_port_scope
+
+            host = getattr(self.interactive_prompt, "_terminal_host", None)
+            token = set_tool_permission_context(
+                _scheduler.permission_service, approver=_scheduler.approver
+            )
+            try:
+                with (
+                    selected_scope(),
+                    input_port_scope(host.input_port) if host is not None else nullcontext(),
+                ):
+                    if control_action == "bridge":
+                        agent = _scheduler.dev_agent
+                        hooks = _scheduler.hooks
+                        if graph is not None:
+                            if control_args[1:2] == ["call"] and graph.pending_run is not None:
+                                return "Finish the paused native SDK run before starting a new MCP bridge call."
+                            node = next(
+                                node for node in graph.nodes.values() if node.sandbox is selected
+                            )
+                            agent = node.agent
+                            hooks = graph.operator_hooks(node, hooks)
+                        result = await bridge_command(
+                            selected, control_args[1:], agent=agent, hooks=hooks
+                        )
+                    else:
+                        result = await maintenance_command(selected, control_args[1:])
+                if control_action == "setup":
+                    await _scheduler.refresh_mcp_tools()
+                return result
+            finally:
+                reset_tool_permission_context(token)
+        definition = getattr(_scheduler, "agent_definition", None)
+        native = getattr(_scheduler, "composition", None) is not None or (
+            definition is not None and (definition.handoffs or definition.agent_tools)
+        )
+        if native and _args:
+            from koder_agent.harness.sandbox.native_commands import COMMANDS, execute_native_command
+
+            if _args[0] in COMMANDS:
+                from koder_agent.tools.permission_context import (
+                    reset_tool_permission_context,
+                    set_tool_permission_context,
+                )
+
+                token = set_tool_permission_context(
+                    _scheduler.permission_service, approver=_scheduler.approver
+                )
+                try:
+                    if _args[0] == "fresh":
+                        from koder_agent.harness.sandbox.native_commands import fresh_native_graph
+
+                        if len(_args) != 1:
+                            return "Usage: /sandbox fresh"
+                        return await fresh_native_graph(_scheduler)
+                    await _scheduler._ensure_agent_initialized()
+                    return await execute_native_command(
+                        _scheduler, dispatcher, _args, render_output=self.emit_console
+                    )
+                finally:
+                    reset_tool_permission_context(token)
 
         def _render_backend_choices(prefix: str | None = None) -> str:
-            state = resolve_sandbox_settings(cwd)
+            state = resolve_sandbox_settings(cwd, **sandbox_options)
             lines: list[str] = []
             if prefix:
                 lines.append(prefix)
@@ -4230,7 +4761,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
             return "\n".join(lines)
 
         def _render_status(prefix: str | None = None) -> str:
-            state = resolve_sandbox_settings(cwd)
+            state = resolve_sandbox_settings(cwd, **sandbox_options)
             lines: list[str] = []
             if prefix:
                 lines.append(prefix)
@@ -4241,6 +4772,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     f"backend_available: {str(state.backend_available).lower()}",
                     f"backend_reason: {state.backend_reason}",
                     f"mode: {state.policy_mode}",
+                    f"execution_mode: {state.policy.raw.get('executionMode', 'workspace')}",
                     f"auto_allow_bash_if_sandboxed: {str(state.auto_allow_bash_if_sandboxed).lower()}",
                     f"network_access: {str(state.network_access).lower()}",
                     "network_policy_enforcement: "
@@ -4254,7 +4786,13 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     ),
                     "allowed_domains: "
                     + (", ".join(state.allowed_domains) if state.allowed_domains else "none")
-                    + (" (policy metadata, not enforced)" if state.allowed_domains else ""),
+                    + (
+                        " (enforced)"
+                        if state.allowed_domains and state.policy.network_enforced
+                        else " (policy metadata, not enforced)"
+                        if state.allowed_domains
+                        else ""
+                    ),
                     "denied_domains: "
                     + (", ".join(state.denied_domains) if state.denied_domains else "none")
                     + (" (policy metadata, not enforced)" if state.denied_domains else ""),
@@ -4266,10 +4804,20 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     "backend_options: " + ", ".join(BACKEND_IDS),
                 ]
             )
+            if "settings_origin" in sandbox_options:
+                lines.append(f"settings_origin: {sandbox_options['settings_origin']}")
+            if "overrides" in sandbox_options:
+                lines.append("agent_sandbox_override: true")
             if state.enabled and state.backend_available and state.platform_enabled:
-                lines.append(
-                    f"note: foreground shell commands use sandbox backend {state.backend}."
-                )
+                if state.policy.raw.get("executionMode") == "shell":
+                    lines.append(
+                        f"note: foreground shell commands use sandbox backend {state.backend}."
+                    )
+                else:
+                    lines.append(
+                        "note: workspace file/shell tools share an isolated workspace; use /sandbox export <paths> to update host files. "
+                        "Host MCP/hooks retain independent host authority."
+                    )
             elif state.enabled:
                 lines.append(
                     "note: sandbox is enabled, but the configured backend is unavailable; "
@@ -4279,13 +4827,236 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 lines.append(
                     "note: sandbox disabled; shell commands use the normal local executor."
                 )
+            from koder_agent.harness.commands.sandbox_control import compute_exposure_summary
+
+            lines.append(compute_exposure_summary(state.policy))
             return "\n".join(lines)
 
         if not _args or _args[0].lower() == "status":
             return _render_status()
 
         subcommand = _args[0].lower()
-        state = resolve_sandbox_settings(cwd)
+        if subcommand in {"fresh", "continue", "discard-run", "snapshot"} and len(_args) != 1:
+            return f"Usage: /sandbox {subcommand}"
+        if subcommand == "recover" and len(_args) > 2:
+            return "Usage: /sandbox recover [snapshot id]"
+        state = resolve_sandbox_settings(cwd, **sandbox_options)
+        if subcommand == "fresh":
+            if _scheduler is None:
+                return "A fresh sandbox requires an active conversation."
+            from koder_agent.harness.sandbox.recovery import forget_workspace
+
+            sandbox = getattr(_scheduler, "sandbox", None)
+            if sandbox is not None and not sandbox.closed:
+                await _scheduler.close_sandbox()
+            else:
+                _scheduler.sandbox = None
+                _scheduler._sandbox_checked = False
+            if (
+                sandbox is not None
+                and getattr(getattr(sandbox, "policy", None), "enhancement", None) is not None
+            ):
+                await sandbox.request_saved_allocation_cleanup(supersede=True)
+            elif sandbox is None:
+                from koder_agent.harness.sandbox.recovery import request_allocation_cleanup
+
+                scope = {
+                    "settings_origin": getattr(_scheduler, "settings_origin", None) or cwd,
+                    "root_session_id": _scheduler.session.session_id,
+                }
+                records = await run_sync_owned(request_allocation_cleanup, supersede=True, **scope)
+                if records:
+                    service = getattr(_scheduler, "_agent_service", None) or self.agent_service
+                    service.sandbox_runtime.watch_allocations(scope)
+            await _scheduler.reset_agent()
+            _scheduler._last_turn_paused = False
+            _scheduler._last_sandbox_approvals = []
+            await run_sync_owned(forget_workspace, cwd, _scheduler.session.session_id)
+            return "The next sandbox task will create a fresh workspace. Previous snapshots are retained."
+
+        if subcommand in {
+            "workspace",
+            "export",
+            "close",
+            "preview",
+            "snapshot",
+            "snapshots",
+            "recover",
+            "approvals",
+            "approve",
+            "reject",
+            "continue",
+            "discard-run",
+            "skill",
+            "memory",
+        }:
+            from koder_agent.harness.sandbox_settings import create_sandbox_for_agent
+            from koder_agent.tools.permission_context import (
+                reset_tool_permission_context,
+                set_tool_permission_context,
+            )
+
+            sandbox = getattr(_scheduler, "sandbox", None) if _scheduler is not None else None
+            if sandbox is not None and sandbox.closed:
+                _scheduler.sandbox = None
+                _scheduler._sandbox_checked = False
+                sandbox = None
+            if sandbox is None and _scheduler is not None and hasattr(_scheduler, "tools"):
+                sandbox = await create_sandbox_for_agent(
+                    origin=cwd,
+                    history=_scheduler.session,
+                    tools=_scheduler.tools,
+                    **sandbox_options,
+                )
+                if sandbox is not None:
+                    await _scheduler.reset_agent()
+                    _scheduler.sandbox = sandbox
+                    _scheduler._sandbox_checked = True
+            if sandbox is None:
+                return "No persistent sandbox workspace is active; enable sandbox mode first."
+            if subcommand == "skill":
+                if len(_args) < 2:
+                    return "Usage: /sandbox skill <name> [arguments]"
+                token = set_tool_permission_context(
+                    _scheduler.permission_service, approver=_scheduler.approver
+                )
+                try:
+                    await sandbox.prepare()
+                    skill = sandbox.skills.catalog.get(_args[1])
+                    if skill is None:
+                        return "Unknown sandbox skill."
+                finally:
+                    reset_tool_permission_context(token)
+                return await self._execute_dynamic_skill(skill, dispatcher, _args[2:])
+            if subcommand == "approvals":
+                return (
+                    sandbox.pending_run.summary()
+                    if sandbox.pending_run is not None
+                    else "No paused sandbox run."
+                )
+            if subcommand in {"approve", "reject"}:
+                if len(_args) != 2:
+                    return f"Usage: /sandbox {subcommand} <approval id>"
+                await sandbox.save_run_decision(_args[1], subcommand == "approve")
+                return f"Decision saved for {_args[1]}. Use /sandbox continue after deciding every pending call."
+            if subcommand == "discard-run":
+                if sandbox.pending_run is None:
+                    return "No paused sandbox run."
+                await sandbox.discard_run()
+                _scheduler._last_turn_paused = False
+                _scheduler._last_sandbox_approvals = []
+                return "Pending sandbox workflow discarded. Existing tool effects are retained."
+            if subcommand == "continue":
+                from koder_agent.harness.sandbox.run_state import CONTINUE_SANDBOX_RUN
+
+                if sandbox.pending_run is None:
+                    return "No paused sandbox run."
+                if not sandbox.pending_run.ready:
+                    _scheduler._last_turn_paused = sandbox.pending_run.resumable
+                    _scheduler._last_turn_errored = not sandbox.pending_run.resumable
+                    _scheduler._last_sandbox_approvals = sandbox.pending_run.data["approvals"]
+                    return sandbox.pending_run.summary()
+                return await dispatcher.handle(
+                    CONTINUE_SANDBOX_RUN, render_output=self.emit_console
+                )
+            if subcommand == "workspace":
+                from koder_agent.harness.commands.sandbox_control import workspace_summary
+
+                return await workspace_summary(sandbox)
+            if subcommand == "snapshots":
+                return "Saved sandbox snapshots:\n" + (
+                    "\n".join(
+                        f"{key} ({item['snapshot']['type']}, checkpoint {item['checkpoint']})"
+                        for key, item in sandbox.snapshots.items()
+                    )
+                    or "none"
+                )
+            if subcommand == "close":
+                await _scheduler.close_sandbox()
+                await _scheduler.reset_agent()
+                notice = f"Sandbox closed; recovery state: {sandbox.data_root / 'state.json'}"
+                from koder_agent.harness.commands.sandbox_control import preservation_summary
+
+                notice += "\n" + await preservation_summary(sandbox)
+                if sandbox.memory is not None and sandbox.memory.pending_run is not None:
+                    notice += "\n\n" + sandbox.memory.approvals()
+                return notice
+            if subcommand == "preview" and (len(_args) != 2 or not _args[1].isdecimal()):
+                return "Usage: /sandbox preview <configured port>"
+            if subcommand == "export" and len(_args) < 2:
+                return "Usage: /sandbox export <workspace-relative paths>"
+            if subcommand == "recover" and sandbox.workspace is not None:
+                if len(_args) != 2:
+                    return "The workspace is active. Use /sandbox recover <snapshot id> to replace it from a saved snapshot."
+                if _args[1] not in sandbox.snapshots:
+                    return "Unknown snapshot id; inspect /sandbox snapshots."
+                await _scheduler.close_sandbox()
+                await _scheduler.reset_agent()
+                sandbox = await create_sandbox_for_agent(
+                    origin=cwd,
+                    history=_scheduler.session,
+                    tools=_scheduler.tools,
+                    **sandbox_options,
+                )
+                _scheduler.sandbox = sandbox
+                _scheduler._sandbox_checked = True
+            permission_token = set_tool_permission_context(
+                _scheduler.permission_service, approver=_scheduler.approver
+            )
+            try:
+                if subcommand == "memory":
+                    action = _args[1] if len(_args) > 1 else "status"
+                    count = 3 if action in {"approve", "reject"} else 2
+                    if action not in {
+                        "status",
+                        "generate",
+                        "approvals",
+                        "approve",
+                        "reject",
+                        "continue",
+                        "discard-run",
+                    } or (len(_args) != count and not (action == "status" and len(_args) == 1)):
+                        return "Usage: /sandbox memory [status|generate|approvals|approve <id>|reject <id>|continue|discard-run]"
+                    await sandbox.check_policy()
+                    memory = sandbox.inspect_memory()
+                    if action == "approvals":
+                        return memory.approvals()
+                    if action in {"approve", "reject"}:
+                        await memory.decide(_args[2], action == "approve")
+                        return f"Memory decision saved for {_args[2]}. Use /sandbox memory continue after deciding every pending call."
+                    if action == "discard-run":
+                        await memory.discard_run()
+                        return "Memory phase discarded; files and completed phases were retained."
+                    if action in {"generate", "continue"}:
+                        await sandbox.prepare()
+                        from koder_agent.core.usage_collector import (
+                            MEMORY_EXTRACTION,
+                            scheduler_usage_scope,
+                        )
+
+                        try:
+                            with scheduler_usage_scope(_scheduler, MEMORY_EXTRACTION):
+                                memory.bind_run_context()
+                                await memory.generate(
+                                    retry=action == "generate", resume=action == "continue"
+                                )
+                        finally:
+                            await sandbox.snapshot()
+                    return memory.summary()
+                if subcommand == "preview":
+                    return await sandbox.preview(int(_args[1]))
+                if subcommand == "recover":
+                    await sandbox.recover(_args[1] if len(_args) > 1 else None)
+                    _scheduler._last_turn_paused = False
+                    _scheduler._last_sandbox_approvals = []
+                    return "Sandbox recovered from its saved snapshot; host files were not changed."
+                if subcommand == "snapshot":
+                    descriptor = await sandbox.snapshot()
+                    return "Sandbox snapshot saved:\n" + json.dumps(descriptor, indent=2)
+                exported = await sandbox.export(_args[1:])
+                return "Exported sandbox files:\n" + "\n".join(exported)
+            finally:
+                reset_tool_permission_context(permission_token)
         if subcommand in {"backends", "list"}:
             return _render_backend_choices()
 
@@ -4298,16 +5069,34 @@ Koder understands your codebase, edits files with your permission, and runs loca
             backend = normalize_backend_id(_args[1])
             if backend not in BACKEND_IDS:
                 return _render_backend_choices(f"sandbox: unknown backend {backend}")
+            if _scheduler is not None:
+                close = getattr(_scheduler, "close_sandbox", None)
+                if callable(close):
+                    await close()
+                await self._reset_scheduler_agent(_scheduler)
             update_local_sandbox_settings(
                 cwd,
                 enabled=True,
                 backend=backend,
             )
-            return _render_status("sandbox: enabled")
+            return _render_status(
+                "sandbox: project default enabled; agent-specific settings remain in effect"
+                if "overrides" in sandbox_options
+                else "sandbox: enabled"
+            )
 
         if subcommand in {"disable", "off"}:
+            if _scheduler is not None:
+                close = getattr(_scheduler, "close_sandbox", None)
+                if callable(close):
+                    await close()
+                await self._reset_scheduler_agent(_scheduler)
             update_local_sandbox_settings(cwd, enabled=False)
-            return _render_status("sandbox: disabled")
+            return _render_status(
+                "sandbox: project default disabled; agent-specific settings remain in effect"
+                if "overrides" in sandbox_options
+                else "sandbox: disabled"
+            )
 
         if subcommand == "exclude":
             command_pattern = " ".join(_args[1:]).strip()
@@ -4328,9 +5117,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 f"settings_path: {target}"
             )
 
-        return (
-            'Usage: /sandbox [status|backends|enable <backend>|disable|exclude "command pattern"]'
-        )
+        return 'Usage: /sandbox [status|backends|enable <backend>|disable|workspace|nodes|node <id> <action>|artifacts [action]|bridge [action]|snapshot|snapshots|recover [id]|fresh|approvals|approve <id>|reject <id>|continue|discard-run|skill <name> [args]|memory [action]|export <paths>|preview <port>|close|exclude "command pattern"]'
 
     async def _execute_loop(self, _scheduler, args: list[str]) -> str:
         """Create, list, and delete scheduled loop jobs."""
@@ -4893,14 +5680,73 @@ Koder understands your codebase, edits files with your permission, and runs loca
             if scheduler is not None and hasattr(scheduler, "session")
             else None
         )
-        prompt = skill.render_prompt(args, session_id=session_id)
+        policy_skill = skill
+        skill_request = None
+        if skill.source == "sandbox":
+            from dataclasses import replace
 
-        with skill_invocation_scope(skill):
+            skill = policy_skill = replace(skill, hooks=None)
+        sandbox = None
+        if scheduler is not None:
+            from koder_agent.harness.sandbox_settings import (
+                agent_sandbox_options,
+                resolve_sandbox_policy,
+            )
+
+            policy = await run_sync_owned(
+                resolve_sandbox_policy,
+                Path.cwd(),
+                **agent_sandbox_options(
+                    getattr(scheduler, "agent_definition", None),
+                    origin=Path.cwd(),
+                    settings_origin=getattr(scheduler, "settings_origin", None),
+                ),
+            )
+            if policy.enabled and policy.raw.get("executionMode") != "shell":
+                await scheduler._ensure_agent_initialized()
+                sandbox = scheduler.sandbox
+        if sandbox is not None:
+            if sandbox.pending_run is not None:
+                return sandbox.pending_run.summary()
+            from dataclasses import replace
+
+            from koder_agent.tools.permission_context import (
+                reset_tool_permission_context,
+                set_tool_permission_context,
+            )
+
+            token = set_tool_permission_context(
+                scheduler.permission_service, approver=scheduler.approver
+            )
+            try:
+                if skill.execution_context == "fork":
+                    skill_request = (skill, args)
+                    prompt = f"Invoke sandbox skill {skill.name}"
+                else:
+                    relocated = await sandbox.prepare_skill(skill)
+                    policy_skill = replace(
+                        relocated,
+                        hooks=skill.hooks if skill.source != "sandbox" else None,
+                        base_dir=skill.base_dir,
+                    )
+                    skill = relocated
+                    prompt = await sandbox.skills.render_prompt(skill, args, session_id=session_id)
+            finally:
+                reset_tool_permission_context(token)
+        else:
+            prompt = skill.render_prompt(args, session_id=session_id)
+
+        with skill_invocation_scope(policy_skill):
             if skill.execution_context == "fork":
                 definitions = get_agent_definitions(
                     cwd=Path.cwd(),
                     plugin_root=self.plugin_root,
                     cli_agents_json=self.cli_agents_json,
+                    **(
+                        {"settings_origin": scheduler.settings_origin}
+                        if getattr(scheduler, "settings_origin", None) is not None
+                        else {}
+                    ),
                 )
                 selected = None
                 if skill.agent:
@@ -4935,6 +5781,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     seed_items=seed_items,
                     seed_layout=seed_layout,
                     cwd=Path.cwd(),
+                    **({"skill_request": skill_request} if skill_request is not None else {}),
                     **prefix_share,
                 )
 

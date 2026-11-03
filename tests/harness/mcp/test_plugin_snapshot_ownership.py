@@ -7,14 +7,17 @@ import subprocess
 import sys
 import weakref
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 import koder_agent.mcp as mcp_pkg
 from koder_agent.core.scheduler import AgentScheduler
 from koder_agent.harness.plugins.context import get_plugin_root
+from koder_agent.mcp.reconnection import ReconnectionConfig
 from koder_agent.mcp.server_config import MCPServerConfig, MCPServerType
 
 
@@ -143,6 +146,73 @@ def snapshot_loads(tmp_path, monkeypatch):
         create_server,
     )
     return loads
+
+
+@pytest.mark.asyncio
+async def test_failed_restore_keeps_plugin_snapshot_until_candidate_cleanup_is_confirmed(
+    tmp_path, monkeypatch
+):
+    loads = _SnapshotLoads(tmp_path)
+    candidate = None
+    fail_cleanup = True
+
+    async def no_configured_servers(self, cwd=None):
+        return []
+
+    class FailedCandidate(_Server):
+        async def connect(self):
+            self.session = object()
+            raise ConnectionError("synthetic candidate connection failure")
+
+        async def cleanup(self):
+            self.cleanup_count += 1
+            if fail_cleanup:
+                raise RuntimeError("synthetic candidate cleanup unconfirmed")
+            self.session = None
+
+    async def create_candidate(config, *args, **kwargs):
+        nonlocal candidate
+        candidate = FailedCandidate(config)
+        return candidate
+
+    monkeypatch.setattr(mcp_pkg, "_load_plugin_mcp_configs", loads.configs)
+    monkeypatch.setattr(mcp_pkg.MCPServerManager, "list_servers", no_configured_servers)
+    monkeypatch.setattr(mcp_pkg.MCPServerFactory, "create_server", create_candidate)
+    sandbox = SimpleNamespace(
+        control=SimpleNamespace(capture=lambda: object(), recheck=lambda _: None),
+        prepare_for_mcp=AsyncMock(),
+        mcp_oauth_required=AsyncMock(return_value=True),
+        mcp_unready=lambda _: None,
+        mcp_ready=AsyncMock(),
+    )
+    owner = await mcp_pkg.load_mcp_servers(sandbox=sandbox)
+    name = "plugin-0"
+    owner._server_specs[name] = replace(
+        owner._server_specs[name], reconnection=ReconnectionConfig(max_attempts=1)
+    )
+    sandbox.mcp_oauth_required.return_value = False
+    try:
+        with pytest.raises(ConnectionError, match="Failed to connect"):
+            await owner.restore_authorized_server(sandbox, name)
+        assert candidate is not None
+        manager = owner.reconnection_managers[name]
+        assert owner._owner_state.unpublished_managers[name] is manager
+        assert owner.pending_servers == (name,) and loads.paths[0].is_dir()
+        try:
+            await owner.aclose()
+        except RuntimeError as error:
+            assert "cleanup unconfirmed" in str(error)
+        assert not owner.is_closed and loads.paths[0].is_dir()
+        assert loads.close_counts == [0]
+        fail_cleanup = False
+        await owner.aclose()
+        assert owner.is_closed and not loads.paths[0].exists()
+        assert loads.close_counts == [1]
+        assert manager._retirement_owner.pending_count == 0
+    finally:
+        fail_cleanup = False
+        await owner.aclose()
+        await mcp_pkg.drain_orphaned_retirements()
 
 
 @pytest.mark.asyncio

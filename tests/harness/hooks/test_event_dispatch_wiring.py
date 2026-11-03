@@ -160,7 +160,9 @@ def test_post_tool_use_failure_hook_fires_when_tool_raises(tmp_path, monkeypatch
 
     result = asyncio.run(exploding_tool.on_invoke_tool(None, json.dumps({"x": 1})))
 
-    assert "kaboom" in str(result)
+    # SDK 0.24 redacts unexpected model-facing errors; trusted hooks retain detail.
+    assert "error occurred" in str(result)
+    assert "kaboom" not in str(result)
     payload = json.loads(marker.read_text(encoding="utf-8"))
     assert payload["event"] == "PostToolUseFailure"
     assert payload["tool_name"] == "exploding_tool"

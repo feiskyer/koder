@@ -17,7 +17,7 @@ from types import ModuleType
 from typing import Any, Awaitable, Callable, Iterable, Iterator
 
 from koder_agent.harness.execution_context import capture_tool_directory, get_execution_cwd
-from koder_agent.harness.hooks.runtime import dispatch_command_hooks
+from koder_agent.harness.hooks.runtime import dispatch_command_hooks_async
 from koder_agent.harness.permissions.results import PermissionEvaluationResult
 
 ToolInvoke = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -178,14 +178,28 @@ def _candidate_execution(qualified_name: str) -> Iterator[None]:
         delattr(_CANDIDATE_EXECUTION, "state")
 
 
-def _reject_candidate_thread_start(event: str, _args: tuple[Any, ...]) -> None:
-    qualified_name = _active_candidate_name()
-    if qualified_name is None or event not in _CANDIDATE_THREAD_START_EVENTS:
-        return
-    raise CandidateThreadStartError(
-        f"Tool module candidate {qualified_name!r} cannot start child threads "
-        "while import and tool collection are staged"
-    )
+def _candidate_thread_audit_hook() -> Callable[[str, tuple[Any, ...]], None]:
+    # Audit callbacks outlive module cleanup during interpreter shutdown.
+    events = _CANDIDATE_THREAD_START_EVENTS
+    execution = _CANDIDATE_EXECUTION
+    error_type = CandidateThreadStartError
+    lookup = getattr
+
+    def reject(event: str, _args: tuple[Any, ...]) -> None:
+        if event not in events:
+            return
+        state = lookup(execution, "state", None)
+        if state is None:
+            return
+        raise error_type(
+            f"Tool module candidate {state.qualified_name!r} cannot start child threads "
+            "while import and tool collection are staged"
+        )
+
+    return reject
+
+
+_reject_candidate_thread_start = _candidate_thread_audit_hook()
 
 
 @contextmanager
@@ -669,7 +683,7 @@ class ToolRegistry:
                     )
                 )
                 if decision.requires_approval:
-                    hook_result = dispatch_command_hooks(
+                    hook_result = await dispatch_command_hooks_async(
                         cwd=get_execution_cwd(),
                         event_name="PermissionRequest",
                         match_value=_name,
@@ -680,7 +694,7 @@ class ToolRegistry:
                             "reason": decision.reason,
                         },
                     )
-                    dispatch_command_hooks(
+                    await dispatch_command_hooks_async(
                         cwd=get_execution_cwd(),
                         event_name="Notification",
                         match_value="permission_prompt",
@@ -718,7 +732,7 @@ class ToolRegistry:
                         "permission": decision.to_dict(),
                     }
                 if not decision.allowed:
-                    denied_result = dispatch_command_hooks(
+                    denied_result = await dispatch_command_hooks_async(
                         cwd=get_execution_cwd(),
                         event_name="PermissionDenied",
                         match_value=_name,
@@ -741,7 +755,7 @@ class ToolRegistry:
                 try:
                     result = await _raw(arguments)
                 except Exception as exc:
-                    failure_result = dispatch_command_hooks(
+                    failure_result = await dispatch_command_hooks_async(
                         cwd=get_execution_cwd(),
                         event_name="PostToolUseFailure",
                         match_value=_name,
@@ -760,7 +774,7 @@ class ToolRegistry:
                         }
                     raise
                 if isinstance(result, dict) and result.get("status") == "error":
-                    failure_result = dispatch_command_hooks(
+                    failure_result = await dispatch_command_hooks_async(
                         cwd=get_execution_cwd(),
                         event_name="PostToolUseFailure",
                         match_value=_name,
@@ -777,7 +791,7 @@ class ToolRegistry:
                             "content": failure_result.block_reason or result.get("content"),
                         }
                 else:
-                    post_result = dispatch_command_hooks(
+                    post_result = await dispatch_command_hooks_async(
                         cwd=get_execution_cwd(),
                         event_name="PostToolUse",
                         match_value=_name,

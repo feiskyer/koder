@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import sys
+import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -136,7 +137,11 @@ class _ElicitationMixin:
     async def cleanup(self) -> None:
         connection = getattr(self, "_koder_connection", None)
         if connection is not None:
-            await connection.close()
+            expected = getattr(self, "_koder_expected_exit_error", None)
+            if expected is None:
+                await connection.close()
+            else:
+                await connection.close(expected_exit_error=expected)
             self.session = None
         else:
             await super().cleanup()
@@ -327,11 +332,13 @@ async def _build_effective_headers(
     headers = dict(config.headers or {})
 
     if config.oauth and config.url:
-        from .oauth import resolve_oauth_headers
+        from .oauth import OAuthVaultRequiredError, resolve_oauth_headers
 
         try:
             oauth_headers = await resolve_oauth_headers(config.name, config.url, config.oauth)
             headers.update(oauth_headers)
+        except OAuthVaultRequiredError:
+            raise
         except Exception as exc:
             logger.warning("OAuth flow failed for '%s': %s", config.name, exc)
 
@@ -373,7 +380,31 @@ def _install_output_truncation(server: MCPServer, server_name: str) -> None:
 
     @functools.wraps(original)
     async def _capped_call_tool(*args: Any, **kwargs: Any) -> Any:
+        from .file_bridge_call import current_bridge_call
+
+        materialize = getattr(server, "_koder_materialize_result", None)
+        owner = getattr(server, "_koder_sandbox_owner", None)
+        bridge = current_bridge_call()
+        if bridge is not None:
+            result = await bridge.invoke(
+                original, args, kwargs, owner=owner, server_name=server_name
+            )
+            return truncate_call_tool_result(result, server_name)
+        admission = owner.capture() if materialize is not None else None
+        call_id = uuid.uuid4().hex if materialize is not None else None
         result = await original(*args, **kwargs)
+        if materialize is not None:
+            tool_name = args[0] if args else kwargs.get("tool_name")
+            if not isinstance(tool_name, str):
+                raise ValueError("MCP content source call has no tool identity")
+            try:
+                result = await materialize(tool_name, result, admission=admission, call_id=call_id)
+            except BaseException as error:
+                error.unsafe_to_replay = True
+                error.add_note(
+                    "The MCP call completed; this failure happened while handling its returned content."
+                )
+                raise
         try:
             return truncate_call_tool_result(result, server_name)
         except Exception:  # never let capping break a real tool call
@@ -466,6 +497,7 @@ class MCPServerFactory:
         channel_callback: ChannelNotifCallbackT | None = None,
         *,
         trusted: bool = True,
+        sandbox=None,
     ) -> MCPServer:
         """Build one unguarded concrete transport with retryable cleanup."""
         tool_filter = None
@@ -475,7 +507,21 @@ class MCPServerFactory:
                 blocked_tool_names=config.blocked_tools,
             )
 
-        if config.transport_type == MCPServerType.STDIO:
+        if sandbox is not None:
+            from .sandbox import create_sandbox_server
+
+            server = await create_sandbox_server(
+                config,
+                sandbox,
+                tool_filter=tool_filter,
+                channel_callback=channel_callback,
+                trusted=trusted,
+            )
+        elif config.execution is not None and config.execution.location == "workspace":
+            raise ValueError(
+                "workspace MCP requires a prepared version 1 sandbox; host fallback is forbidden"
+            )
+        elif config.transport_type == MCPServerType.STDIO:
             server: MCPServer = MCPServerFactory._create_stdio_server(
                 config,
                 tool_filter,
@@ -506,6 +552,7 @@ class MCPServerFactory:
         channel_callback: ChannelNotifCallbackT | None = None,
         *,
         trusted: bool = True,
+        sandbox=None,
     ) -> MCPServer:
         """Create a standalone MCP server instance from configuration.
 
@@ -525,6 +572,7 @@ class MCPServerFactory:
                 config,
                 channel_callback,
                 trusted=trusted,
+                **({"sandbox": sandbox} if sandbox is not None else {}),
             )
             if authorization_validator is not None:
                 _install_project_authorization_guard(
@@ -561,14 +609,21 @@ class MCPServerFactory:
         config: MCPServerConfig,
         tool_filter: Any = None,
         channel_callback: ChannelNotifCallbackT | None = None,
+        *,
+        args_override: list[str] | None = None,
     ) -> MCPServerStdio:
         """Create a stdio MCP server."""
         if not config.command:
             raise ValueError("stdio server requires a command")
+        from .file_adapters import BRIDGE_ROOT_ARGUMENT
+
+        arguments = config.args or [] if args_override is None else args_override
+        if any(BRIDGE_ROOT_ARGUMENT in value for value in arguments):
+            raise ValueError("MCP bridge root requires an enabled workspace sandbox")
 
         params = MCPServerStdioParams(
             command=config.command,
-            args=config.args or [],
+            args=arguments,
             env=config.env_vars or {},
             cwd=config.execution_cwd,
         )
@@ -641,6 +696,7 @@ class MCPServerFactory:
         configs: List[MCPServerConfig],
         *,
         existing_servers: List[MCPServer] | None = None,
+        sandbox=None,
     ) -> List[MCPServer]:
         """Create stable, authorization-aware handles for agent-specific configs."""
         from .prompts import normalize_mcp_name
@@ -669,7 +725,9 @@ class MCPServerFactory:
         try:
             for config in configs:
                 try:
-                    server, _manager = await MCPServerFactory.create_and_connect_with_retry(config)
+                    server, _manager = await MCPServerFactory.create_and_connect_with_retry(
+                        config, **({"sandbox": sandbox} if sandbox is not None else {})
+                    )
                     servers.append(server)
                     logger.info(f"Created MCP server '{config.name}' ({config.transport_type})")
                 except asyncio.CancelledError:
@@ -694,6 +752,8 @@ class MCPServerFactory:
         reconnection_config: Optional[ReconnectionConfig] = None,
         *,
         trusted: bool = True,
+        sandbox=None,
+        reconnection_manager=None,
     ) -> tuple[MCPServer, ReconnectionManager]:
         """Create and connect an MCP server with reconnection support.
 
@@ -701,10 +761,18 @@ class MCPServerFactory:
             A tuple of (server, reconnection_manager) where the manager can be
             used for future reconnection attempts. The manager retains the
             factory closure so callers can trigger a fresh connect later.
+            A supplied manager also retains failed candidates for its caller's cleanup.
         """
-        reconnection_mgr = ReconnectionManager(reconnection_config)
+        from .sandbox import MCPOAuthRequiredError
+
+        reconnection_mgr = reconnection_manager or ReconnectionManager(reconnection_config)
         retirement_owner = reconnection_mgr._retirement_owner
         authorization_validator = None
+
+        def retain_unowned_candidates():
+            if reconnection_manager is None:
+                retain_orphaned_retirements(retirement_owner)
+
         if config.scope == MCPServerScope.PROJECT:
             from .runtime_authorization import ProjectServerAuthorizationValidator
 
@@ -717,7 +785,7 @@ class MCPServerFactory:
             try:
                 await asyncio.shield(retirement)
             except asyncio.CancelledError:
-                retain_orphaned_retirements(retirement_owner)
+                retain_unowned_candidates()
                 raise
             except Exception:
                 logger.warning(
@@ -726,10 +794,13 @@ class MCPServerFactory:
                     exc_info=True,
                 )
             except BaseException:
-                retain_orphaned_retirements(retirement_owner)
+                retain_unowned_candidates()
                 raise
 
-        async def connect_fn() -> MCPServer:
+        workspace_launch_failure: tuple[str, int] | None = None
+
+        async def construct_candidate() -> MCPServer:
+            nonlocal workspace_launch_failure
             if retirement_owner.pending_count:
                 await retirement_owner.drain(max_attempts=1)
             server: MCPServer | None = None
@@ -742,6 +813,7 @@ class MCPServerFactory:
                         config,
                         channel_callback,
                         trusted=trusted,
+                        **({"sandbox": sandbox} if sandbox is not None else {}),
                     )
                 else:
                     # Keep the public factory seam for non-project providers and
@@ -750,6 +822,7 @@ class MCPServerFactory:
                         config,
                         channel_callback,
                         trusted=trusted,
+                        **({"sandbox": sandbox} if sandbox is not None else {}),
                     )
                 _install_cleanup_guard(server)
                 retirement_owner.hold(server)
@@ -757,12 +830,51 @@ class MCPServerFactory:
             except BaseException:
                 if server is not None:
                     await _retire_candidate(server)
+                    transport = getattr(server, "_workspace_transport", None)
+                    exit_code = getattr(transport, "exit_code", None)
+                    if (
+                        workspace_launch_failure is None
+                        and config.execution is not None
+                        and config.execution.location == "workspace"
+                        and type(exit_code) is int
+                        and -(2**31) <= exit_code < 2**31
+                    ):
+                        # Only declarative executable identity and the observed
+                        # exit status are safe here; exception/stderr/argv may
+                        # contain credential or application data.
+                        command = Path(config.execution.launch.command).name
+                        command = re.sub(r"[\x00-\x1f\x7f]", "?", command)[:96]
+                        workspace_launch_failure = (command, exit_code)
                 raise
             return server
+
+        async def connect_fn() -> MCPServer:
+            from koder_agent.utils.async_tasks import await_owned_task
+
+            prepare_legacy = getattr(sandbox, "prepare_legacy_mcp", None)
+            use = await prepare_legacy(config) if prepare_legacy is not None else None
+            if use is None:
+                return await construct_candidate()
+            task = use.start_construction(construct_candidate)
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+                try:
+                    await await_owned_task(task)
+                except (Exception, asyncio.CancelledError):
+                    pass
+                if asyncio.current_task().cancelling():
+                    raise
+                raise MCPOAuthRequiredError(
+                    f"MCP server '{config.name}' requires an explicit Vault bind"
+                ) from None
 
         # Try initial connection with retry
         live_server: LiveMCPServer | None = None
         success = False
+        auth_required_error = None
 
         async def _connect_initial_handle() -> LiveMCPServer:
             candidate = await connect_fn()
@@ -782,37 +894,50 @@ class MCPServerFactory:
                 try:
                     await handle.cleanup()
                 except BaseException:
-                    retain_orphaned_retirements(retirement_owner)
+                    retain_unowned_candidates()
                 raise
             return handle
 
         async def retry_connect() -> None:
-            nonlocal live_server
-            if authorization_validator is not None:
-                live_server = await authorization_validator.run_authorized(_connect_initial_handle)
-            else:
-                live_server = await _connect_initial_handle()
+            nonlocal live_server, auth_required_error
+            try:
+                if authorization_validator is not None:
+                    live_server = await authorization_validator.run_authorized(
+                        _connect_initial_handle
+                    )
+                else:
+                    live_server = await _connect_initial_handle()
+            except MCPOAuthRequiredError as error:
+                auth_required_error = error
+                raise
 
         try:
             success = await reconnection_mgr.reconnect_with_backoff(retry_connect)
         except BaseException:
-            retain_orphaned_retirements(retirement_owner)
+            retain_unowned_candidates()
             raise
 
         if not success or live_server is None:
             try:
                 await retirement_owner.drain()
             except asyncio.CancelledError:
-                retain_orphaned_retirements(retirement_owner)
+                retain_unowned_candidates()
                 raise
             except Exception:
-                retain_orphaned_retirements(retirement_owner)
+                retain_unowned_candidates()
             except BaseException:
-                retain_orphaned_retirements(retirement_owner)
+                retain_unowned_candidates()
                 raise
+            if auth_required_error is not None:
+                raise auth_required_error
             raise ConnectionError(
                 f"Failed to connect to MCP server '{config.name}' after "
                 f"{reconnection_mgr.config.max_attempts} attempts"
+                + (
+                    f" (workspace executable {workspace_launch_failure[0]!r} exited with code {workspace_launch_failure[1]})"
+                    if workspace_launch_failure is not None
+                    else ""
+                )
             )
 
         # Retain the stable handle plus the raw candidate factory. Reconnect wraps
@@ -826,7 +951,10 @@ class MCPServerFactory:
         """Validate an MCP server configuration."""
         try:
             if config.transport_type == MCPServerType.STDIO:
-                if not config.command:
+                if (
+                    not config.command
+                    and getattr(config.execution, "location", None) != "workspace"
+                ):
                     return "stdio servers must have a command"
             elif config.transport_type in [MCPServerType.SSE, MCPServerType.HTTP]:
                 if not config.url:

@@ -25,6 +25,19 @@ class WebFetchModel(BaseModel):
     prompt: str
 
 
+def format_fetched_content(url: str, prompt: str, text: str, content_type: str) -> str:
+    """Render fetched bytes independently of the transport's authority."""
+    if "html" in content_type.lower():
+        soup = BeautifulSoup(text, "html.parser")
+        for script in soup(["script", "style"]):
+            script.decompose()
+        text = soup.get_text(separator="\n", strip=True)
+    if len(text) > 50000:
+        text = text[:50000] + "\n... (truncated)"
+    context = f" (context: {prompt})" if prompt and prompt.strip() else ""
+    return f"Fetched {url}{context}\n\n{text}"
+
+
 @function_tool
 def web_search(query: str, max_results: int = 3) -> str:
     """Search the web using DuckDuckGo.
@@ -106,34 +119,9 @@ def web_fetch(url: str, prompt: str) -> str:
         if len(response.content) > 10 * 1024 * 1024:
             return "Content too large (>10MB)"
 
-        # Parse HTML content
-        content_type = response.headers.get("content-type", "").lower()
-        if "html" in content_type:
-            soup = BeautifulSoup(response.text, "html.parser")
-
-            # Remove script and style elements
-            for script in soup(["script", "style"]):
-                script.decompose()
-
-            # Extract text
-            text = soup.get_text(separator="\n", strip=True)
-
-            # Limit text length
-            if len(text) > 50000:
-                text = text[:50000] + "\n... (truncated)"
-        else:
-            # For non-HTML content, use raw text
-            text = response.text
-            if len(text) > 50000:
-                text = text[:50000] + "\n... (truncated)"
-
-        # Build result with prompt context if provided
-        if prompt and prompt.strip():
-            result = f"Fetched {url} (context: {prompt})\n\n{text}"
-        else:
-            result = f"Fetched {url}\n\n{text}"
-
-        return result
+        return format_fetched_content(
+            url, prompt, response.text, response.headers.get("content-type", "")
+        )
 
     except requests.Timeout:
         return "Request timed out"

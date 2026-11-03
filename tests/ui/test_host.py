@@ -454,6 +454,39 @@ async def test_approval_uses_separate_buffer_and_cannot_submit_chat(terminal):
 
 
 @pytest.mark.asyncio
+async def test_secret_uses_owned_masked_buffer_without_history_or_undo(terminal):
+    prompt, host, _queue, pipe, output = terminal
+    waiting = asyncio.create_task(prompt.get_input())
+    await until(lambda: host._input_waiter is not None)
+    host.buffer.set_document(Document("keep draft"))
+
+    async def ask():
+        async with host.input_port.session("secret") as lease:
+            return await lease.read("Vault passphrase: ")
+
+    task = asyncio.create_task(ask())
+    await until(lambda: host.state.interaction is not None)
+    assert host.interaction_secret
+    secret = "fixture-hidden-passphrase"
+    pipe.send_text(secret)
+    await until(lambda: host.response_buffer.text == secret)
+    await until(lambda: "****" in "".join(output.writes))
+    assert secret not in "".join(output.writes)
+    pipe.send_text("\r")
+    assert await asyncio.wait_for(task, 2) == secret
+    await until(lambda: host.state.interaction is None)
+    host.response_buffer.undo()
+    assert host.response_buffer.text == ""
+    assert host.buffer.text == "keep draft"
+    assert secret not in "".join(output.writes)
+    assert secret not in list(prompt.history.get_strings())
+    assert not waiting.done()
+    waiting.cancel()
+    with suppress(asyncio.CancelledError):
+        await waiting
+
+
+@pytest.mark.asyncio
 async def test_approval_response_bypasses_the_held_turn_admission_lock(terminal):
     from koder_agent.harness.session_flow import _SchedulerState
 

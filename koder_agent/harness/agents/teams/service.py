@@ -12,7 +12,10 @@ from uuid import uuid4
 
 from filelock import FileLock
 
-from koder_agent.harness.agents.hooks import dispatch_project_hook_event
+from koder_agent.harness.agents.hooks import (
+    dispatch_project_hook_event,
+    dispatch_project_hook_event_async,
+)
 from koder_agent.harness.agents.messages import AgentMessage
 from koder_agent.utils.atomic_file import write_text_atomic
 
@@ -20,7 +23,7 @@ from .memory_sync import TeamMemoryStatus, TeamMemorySyncResult
 from .models import TeamHistoryEntry, TeamMailboxMessage, TeamMemberRecord, TeamRecord
 from .permission_bridge import PermissionBridge
 from .runtime import TEAM_LEAD_NAME, default_tasks_root, default_teams_root
-from .task_service import TeamTaskService
+from .task_service import TeamTaskService, _workspace_hooks
 from .tmux_backend import TmuxBackend
 
 
@@ -316,6 +319,21 @@ class TeamService:
         return record
 
     def set_member_active(self, team_id: str, agent_id: str, is_active: bool) -> None:
+        generation, original = self._member_transition(team_id, agent_id)
+        if original["is_active"] and not is_active:
+            self._dispatch_teammate_idle_hook(team_id, original)
+        self._commit_member_transition(team_id, agent_id, is_active, generation, original)
+
+    async def set_member_active_async(self, team_id: str, agent_id: str, is_active: bool) -> None:
+        """Await workspace hooks outside the membership transaction."""
+        if not _workspace_hooks():
+            return self.set_member_active(team_id, agent_id, is_active)
+        generation, original = self._member_transition(team_id, agent_id)
+        if original["is_active"] and not is_active:
+            await self._dispatch_teammate_idle_hook_async(team_id, original)
+        self._commit_member_transition(team_id, agent_id, is_active, generation, original)
+
+    def _member_transition(self, team_id, agent_id):
         with self.lifecycle(team_id):
             payload = self._read_config(team_id)
             generation = payload["generation"]
@@ -324,21 +342,23 @@ class TeamService:
             )
             if original is None:
                 raise KeyError(agent_id)
-        if original["is_active"] and not is_active:
-            self._dispatch_teammate_idle_hook(team_id, original)
+        return generation, original
+
+    def _apply_member_transition(self, payload, team_id, agent_id, is_active, original):
+        member = next((m for m in payload.get("members", []) if m["agent_id"] == agent_id), None)
+        if member is None or member["generation"] != original["generation"]:
+            raise KeyError(agent_id)
+        if not is_active:
+            self.task_service(team_id).cancel_owner_tasks(agent_id)
+        if is_active and not member["is_active"]:
+            member["joined_at"] = _utc_now_iso()
+            member["generation"] = uuid4().hex
+        member["is_active"] = is_active
+
+    def _commit_member_transition(self, team_id, agent_id, is_active, generation, original):
         with self.lifecycle(team_id, generation):
             payload = self._read_config(team_id)
-            member = next(
-                (m for m in payload.get("members", []) if m["agent_id"] == agent_id), None
-            )
-            if member is None or member["generation"] != original["generation"]:
-                raise KeyError(agent_id)
-            if not is_active:
-                self.task_service(team_id).cancel_owner_tasks(agent_id)
-            if is_active and not member["is_active"]:
-                member["joined_at"] = _utc_now_iso()
-                member["generation"] = uuid4().hex
-            member["is_active"] = is_active
+            self._apply_member_transition(payload, team_id, agent_id, is_active, original)
             self._write_config(team_id, payload)
 
     @_locked_team
@@ -458,33 +478,58 @@ class TeamService:
             },
         )
 
-    def _dispatch_teammate_idle_hook(self, team_id: str, member: dict) -> None:
-        hook_result = dispatch_project_hook_event(
-            cwd=self.cwd,
-            event_name="TeammateIdle",
-            match_value=member.get("name") or member["agent_id"],
-            payload={
+    def _idle_hook_arguments(self, team_id: str, member: dict) -> dict:
+        return {
+            "cwd": self.cwd,
+            "event_name": "TeammateIdle",
+            "match_value": member.get("name") or member["agent_id"],
+            "payload": {
                 "event": "TeammateIdle",
                 "team_name": team_id,
                 "agent_id": member["agent_id"],
                 "agent_name": member.get("name") or member["agent_id"],
                 "agent_type": member.get("agent_type"),
             },
-        )
+        }
+
+    @staticmethod
+    def _check_idle_hook(hook_result):
         if getattr(hook_result, "blocked", False):
             raise RuntimeError(
                 hook_result.block_reason or "Teammate idle transition blocked by hook"
             )
 
+    def _dispatch_teammate_idle_hook(self, team_id: str, member: dict) -> None:
+        self._check_idle_hook(
+            dispatch_project_hook_event(**self._idle_hook_arguments(team_id, member))
+        )
+
+    async def _dispatch_teammate_idle_hook_async(self, team_id: str, member: dict) -> None:
+        result = await dispatch_project_hook_event_async(
+            **self._idle_hook_arguments(team_id, member)
+        )
+        self._check_idle_hook(result)
+
     def notify_member_idle(self, team_id: str, agent_id: str) -> None:
         """Dispatch the teammate-idle hook without removing the teammate from the team."""
+        member = self._idle_member(team_id, agent_id)
+        self._dispatch_teammate_idle_hook(team_id, member)
+
+    async def notify_member_idle_async(self, team_id: str, agent_id: str) -> None:
+        """Await workspace hooks for the selected active member."""
+        if not _workspace_hooks():
+            return self.notify_member_idle(team_id, agent_id)
+        member = self._idle_member(team_id, agent_id)
+        await self._dispatch_teammate_idle_hook_async(team_id, member)
+
+    def _idle_member(self, team_id, agent_id):
         payload = self._read_config(team_id)
         member = next(
             (item for item in payload.get("members", []) if item["agent_id"] == agent_id), None
         )
         if member is None or not member["is_active"]:
             raise KeyError(agent_id)
-        self._dispatch_teammate_idle_hook(team_id, member)
+        return member
 
     def mailbox_entries(
         self,
@@ -748,23 +793,32 @@ class TeamService:
         feedback: str | None = None,
         agent_service=None,
     ) -> None:
-        with self.lifecycle(team_id):
-            payload = self._read_config(team_id)
-            generation = payload["generation"]
-            requests = dict(payload.get("shutdown_requests", {}))
-            request = requests.pop(agent_id, None)
-            if request is None:
-                raise KeyError(agent_id)
-            member_generation = next(
-                (m["generation"] for m in payload.get("members", []) if m["agent_id"] == agent_id),
-                None,
+        if _workspace_hooks():
+            generation, member_generation = await self._workspace_shutdown_response(
+                team_id, agent_id, approved
             )
-            if approved:
-                self.set_member_active(team_id, agent_id, False)
-            # Re-read after the membership update; never restore its stale snapshot.
-            payload = self._read_config(team_id)
-            payload["shutdown_requests"] = requests
-            self._write_config(team_id, payload)
+        else:
+            with self.lifecycle(team_id):
+                payload = self._read_config(team_id)
+                generation = payload["generation"]
+                requests = dict(payload.get("shutdown_requests", {}))
+                request = requests.pop(agent_id, None)
+                if request is None:
+                    raise KeyError(agent_id)
+                member_generation = next(
+                    (
+                        m["generation"]
+                        for m in payload.get("members", [])
+                        if m["agent_id"] == agent_id
+                    ),
+                    None,
+                )
+                if approved:
+                    self.set_member_active(team_id, agent_id, False)
+                # Re-read after the membership update; never restore its stale snapshot.
+                payload = self._read_config(team_id)
+                payload["shutdown_requests"] = requests
+                self._write_config(team_id, payload)
         if approved:
             if agent_service is not None:
                 try:
@@ -781,3 +835,30 @@ class TeamService:
             ):
                 raise KeyError(agent_id)
             self.route(team_id, message, recipient=agent_id, sender=TEAM_LEAD_NAME)
+
+    async def _workspace_shutdown_response(self, team_id, agent_id, approved):
+        with self.lifecycle(team_id):
+            payload = self._read_config(team_id)
+            generation = payload["generation"]
+            request = payload.get("shutdown_requests", {}).get(agent_id)
+            original = next(
+                (m for m in payload.get("members", []) if m["agent_id"] == agent_id), None
+            )
+            if request is None or original is None:
+                raise KeyError(agent_id)
+        if approved and original["is_active"]:
+            await self._dispatch_teammate_idle_hook_async(team_id, original)
+        with self.lifecycle(team_id, generation):
+            payload = self._read_config(team_id)
+            requests = dict(payload.get("shutdown_requests", {}))
+            if requests.get(agent_id) != request or not any(
+                m["agent_id"] == agent_id and m["generation"] == original["generation"]
+                for m in payload.get("members", [])
+            ):
+                raise RuntimeError("Shutdown request or membership changed during hook approval")
+            if approved:
+                self._apply_member_transition(payload, team_id, agent_id, False, original)
+            requests.pop(agent_id)
+            payload["shutdown_requests"] = requests
+            self._write_config(team_id, payload)
+        return generation, original["generation"]

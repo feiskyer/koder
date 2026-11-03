@@ -62,7 +62,9 @@ class MCPConnection:
                 pass
             raise
 
-    async def close(self) -> None:
+    async def close(
+        self, *, expected_exit_error: Callable[[BaseException], bool] | None = None
+    ) -> None:
         self._stop.set()
         if (
             (not self._ready.done() or self._ready.cancelled())
@@ -83,6 +85,10 @@ class MCPConnection:
             except BaseException:
                 break
         if not self._task.cancelled():
-            self._task.result()
+            try:
+                self._task.result()
+            except BaseException as error:
+                if expected_exit_error is None or not expected_exit_error(error):
+                    raise
         if cancellation is not None:
             raise cancellation

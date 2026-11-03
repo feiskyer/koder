@@ -1,10 +1,9 @@
 """Compare the OAuth adapter with the installed SDK without any provider I/O."""
 
 import asyncio
-import sys
 from copy import deepcopy
 from importlib import import_module
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -49,23 +48,9 @@ class CloseableStream:
 
 @pytest.fixture
 def routing(monkeypatch):
-    # The main worker owns the real routing module. Never invoke it or inspect
-    # credentials here, even when it becomes importable during integration.
-    # Load model modules before injecting the stub so unrelated module-level
-    # imports cannot accidentally retain a test routing function.
-    import_module("koder_agent.agentic.oauth_model")
-    module = ModuleType("koder_agent.auth.oauth_routing")
-    module.is_oauth_model = lambda model: (
-        model.removeprefix("litellm/").split("/", 1)[0]
-        in {
-            "google",
-            "claude",
-            "chatgpt",
-            "antigravity",
-        }
-    )
-    module.acompletion = AsyncMock()
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    # Stub the request boundary without hiding helpers imported by other adapters.
+    module = import_module("koder_agent.auth.oauth_routing")
+    monkeypatch.setattr(module, "acompletion", AsyncMock())
     return module
 
 

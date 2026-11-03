@@ -58,7 +58,23 @@ async def async_get_oauth_token(provider: str) -> Optional[OAuthTokens]:
     """Acquire credentials without blocking the event loop on local storage."""
     provider = _normalize_provider_for_log(provider)
     storage = await run_sync_owned(get_token_storage)
+    from .legacy_session import current_legacy_use
+    from .oauth_session import current_consumer, uses_vault
+
+    legacy = current_legacy_use()
+    if legacy is not None:
+        if (
+            legacy.provider != provider
+            or legacy.source.base_dir.resolve() != storage.base_dir.resolve()
+        ):
+            raise ValueError("Legacy OAuth request changed its credential source")
+        await legacy.check()
+
+    if await run_sync_owned(uses_vault, storage, provider):
+        return await current_consumer(storage, provider).tokens(provider)
     tokens = await run_sync_owned(storage.load, provider)
+    if legacy is not None:
+        await legacy.check()
     if tokens is None:
         return None
     if tokens.is_expired(TOKEN_EXPIRY_BUFFER_MS):
@@ -137,7 +153,18 @@ async def async_refresh_token(
         Refreshed tokens or None if refresh failed
     """
     provider = _normalize_provider_for_log(provider)
+    if tokens.provider != provider:
+        return None
     state = _RefreshState(asyncio.get_running_loop().time() + OAUTH_REFRESH_TIMEOUT_SECONDS)
+    if storage is None:
+        storage = await run_sync_owned(get_token_storage)
+    from .oauth_session import uses_vault
+    from .token_storage import OAuthVaultRequiredError
+
+    if await run_sync_owned(uses_vault, storage, provider):
+        raise OAuthVaultRequiredError(
+            "Migrated OAuth refresh requires an explicit consumer bind, not implicit rotation"
+        )
     work = asyncio.create_task(_refresh_job(provider, tokens, storage, state))
     try:
         return await asyncio.shield(work)
@@ -291,6 +318,11 @@ def has_oauth_credentials(provider: str) -> bool:
         True if a token file exists for the provider
     """
     storage = get_token_storage()
+    from .oauth_session import current_consumer, uses_vault
+
+    if uses_vault(storage, provider):
+        current_consumer(storage, provider)
+        return True
     return storage.load(provider) is not None
 
 

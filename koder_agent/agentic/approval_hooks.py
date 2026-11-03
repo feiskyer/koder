@@ -61,6 +61,16 @@ class ApprovalHooks(RunHooks):
         # block cannot permanently wedge the scheduler for its entire lifetime.
         self._stop_hook_active = False
 
+    def for_operator_call(self):
+        """Retain hooks for CLI operations, whose results are not committed by Runner."""
+        if self._tool_call_journal is None:
+            return self
+        from copy import copy
+
+        hooks = copy(self)
+        hooks._tool_call_journal = None
+        return hooks
+
     async def on_agent_start(self, context: RunContextWrapper, agent: Agent) -> None:
         """Called before the agent is invoked."""
         # Reset the Stop-hook flag at the start of every agent run so a block

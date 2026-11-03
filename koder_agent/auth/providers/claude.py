@@ -32,6 +32,7 @@ from koder_agent.auth.constants import (
     ANTHROPIC_SCOPES,
     ANTHROPIC_TOKEN_URL,
 )
+from koder_agent.auth.oauth_session import oauth_client_session, oauth_refresh_client_session
 from koder_agent.auth.tool_utils import merge_optional_params, system_text_blocks
 from koder_agent.core.usage_accounting import normalize_anthropic_usage
 
@@ -179,7 +180,7 @@ class ClaudeOAuthProvider(OAuthProvider):
                 "client_id": self.client_id,
             }
 
-            async with aiohttp.ClientSession() as session:
+            async with oauth_refresh_client_session(self.provider_id) as session:
                 async with session.post(
                     self.token_url,
                     json=data,
@@ -668,7 +669,7 @@ class ClaudeOAuthLLM(CustomLLM):
             "anthropic-beta": ",".join(ANTHROPIC_BETA_HEADERS),
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             async with session.post(
                 f"{ANTHROPIC_API_BASE}/messages",
                 json=body,
@@ -716,7 +717,7 @@ class ClaudeOAuthLLM(CustomLLM):
             "anthropic-beta": ",".join(ANTHROPIC_BETA_HEADERS),
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with oauth_client_session(self.provider_id, access_token) as session:
             async with session.post(
                 f"{ANTHROPIC_API_BASE}/messages",
                 json=body,

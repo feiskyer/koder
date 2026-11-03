@@ -12,6 +12,7 @@ from koder_agent.harness.session_env import is_probably_secret_env_name
 from koder_agent.utils.async_tasks import await_owned_task
 
 from .backend import SandboxExecutionContext, SandboxExecutionResult
+from .cleanup import delete_sdk_session
 from .enforcement import autoapproval_blockers, sandbox_degradation_reason
 from .policy import SandboxPolicy
 from .registry import create_backend_client_and_options, get_backend_status, select_backend_id
@@ -49,7 +50,7 @@ def _build_manifest(root: Path, env: dict[str, str], *, backend_id: str):
     return Manifest(root=manifest_root, environment=Environment(value=_scrub_env(env)))
 
 
-async def _delete_created_session(client, session) -> str | None:
+async def _delete_created_session(client, session, *, context_entered: bool) -> str | None:
     """Apply one deletion deadline and settle the provider's cancellation.
 
     The owning request shields cleanup from repeated caller cancellation.
@@ -57,7 +58,10 @@ async def _delete_created_session(client, session) -> str | None:
     this deadline; abandoning its still-running task would lose ownership.
     """
     try:
-        await asyncio.wait_for(client.delete(session), timeout=DELETE_TIMEOUT_SECONDS)
+        await asyncio.wait_for(
+            delete_sdk_session(client, session, context_entered=context_entered),
+            timeout=DELETE_TIMEOUT_SECONDS,
+        )
     except asyncio.TimeoutError:
         return "sandbox cleanup timed out; provider resources may remain"
     except Exception:
@@ -174,6 +178,7 @@ async def _run_owned_sandbox(
     session = None
     created = False
     executed = False
+    context_entered = False
     outcome = None
     try:
         lifetime.check_cancellation()
@@ -185,6 +190,7 @@ async def _run_owned_sandbox(
         # A returned handle must be deleted, not used to start the command.
         lifetime.check_cancellation()
         async with session:
+            context_entered = True
             try:
                 lifetime.check_cancellation()
                 executed = True
@@ -241,6 +247,8 @@ async def _run_owned_sandbox(
     finally:
         lifetime.closing = True
         if client is not None and session is not None:
-            lifetime.cleanup_error = await _delete_created_session(client, session)
+            lifetime.cleanup_error = await _delete_created_session(
+                client, session, context_entered=context_entered
+            )
             if lifetime.cleanup_error is not None:
                 logger.warning(lifetime.cleanup_error)

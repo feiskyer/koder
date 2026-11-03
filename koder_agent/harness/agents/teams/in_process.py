@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from koder_agent.harness.agents.definitions import AgentDefinition, resolve_agent_model
 from koder_agent.harness.agents.service import AgentService
@@ -15,6 +16,10 @@ from koder_agent.harness.agents.teams.permission_bridge import PermissionBridge
 from koder_agent.harness.agents.teams.service import TeamService
 from koder_agent.harness.agents.teams.task_service import TERMINAL_STATES, TeamTaskRecord
 from koder_agent.harness.prompt_context import PromptLayout
+
+if TYPE_CHECKING:
+    from koder_agent.harness.sandbox.control import WorkspaceControl, WorkspaceIdentity
+    from koder_agent.harness.sandbox.sdk_binding import ManagedSandbox
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 0.1
@@ -48,6 +53,9 @@ class _TeammateRuntime:
     stop_event: asyncio.Event
     idle_event: asyncio.Event
     team_service: TeamService
+    hook_workspace: ManagedSandbox | None = None
+    hook_control: WorkspaceControl | None = None
+    hook_identity: WorkspaceIdentity | None = None
 
 
 class InProcessTeammateRunner:
@@ -108,6 +116,17 @@ class InProcessTeammateRunner:
         """
         if self._closed:
             raise RuntimeError("Teammate runner is closed")
+        from koder_agent.harness.sandbox.control import current_workspace_owner
+
+        hook_workspace = current_workspace_owner()
+        if hook_workspace is not None and (
+            not hook_workspace.policy.enabled
+            or hook_workspace.policy.enhancement is None
+            or hook_workspace.policy.raw.get("executionMode", "workspace") != "workspace"
+        ):
+            hook_workspace = None
+        hook_control = hook_workspace.control if hook_workspace is not None else None
+        hook_identity = hook_control.identity if hook_control is not None else None
         admission = parent_context.team_service if parent_context else self._team_service
         admission.validate_member_name(team_id, name)
         generation = admission.get(team_id).generation
@@ -175,6 +194,9 @@ class InProcessTeammateRunner:
             stop_event=asyncio.Event(),
             idle_event=asyncio.Event(),
             team_service=member_service,
+            hook_workspace=hook_workspace,
+            hook_control=hook_control,
+            hook_identity=hook_identity,
         )
         if runtime.current_run is None:
             runtime.idle_event.set()
@@ -217,11 +239,31 @@ class InProcessTeammateRunner:
 
         return execute
 
-    def _notify_teammate_idle(self, runtime: _TeammateRuntime) -> None:
+    @contextmanager
+    def _hook_scope(self, runtime: _TeammateRuntime):
+        """Start a new callback with this generation's explicitly rebound consumer."""
+        from koder_agent.harness.sandbox.control import workspace_authority_scope
+
+        workspace, control = runtime.hook_workspace, runtime.hook_control
+        if workspace is None:
+            yield
+            return
+        if (
+            workspace.closed
+            or workspace.control is not control
+            or control is not None
+            and control.identity != runtime.hook_identity
+        ):
+            raise RuntimeError("Teammate hook workspace generation was retired")
+        with workspace_authority_scope(workspace):
+            yield
+
+    async def _notify_teammate_idle(self, runtime: _TeammateRuntime) -> None:
         """Dispatch idle hooks and notify the lead that the teammate is available again."""
         team_id, agent_id, name = runtime.team_id, runtime.agent_id, runtime.name
         try:
-            runtime.team_service.notify_member_idle(team_id, agent_id)
+            with self._hook_scope(runtime):
+                await runtime.team_service.notify_member_idle_async(team_id, agent_id)
         except Exception:
             logger.debug("Failed to notify idle transition for %s", agent_id, exc_info=True)
 
@@ -316,14 +358,15 @@ class InProcessTeammateRunner:
                 # its claim or disable this member's future automatic pickup.
                 pass
 
-    def _finish_task(
+    async def _finish_task(
         self, runtime: _TeammateRuntime, task: TeamTaskRecord | None, state: str
     ) -> None:
         if task is None or task.claim_id is None or not self._member_is_current(runtime):
             return
         tasks = runtime.team_service.task_service(runtime.team_id)
         try:
-            tasks.finish_claim(task.id, runtime.agent_id, task.claim_id, state)
+            with self._hook_scope(runtime) if state == "completed" else nullcontext():
+                await tasks.finish_claim_async(task.id, runtime.agent_id, task.claim_id, state)
         except KeyError:
             return
         except RuntimeError:
@@ -338,7 +381,7 @@ class InProcessTeammateRunner:
                 runtime.agent_id,
                 task.claim_id,
             ):
-                tasks.finish_claim(task.id, runtime.agent_id, task.claim_id, "failed")
+                await tasks.finish_claim_async(task.id, runtime.agent_id, task.claim_id, "failed")
                 logger.warning("Completion rejected for team task %s; marked failed", task.id)
 
     async def _run_teammate_loop(self, runtime: _TeammateRuntime) -> None:
@@ -352,7 +395,7 @@ class InProcessTeammateRunner:
 
                 record = self._agent_service.get(runtime.agent_id)
 
-                self._finish_task(runtime, claimed_task, record.state)
+                await self._finish_task(runtime, claimed_task, record.state)
                 claimed_task = None
                 runtime.idle_event.set()
 
@@ -360,7 +403,7 @@ class InProcessTeammateRunner:
                     break
 
                 if record.state in TERMINAL_STATES:
-                    self._notify_teammate_idle(runtime)
+                    await self._notify_teammate_idle(runtime)
 
                 next_work = await self._wait_for_next_work(runtime)
                 if next_work is None:
@@ -383,7 +426,7 @@ class InProcessTeammateRunner:
                         executor=self._guarded_executor(next_work.prompt, claimed_task),
                     )
                 except Exception as error:
-                    self._finish_task(runtime, claimed_task, "failed")
+                    await self._finish_task(runtime, claimed_task, "failed")
                     claimed_task = None
                     if next_work.task is not None:
                         logger.warning(
@@ -421,11 +464,11 @@ class InProcessTeammateRunner:
             try:
                 if runtime.current_run is not None and not runtime.current_run.done():
                     await self._agent_service.cancel_background(runtime.agent_id)
-                self._finish_task(runtime, claimed_task, "cancelled")
+                await self._finish_task(runtime, claimed_task, "cancelled")
             finally:
                 try:
-                    with runtime.team_service.lifecycle(runtime.team_id):
-                        self._team_service.set_member_active(
+                    with self._hook_scope(runtime):
+                        await runtime.team_service.set_member_active_async(
                             runtime.team_id, runtime.agent_id, False
                         )
                 except Exception:

@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,12 @@ class FakeStorage:
 
     def get_all_tokens(self):
         return dict(self.saved)
+
+    def list_providers(self):
+        return sorted(self.saved)
+
+    def vault_route_path(self, provider):
+        return Path.home() / ".koder/tokens" / f".{provider}.vault.json"
 
 
 def _future_tokens(provider="chatgpt"):
