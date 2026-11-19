@@ -868,6 +868,112 @@ def _network_layers(config, label):
     return lines
 
 
+NETWORK_EVENTS_USAGE = "Usage: /sandbox network events [--denied] [--limit 1-500]"
+
+
+def network_events(sandbox, args) -> str:
+    """Recent sanitized egress decisions of the active workspace (in memory only)."""
+    import time
+
+    denied, limit, rest = False, 50, list(args)
+    while rest:
+        option = rest.pop(0)
+        if option == "--denied":
+            denied = True
+        elif option == "--limit" and rest and rest[0].isdigit() and 1 <= int(rest[0]) <= 500:
+            limit = int(rest.pop(0))
+        else:
+            return NETWORK_EVENTS_USAGE
+    control = getattr(sandbox, "control", None)
+    ring = getattr(control, "egress_events", None)
+    if ring is None:
+        return "No active version 1 workspace control."
+    items = ring.snapshot(denied_only=denied, limit=limit)
+    if not items:
+        return "No denied egress decisions recorded." if denied else "No egress decisions recorded."
+    rows = [("TIME", "PHASE", "DECISION", "METHOD", "DESTINATION", "PATH", "DETAIL", "RULE")]
+    for item in items:
+        destination = f"{item.scheme or '?'}://{item.host or '?'}" + (
+            f":{item.port}" if item.port else ""
+        )
+        detail = item.reason or (str(item.http_status) if item.http_status else "")
+        if item.duration_ms is not None:
+            detail = f"{detail} {item.duration_ms}ms".strip()
+        if item.credential_injected:
+            detail += " credential" + (" (echo masked)" if item.credential_redacted else "")
+        rows.append(
+            (
+                time.strftime("%H:%M:%S", time.localtime(item.timestamp)),
+                item.phase,
+                item.decision,
+                item.method or "?",
+                destination,
+                item.sanitized_path or "",
+                detail,
+                item.rule_id or "",
+            )
+        )
+    widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
+    return "\n".join(
+        "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows
+    )
+
+
+async def network_allow(sandbox, args, *, cwd, resolve_policy) -> str:
+    """Add one public HTTP(S) rule to the running workspace, bounded by ancestors."""
+    from koder_agent.harness.sandbox.network_allowance import (
+        allowance_plan,
+        parse_allow_args,
+        persist_allowance,
+    )
+
+    control = getattr(sandbox, "control", None)
+    if control is None:
+        return "No active version 1 workspace control."
+    try:
+        request = parse_allow_args(args)
+        plan, rule = allowance_plan(control, request)
+        saved = (
+            persist_allowance(cwd, request, rule, resolve=resolve_policy)
+            if request.save_project
+            else None
+        )
+        await control.apply_network_allowance(plan)
+    except (ValueError, PermissionError) as error:
+        return f"Network allowance refused: {error}"
+    methods = ",".join(rule.methods or ())
+    paths = ", ".join(rule.path_prefixes) if rule.path_prefixes else "any path"
+    return (
+        f"Allowed {methods} {request.origin} ({paths}) for {request.phase} as {rule.id}. "
+        "Existing proxied connections were closed. "
+        + (f"Saved to {saved}." if saved else "Session only; use --save-project to persist.")
+    )
+
+
+async def inspector_command(sandbox, args) -> str:
+    """Start or stop the opt-in loopback page over this workspace's decisions."""
+    from koder_agent.harness.sandbox.egress_inspector import EgressInspectorServer
+
+    control = getattr(sandbox, "control", None)
+    if control is None or not hasattr(sandbox, "inspector"):
+        return "No active version 1 workspace control."
+    action = args[0] if args else "status"
+    if action == "start":
+        if sandbox.inspector is None:
+            sandbox.inspector = EgressInspectorServer(control.egress_events)
+        url = await sandbox.inspector.start()
+        return f"Sandbox inspector (read-only, loopback only): {url}"
+    if action == "stop":
+        if sandbox.inspector is not None:
+            await sandbox.inspector.aclose()
+            sandbox.inspector = None
+        return "Sandbox inspector stopped."
+    if action == "status":
+        inspector = sandbox.inspector
+        return f"Sandbox inspector: {inspector.url}" if inspector else "Sandbox inspector is off."
+    return "Usage: /sandbox inspector [start|stop|status]"
+
+
 def network_summary(sandbox=None, *, policy=None) -> str:
     policy = sandbox.policy if sandbox is not None else policy
     config = getattr(policy, "enhancement", None)
@@ -880,12 +986,24 @@ def network_summary(sandbox=None, *, policy=None) -> str:
         "sandbox_version: 1",
         f"backend: {policy.backend}",
         f"phase: {control.phase if control is not None else 'not-started'}",
-        f"transport: {plan.network_path if plan else config.network.transport + ' (not yet verified)'}",
+        "transport: "
+        + (
+            plan.network_path
+            + (
+                (" (stdio-relay)" if getattr(sandbox, "_relay", None) else " (direct-tls)")
+                if plan.network_path == "ForcedProxy" and getattr(sandbox, "proxy", None)
+                else ""
+            )
+            if plan
+            else config.network.transport + " (not yet verified)"
+        ),
         f"tool_coverage: {config.network.tool_coverage}",
         f"enforcement: {config.network.enforcement}",
         f"model_admission: {str(control.model_allowed if control else False).lower()}",
     ]
-    if config.network.transport == "proxy" or (plan and plan.network_path == "ForcedProxy"):
+    if config.network.transport in {"proxy", "proxy_relay"} or (
+        plan and plan.network_path == "ForcedProxy"
+    ):
         proxy_active = (
             control is not None
             and str(control.phase) in {"SETUP", "RUN"}

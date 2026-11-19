@@ -13555,6 +13555,172 @@
         }
       ]
     },
+    "sandbox-network-observability": {
+      "validation_level": "acceptance",
+      "cli_args": [
+        "--session",
+        "sandbox-network-observability"
+      ],
+      "purpose": "Deny a real proxied request by path inside an authenticated CONNECT, list the sanitized decision with its precise reason, add a session-only allowance without restarting compute, and open and close the loopback inspector.",
+      "acceptance_criteria": [
+        "the gate denies the request inside the tunnel and the provider reports the non-200 result",
+        "/sandbox network events --denied shows destination, path and path_not_allowed",
+        "/sandbox network allow adds a session-only rule and keeps the workspace in RUN",
+        "the inspector starts only on request on a loopback URL and stops on request",
+        "the allowance is not written to project settings and close releases the workspace"
+      ],
+      "acceptance_artifacts": [
+        "correlated HTTP/2 result",
+        "network events, allowance and inspector captures",
+        "unchanged settings and owned resource cleanup"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-observability-fixture"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "http2 auxiliary request",
+        "log_file": "$HOME/observability-provider.log",
+        "ready_file": "$HOME/observability-provider.ready",
+        "scenario": "sandbox_http2_tool",
+        "stream_delay": 0.01,
+        "stream_lines": 1
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/.koder/settings.local.json",
+          "content": "{\"sandbox\": {\"enabled\": true, \"version\": 1, \"backend\": \"docker\", \"executionMode\": \"workspace\", \"network\": {\"mode\": \"restricted\", \"transport\": \"proxy\", \"tlsInspection\": \"all\", \"allowedHosts\": [\"localhost\"], \"rules\": [{\"id\": \"fixture\", \"host\": \"localhost\", \"port\": 1, \"allowedNetworks\": [\"127.0.0.1/32\", \"::1/128\"], \"requestTimeoutSeconds\": 10, \"methods\": [\"GET\"], \"pathPrefixes\": [\"/other\"], \"queryKeys\": []}]}, \"memory\": false, \"skills\": {\"inherit\": false}, \"limits\": {\"workspaceTtlSeconds\": 1800}, \"clientOptions\": {\"image\": \"koder-sandbox-control:git-acceptance-20261103\"}}}\n"
+        },
+        {
+          "path": "$REPO/http2_client.py",
+          "content": "import json\nimport os\nimport subprocess\nimport sys\n\nresult = subprocess.run(\n    [\"curl\", \"--http2\", \"--silent\", \"--show-error\", \"--max-time\", \"10\",\n     \"--cacert\", os.environ[\"SSL_CERT_FILE\"], \"--noproxy\", \"\", \"--write-out\",\n     \"\\n%{http_code}\\n%{http_version}\", \"https://localhost:1/allowed\"],\n    text=True, capture_output=True, timeout=15,\n)\nbody, status, version = result.stdout.rsplit(\"\\n\", 2)\nprint(json.dumps({\"status\": int(status), \"body\": body, \"version\": version}))\nif result.returncode:\n    sys.stderr.write(result.stderr)\nraise SystemExit(result.returncode)\n"
+        }
+      ],
+      "turns": [
+        {
+          "send": "Run the configured HTTP/2 client. KODER_HTTP2_REQUEST",
+          "expect_all": [
+            "initialize persistent sandbox",
+            "sandbox degradation approval required"
+          ],
+          "timeout": 45,
+          "capture": "visible"
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "python3 http2_client.py",
+            "Allow this command?"
+          ],
+          "timeout": 45,
+          "capture": "visible"
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "Request failed",
+            "network client fixture failed"
+          ],
+          "timeout": 45,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox network events --denied",
+          "expect_all": [
+            "DECISION",
+            "denied",
+            "https://localhost:1",
+            "/allowed",
+            "path_not_allowed"
+          ],
+          "timeout": 30,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox network allow https://pypi.org --methods GET",
+          "expect_all": [
+            "Allowed GET https://pypi.org:443",
+            "Session only"
+          ],
+          "timeout": 30,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox network",
+          "expect_all": [
+            "phase: RUN",
+            "model_admission: true",
+            "transport: ForcedProxy"
+          ],
+          "timeout": 30,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox inspector start",
+          "expect_all": [
+            "Sandbox inspector (read-only, loopback only): http://127.0.0.1:"
+          ],
+          "timeout": 30,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox inspector stop",
+          "expect_all": [
+            "Sandbox inspector stopped."
+          ],
+          "timeout": 30,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox close",
+          "expect_all": [
+            "Sandbox closed; recovery state:"
+          ],
+          "timeout": 40,
+          "capture": "visible"
+        },
+        {
+          "send": "/exit",
+          "expect_session_dead": true,
+          "timeout": 30
+        }
+      ],
+      "post_assertions": [
+        {
+          "file_contains": [
+            "$HOME/observability-provider.log",
+            [
+              "call_http2_request",
+              "python3 http2_client.py"
+            ]
+          ]
+        },
+        {
+          "file_not_contains": [
+            "$REPO/.koder/settings.local.json",
+            [
+              "pypi.org",
+              "live-"
+            ]
+          ]
+        },
+        {
+          "file_glob_contains": [
+            "$HOME/.koder/sandboxes/*/state.json",
+            [
+              "\"status\": \"closed\""
+            ]
+          ]
+        }
+      ]
+    },
     "sandbox-selective": {
       "validation_level": "acceptance",
       "cli_args": [

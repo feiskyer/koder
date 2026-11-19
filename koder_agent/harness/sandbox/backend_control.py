@@ -101,6 +101,24 @@ class ProxyBackendControl(Protocol):
 
 
 @runtime_checkable
+class RelayProxyBackend(Protocol):
+    """A guest without external interfaces reaching the host proxy over stdio.
+
+    ``select_proxy_relay`` decides the route before creation; a relayed route
+    uses a guest-loopback listener and a host loopback proxy, never a network.
+    """
+
+    proxy_relay: bool
+
+    async def select_proxy_relay(self, client: BaseSandboxClient, options: Any) -> bool: ...
+
+
+RELAY_BACKENDS = frozenset({"docker", "apple-container", "quicksand"})
+# Backends whose forced-proxy SETUP route is verified end to end, so Git can fetch.
+GIT_BACKENDS = RELAY_BACKENDS
+
+
+@runtime_checkable
 class LoopbackPairBackend(Protocol):
     requires_loopback_pair: bool
 
@@ -198,6 +216,14 @@ def _backend_control_type(backend: str) -> type[BackendControl] | None:
         from .e2b_control import E2BBackendControl
 
         return E2BBackendControl
+    if backend == "apple-container":
+        from .apple_container_control import AppleContainerBackendControl
+
+        return AppleContainerBackendControl
+    if backend == "quicksand":
+        from .quicksand_control import QuicksandBackendControl
+
+        return QuicksandBackendControl
     if backend == "vercel":
         from .vercel_control import VercelBackendControl
 
@@ -261,13 +287,16 @@ def prepare_backend_plan(
     git_sources = tuple(declared_git_sources(policy.raw))
     for source in git_sources:
         git_url(source)
-    if git_sources and backend != "docker":
+    if git_sources and backend not in GIT_BACKENDS:
         raise BackendControlError(
-            "Git sources require Docker ForcedProxy SETUP; online Git is unsupported on " + backend
+            "Git sources require a verified ForcedProxy SETUP (docker, apple-container or "
+            "quicksand); online Git is unsupported on " + backend
         )
-    if git_sources and config.network.transport not in {"auto", "proxy"}:
+    if config.network.transport == "proxy_relay" and backend not in RELAY_BACKENDS:
+        raise BackendControlError(f"{backend} has no verified stdio proxy relay")
+    if git_sources and config.network.transport not in {"auto", "proxy", "proxy_relay"}:
         raise BackendControlError(
-            "Git sources require Docker ForcedProxy SETUP; HostToolsOnly cannot fetch Git"
+            "Git sources require ForcedProxy SETUP; HostToolsOnly cannot fetch Git"
         )
     if git_sources and config.network.setup.mode == "disabled":
         raise BackendControlError("Git sources require an enabled SETUP network policy")
@@ -279,6 +308,14 @@ def prepare_backend_plan(
         return prepare_unix_local_plan(policy, config, prepared_plan)
     if backend == "e2b":
         return _prepare_e2b(policy, config, prepared_plan)
+    if backend == "apple-container":
+        from .apple_container_control import prepare_apple_container_plan
+
+        return prepare_apple_container_plan(policy, config, prepared_plan)
+    if backend == "quicksand":
+        from .quicksand_control import prepare_quicksand_plan
+
+        return prepare_quicksand_plan(policy, config, prepared_plan)
     if backend == "vercel":
         from .vercel_control import prepare_vercel_plan
 
@@ -320,7 +357,7 @@ def prepare_backend_plan(
     )
     path = (
         "ForcedProxy"
-        if config.network.transport == "proxy"
+        if config.network.transport in {"proxy", "proxy_relay"}
         or (config.network.transport == "auto" and needs_proxy)
         else "HostToolsOnly"
     )

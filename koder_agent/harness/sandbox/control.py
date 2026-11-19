@@ -195,6 +195,10 @@ class WorkspaceControl:
         self._maintenance_identity = None
         self._retained_lease_children: frozenset[WorkspaceControl] = frozenset()
         self._revokers: list[Callable[[], None]] = []
+        from .egress_inspector import EgressEventRing
+
+        # Sanitized, in-memory decisions for /sandbox network events and the inspector.
+        self.egress_events = EgressEventRing()
         self._activities: dict[str, _Activity] = {}
         self._timer: asyncio.Task | None = None
         self._changed = asyncio.Event()
@@ -1140,6 +1144,40 @@ class WorkspaceControl:
             self._audit_failed()
         await self._save()
 
+    async def apply_network_allowance(self, plan: ExecutionPlan) -> None:
+        """Adopt a plan that only adds network rules, without rebuilding compute.
+
+        The epoch bump runs every revoker, so old admissions and all proxied
+        connections end before any request is checked against the new rules.
+        """
+        if (
+            self.phase not in {Phase.SETUP, Phase.RUN}
+            or self.lock_reasons
+            or self.seal_started
+            or self._content_update_active
+            or self.deadline_reason() is not None
+            or not self.audit.available
+            or (self.maintenance is not None and self.maintenance.stage != "complete")
+        ):
+            raise ControlDeniedError("network allowances need an unlocked, running workspace")
+        old = self.plan
+        if (
+            plan.backend != old.backend
+            or plan.network_path != old.network_path
+            or plan.config.credentials != old.config.credentials
+            or replace(plan.config, network=old.config.network) != old.config
+        ):
+            raise ControlDeniedError("a network allowance may change only network rules")
+        phase = self.phase
+        self.plan = plan
+        self._invalidate(phase)
+        epoch = self.epoch
+        await self._save()
+        self._require_phase(phase, epoch)
+        if phase == Phase.RUN:
+            self._run_committed = True
+        await self._record("network_policy_live_update", "success", reason="allowance")
+
     async def clear_lock(self, reason: str) -> None:
         if (
             self.phase != Phase.LOCKED
@@ -1620,8 +1658,9 @@ class WorkspaceControl:
 class SandboxControlRuntime:
     """Process assembly and ownership registry, with no second authorization model."""
 
-    def __init__(self, *, audit_path: Path | None = None, vault=None):
+    def __init__(self, *, audit_path: Path | None = None, vault=None, upstream_ca_bundle=None):
         self.runtime_id = uuid.uuid4().hex
+        self._upstream_ca_bundle = upstream_ca_bundle
         self.workspaces: dict[WorkspaceIdentity, WorkspaceControl] = {}
         self.pending_cleanup: dict[WorkspaceIdentity, WorkspaceControl] = {}
         self.closed: dict[WorkspaceIdentity, ClosedWorkspace] = {}
@@ -1651,7 +1690,7 @@ class SandboxControlRuntime:
         if self._egress is None:
             from .egress import EgressGate
 
-            self._egress = EgressGate(self.vault)
+            self._egress = EgressGate(self.vault, upstream_ca_bundle=self._upstream_ca_bundle)
         return self._egress
 
     def audit_for(self, config) -> EventLog:
@@ -1720,6 +1759,30 @@ class SandboxControlRuntime:
         if control.parent is not None:
             control.parent.children.discard(control)
             self._retire(control.parent)
+
+    async def relay_proxy(self):
+        """A plain host-loopback forward proxy, reached only through stdio relays.
+
+        Relayed bytes never cross a network, so the listener needs no outer TLS;
+        every request still authenticates with its phase's proxy credentials.
+        """
+        from .proxy import ProxyServer
+
+        if self._close_task is not None:
+            raise ControlDeniedError("sandbox runtime is closing")
+        proxy = self._proxies.get(("relay",))
+        if proxy is None:
+            proxy = self._proxies[("relay",)] = ProxyServer(self.egress)
+        try:
+            await proxy.start()
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            await proxy.aclose()
+            if self._proxies.get(("relay",)) is proxy:
+                self._proxies.pop(("relay",))
+            raise
+        return proxy
 
     async def proxy_for(
         self, advertised_host: str, *, bind_host: str = "127.0.0.1", dual_loopback: bool = False

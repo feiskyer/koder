@@ -26,6 +26,7 @@ SUBCOMMANDS = {
     "review",
     "completion",
     "upgrade",
+    "sandbox",
 }
 
 

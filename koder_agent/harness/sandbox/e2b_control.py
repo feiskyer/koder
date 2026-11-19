@@ -32,6 +32,7 @@ from .backend_control import (
     BackendExecutionIdentity,
     validate_bounded_read_limits,
 )
+from .command_environment import forced_proxy_trust_environment
 from .control import Phase, StopResult
 from .e2b_compat import account_aware_client
 from .enforcement import PolicyEnforcement
@@ -477,19 +478,7 @@ class E2BBackendControl:
     def client_environment(self):
         if not self.forced_proxy:
             return {}
-        return {
-            "CURL_HOME": self.proxy_curl_home,
-            **{
-                name: self.proxy_ca_path
-                for name in (
-                    "SSL_CERT_FILE",
-                    "REQUESTS_CA_BUNDLE",
-                    "CURL_CA_BUNDLE",
-                    "PIP_CERT",
-                    "NODE_EXTRA_CA_CERTS",
-                )
-            },
-        }
+        return forced_proxy_trust_environment(self.proxy_ca_path, curl_home=self.proxy_curl_home)
 
     async def proxy_host(self, client=None):
         route = self.plan.config.network.proxy_route

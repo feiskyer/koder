@@ -11,6 +11,8 @@ def test_backend_registry_covers_user_facing_backends():
         "vercel",
         "blaxel",
         "daytona",
+        "apple-container",
+        "quicksand",
     )
 
 

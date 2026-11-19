@@ -44,6 +44,7 @@ from .backend_control import (
     BackendExecutionIdentity,
     validate_bounded_read_limits,
 )
+from .command_environment import forced_proxy_trust_environment
 from .control import ExecutionPlan, Phase, StopResult
 from .enforcement import PolicyEnforcement, sandbox_policy_digest
 from .unix_compat import snapshot_mode_client
@@ -715,14 +716,7 @@ class UnixLocalBackendControl:
 
     @property
     def client_environment(self):
-        return (
-            {}
-            if self._ca is None
-            else {
-                name: str(self._ca)
-                for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS")
-            }
-        )
+        return {} if self._ca is None else forced_proxy_trust_environment(str(self._ca))
 
     def check_required_capabilities(self, *, workspace_stdio=False):
         _native_api().check_native_runtime()

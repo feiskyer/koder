@@ -1,0 +1,512 @@
+"""Version 1 controls for Quicksand QEMU workspaces.
+
+VMs boot with ``NetworkMode.NONE`` and need hardware acceleration unless
+software emulation is explicitly allowed. A forced proxy uses only the stdio
+relay. Workspace stdio runs behind a guest framer that base64-encodes each
+output chunk, because Quicksand delivers command output as text.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import uuid
+from contextlib import suppress
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
+
+from .backend_control import BackendControlError, BackendExecutionIdentity
+from .command_environment import forced_proxy_trust_environment
+from .control import ExecutionPlan, StopResult
+from .enforcement import PolicyEnforcement, sandbox_policy_digest
+
+# Runs in compute: own a new session, report its PID, frame output as lines.
+_FRAMER = (
+    "import base64,os,subprocess,sys,threading\n"
+    "try:os.setsid()\n"
+    "except OSError:pass\n"
+    "print('P%d'%os.getpgrp(),flush=True)\n"
+    "p=subprocess.Popen(sys.argv[1:],stdout=subprocess.PIPE,stderr=subprocess.PIPE)\n"
+    "lock=threading.Lock()\n"
+    "def pump(stream,tag):\n"
+    " while True:\n"
+    "  chunk=os.read(stream.fileno(),49152)\n"
+    "  if not chunk:break\n"
+    "  with lock:sys.stdout.write(tag+base64.b64encode(chunk).decode()+'\\n');sys.stdout.flush()\n"
+    "threads=[threading.Thread(target=pump,args=(p.stdout,'O')),threading.Thread(target=pump,args=(p.stderr,'E'))]\n"
+    "[t.start() for t in threads];[t.join() for t in threads]\n"
+    "print('X%d'%p.wait(),flush=True)\n"
+)
+
+
+def prepare_quicksand_plan(policy, config, prepared_plan):
+    network = config.network
+    if network.transport == "native" or network.proxy_route is not None:
+        raise BackendControlError("Quicksand VMs have no network; use the stdio-relayed proxy")
+    limits = config.limits
+    if limits.require_native_expiry:
+        raise BackendControlError("Quicksand has no native expiry independent of Koder")
+    if any(
+        value is not None
+        for value in (limits.resources.cpu, limits.resources.memory_mib, limits.resources.pids)
+    ):
+        raise BackendControlError(
+            "Quicksand sizes its VM with clientOptions.cpus/memoryMib; "
+            "limits.resources quotas are unsupported"
+        )
+    if policy.raw.get("exposedPorts"):
+        raise BackendControlError("Quicksand workspaces cannot publish ports")
+    steps = (
+        *config.bootstrap,
+        *(step for package in config.capabilities for step in package.setup),
+    )
+    from .git_materialization import declared_git_sources
+
+    needs_proxy = (
+        bool(tuple(declared_git_sources(policy.raw)))
+        or any(step.kind == "command" and step.network == "proxy" for step in steps)
+        or any(binding.kind == "sandbox_env" for binding in config.credentials)
+    )
+    path = (
+        "ForcedProxy"
+        if network.transport in {"proxy", "proxy_relay"}
+        or (network.transport == "auto" and needs_proxy)
+        else "HostToolsOnly"
+    )
+    if prepared_plan is not None:
+        path = prepared_plan.network_path
+    if path == "HostToolsOnly" and needs_proxy:
+        raise BackendControlError("HostToolsOnly cannot run a bootstrap command requiring proxy")
+    plan = (
+        replace(prepared_plan, config=config, network_path=path)
+        if prepared_plan is not None
+        else ExecutionPlan("quicksand", sandbox_policy_digest(policy), config, path)
+    )
+    return plan, QuicksandBackendControl(plan)
+
+
+class QuicksandStdioProcess:
+    """One guest command with separate byte streams, real stdin EOF and PGID kill."""
+
+    def __init__(self, vm, *, cwd, user=None, env=None):
+        self.vm, self.cwd, self.user, self.env = vm, cwd, user, dict(env or {})
+        self._input: asyncio.Queue = asyncio.Queue(64)
+        self._output: asyncio.Queue = asyncio.Queue(64)
+        self._text, self.pid, self.exit_code = "", None, None
+        self._task: asyncio.Task | None = None
+        self._done = asyncio.Event()
+        self._revoked = asyncio.Event()
+        self._reclaim: asyncio.Task | None = None
+
+    async def _stdin(self):
+        while (chunk := await self._input.get()) is not None:
+            yield chunk
+
+    def _on_stdout(self, text: str) -> None:
+        self._text += text
+        while "\n" in self._text:
+            line, self._text = self._text.split("\n", 1)
+            if line[:1] in {"O", "E"}:
+                channel = "stdout" if line[0] == "O" else "stderr"
+                self._output.put_nowait((channel, base64.b64decode(line[1:])))
+            elif line[:1] == "P" and line[1:].isdigit():
+                self.pid = int(line[1:])
+            elif line[:1] == "X":
+                with suppress(ValueError):
+                    self.exit_code = int(line[1:])
+
+    def _on_stderr(self, text: str) -> None:
+        # Only the framer itself writes here (e.g. a missing python3); keep it visible.
+        with suppress(asyncio.QueueFull):
+            self._output.put_nowait(("stderr", text.encode()))
+
+    async def start(self, argv) -> None:
+        import shlex
+
+        exports = "".join(
+            f"export {key}={shlex.quote(value)}; " for key, value in sorted(self.env.items())
+        )
+        command = exports + shlex.join(["exec", "python3", "-I", "-c", _FRAMER, *argv])
+
+        async def run():
+            try:
+                result = await self.vm.execute(
+                    command,
+                    timeout=7 * 24 * 3600,
+                    cwd=self.cwd,
+                    user=self.user,
+                    stdin=self._stdin(),
+                    on_stdout=self._on_stdout,
+                    on_stderr=self._on_stderr,
+                )
+                if self.exit_code is None:
+                    self.exit_code = result.exit_code
+            finally:
+                self._done.set()
+                with suppress(asyncio.QueueFull):
+                    self._output.put_nowait(None)
+
+        self._task = asyncio.create_task(run(), name="quicksand-stdio")
+
+    async def read(self, max_bytes):
+        while not self._revoked.is_set():
+            getter = asyncio.ensure_future(self._output.get())
+            revoked = asyncio.ensure_future(self._revoked.wait())
+            done, _ = await asyncio.wait({getter, revoked}, return_when=asyncio.FIRST_COMPLETED)
+            revoked.cancel()
+            if getter not in done:
+                getter.cancel()
+                return None
+            item = getter.result()
+            return None if item is None else (item[0], item[1][:max_bytes])
+        return None
+
+    async def write(self, value):
+        await self._input.put(bytes(value))
+
+    def close_stdin(self):
+        with suppress(asyncio.QueueFull):
+            self._input.put_nowait(None)
+
+    def revoke(self):
+        """Wake reads now, then kill the guest process group after a short grace."""
+        self._revoked.set()
+        self.close_stdin()
+        if self._reclaim is None:
+            with suppress(RuntimeError):
+                self._reclaim = asyncio.get_running_loop().create_task(self._kill_group())
+
+    async def _kill_group(self):
+        await asyncio.sleep(1.0)
+        if self.pid is not None and not self._done.is_set():
+            with suppress(Exception):
+                await self.vm.execute(f"kill -KILL -{self.pid} 2>/dev/null; true", timeout=10)
+
+    async def wait(self):
+        await self._done.wait()
+        return self.exit_code
+
+    async def aclose(self):
+        self.revoke()
+        if self._reclaim is not None:
+            with suppress(Exception):
+                await self._reclaim
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
+class QuicksandBackendControl:
+    execution_identity = BackendExecutionIdentity()
+    workload_environment: dict[str, str] = {}
+
+    def __init__(self, plan: ExecutionPlan):
+        self.plan, self.owner = plan, uuid.uuid4().hex
+        self.control = None
+        self.allocation_started = False
+        self.forced_proxy = plan.network_path == "ForcedProxy"
+        self.proxy_relay = self.forced_proxy
+        self.proxy_ca_path = "/tmp/koder-proxy-ca.pem"
+        self.proxy_curl_home = "/tmp/koder-proxy-client"
+        self._proxy_ca: bytes | None = None
+        self._sessions = []
+
+    @property
+    def client_environment(self) -> dict[str, str]:
+        if not self.forced_proxy:
+            return {}
+        return forced_proxy_trust_environment(self.proxy_ca_path, curl_home=self.proxy_curl_home)
+
+    def bind_control(self, control):
+        self.control, self.owner = control, control.identity.generation
+
+    def check_required_capabilities(self, *, workspace_stdio=False):
+        return None
+
+    async def select_proxy_relay(self, client, options) -> bool:
+        return self.proxy_relay
+
+    async def proxy_host(self, client=None) -> str:
+        return "127.0.0.1"
+
+    def configure_proxy(self, ip, port, public_ca=None) -> None:
+        if ip != "127.0.0.1" or not 0 < int(port) < 65536 or public_ca is None:
+            raise BackendControlError("Quicksand relays only to a host loopback proxy")
+        certificate = Path(public_ca).read_bytes()[:65537]
+        if len(certificate) > 65536 or b"PRIVATE KEY" in certificate:
+            raise BackendControlError("proxy CA must be a bounded public certificate")
+        self._proxy_ca = certificate
+
+    def configure(self, client, options, manifest):
+        from .quicksand_platform import check_quicksand
+
+        available, reason = check_quicksand(
+            allow_software_emulation=options.allow_software_emulation
+        )
+        if not available:
+            raise BackendControlError(f"Quicksand is unavailable: {reason}")
+        root = PurePosixPath(manifest.root)
+        if not root.is_absolute() or str(root) == "/":
+            raise BackendControlError("workspace root must be an owned absolute guest directory")
+        prepared = options.prepared_image or (
+            options.image if options.image.startswith("/") else None
+        )
+        if prepared is not None:
+            from .quicksand_images import ImagePreparationError, verify_prepared_image
+
+            try:
+                verify_prepared_image(prepared)
+            except ImagePreparationError as error:
+                raise BackendControlError(f"Quicksand prepared image refused: {error}") from None
+        self.allocation_started = True
+        return _ControlledClient(client, self), options.model_copy(update={"owner": self.owner})
+
+    async def prepare_recovery(self, record, *, data_root, allocations):
+        return None
+
+    def allocation_identity(self) -> dict[str, str]:
+        return {"owner": self.owner}
+
+    def allocation_context_hint(self) -> dict[str, str]:
+        return {}
+
+    async def allocation_context(self) -> dict[str, str]:
+        return {}
+
+    async def control_updated(self, record) -> None:
+        return None
+
+    async def start_session(self, session) -> None:
+        inner = session._inner
+        self._sessions.append(inner)
+        probe = await inner.run(["sh", "-c", "command -v python3 && command -v tar"], timeout=30)
+        if probe.exit_code != 0:
+            raise BackendControlError(
+                "the Quicksand image needs python3 and tar; use image 'ubuntu' or a prepared image"
+            )
+        if self.forced_proxy:
+            await self._install_proxy_ca(inner)
+
+    async def _install_proxy_ca(self, inner) -> None:
+        code = (
+            "import base64,os,sys\n"
+            "def put(path,data):\n"
+            " try:os.unlink(path)\n"
+            " except FileNotFoundError:pass\n"
+            " fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o444)\n"
+            " os.write(fd,data);os.close(fd)\n"
+            "put(sys.argv[1],base64.b64decode(sys.argv[2]))\n"
+            "os.makedirs(sys.argv[3],mode=0o755,exist_ok=True)\n"
+            "put(sys.argv[3]+'/.curlrc',('cacert = '+sys.argv[1]+'\\n').encode())\n"
+        )
+        result = await inner.run(
+            [
+                "python3",
+                "-I",
+                "-c",
+                code,
+                self.proxy_ca_path,
+                base64.b64encode(self._proxy_ca).decode(),
+                self.proxy_curl_home,
+            ],
+            timeout=30,
+        )
+        if result.exit_code != 0:
+            raise BackendControlError("could not install the public proxy CA")
+
+    async def verify(self, workspace) -> tuple[PolicyEnforcement, ...]:
+        from .quicksand_platform import HARDWARE_ACCELERATORS
+
+        session = await workspace.start()
+        inner = session._inner
+        if not await inner.running():
+            raise BackendControlError("Quicksand VM is not running")
+        links = await inner.run(["sh", "-c", "ls /sys/class/net"], timeout=30)
+        if links.exit_code != 0 or links.stdout.split() != [b"lo"]:
+            raise BackendControlError("Quicksand VM has a network interface besides loopback")
+        accelerator = inner.state.accelerator
+        if accelerator not in HARDWARE_ACCELERATORS and not inner.state.run_options.get(
+            "allow_software_emulation"
+        ):
+            raise BackendControlError("Quicksand VM runs without hardware acceleration")
+        return (
+            PolicyEnforcement(
+                "compute network",
+                "backend",
+                "Quicksand VM has only loopback; HTTP(S) reaches one host proxy over stdio"
+                if self.forced_proxy
+                else "Quicksand VM has only a loopback interface",
+                requested="forced-proxy" if self.forced_proxy else "deny-all",
+                effective="forced-proxy (stdio-relay)" if self.forced_proxy else "none",
+                executor="quicksand",
+                evidence=("NetworkMode.NONE", "/sys/class/net == lo"),
+            ),
+            PolicyEnforcement(
+                "process isolation",
+                "backend",
+                f"QEMU hardware VM ({accelerator})",
+                requested="vm",
+                effective=f"vm ({accelerator})",
+                executor="quicksand",
+                evidence=("quicksand accelerator readback",),
+            ),
+        )
+
+    async def seal(self, workspace):
+        """Replace the SETUP process domain: boot a save of the same disk."""
+        session = await workspace.start()
+        inner = session._inner
+        await inner.restart_process_domain()
+        if self.forced_proxy:
+            await self._install_proxy_ca(inner)
+        return await self.verify(workspace)
+
+    async def apply_limits(self, new_plan: ExecutionPlan) -> None:
+        if new_plan.config.limits.resources != self.plan.config.limits.resources:
+            raise BackendControlError("Quicksand resources change only with a new generation")
+        self.plan = new_plan
+
+    async def command_running(self, workspace, process_id) -> bool | None:
+        return None
+
+    async def prepare_stdio(self, workspace, *, cwd, user=None, env=None):
+        session = await workspace.start()
+        root = PurePosixPath(session.state.manifest.root)
+        target = PurePosixPath(cwd)
+        target = target if target.is_absolute() else root / target
+        if ".." in target.parts or not target.is_relative_to(root):
+            raise BackendControlError("workspace stdio cwd must stay inside its owned workspace")
+        return QuicksandStdioProcess(
+            session._inner.vm, cwd=str(target), user=getattr(user, "name", user), env=env
+        )
+
+    async def read_bounded(self, workspace, path, *, user, max_bytes, timeout):
+        session = await workspace.start()
+        inner = session._inner
+        target = await inner._validate_path_access(path)
+        result = await inner.run(
+            [
+                "sh",
+                "-c",
+                'test -f "$1" && head -c "$2" -- "$1"',
+                "koder-read",
+                str(target),
+                str(max_bytes),
+            ],
+            timeout=timeout,
+            user=getattr(user, "name", user),
+        )
+        if result.exit_code != 0:
+            from agents.sandbox.errors import WorkspaceReadNotFoundError
+
+            raise WorkspaceReadNotFoundError(path=target)
+        return result.stdout[:max_bytes]
+
+    async def _stop_all(self) -> StopResult:
+        for inner in self._sessions:
+            await inner.close_vm()
+        running = [inner for inner in self._sessions if await inner.running()]
+        if running:
+            return StopResult("unconfirmed", "quicksand-vm-still-running")
+        return StopResult("confirmed-deleted", "quicksand-vms-stopped")
+
+    async def closed_result(self, workspace) -> StopResult:
+        return await self._stop_all()
+
+    async def terminate(self, client, session) -> StopResult:
+        return await self._stop_all()
+
+    async def terminate_by_owner(self, owner, *, creation_settled=False, expected_context=None):
+        if not isinstance(owner, str) or len(owner) != 32 or set(owner) - set("0123456789abcdef"):
+            raise BackendControlError("Quicksand cleanup requires an exact opaque owner")
+        if owner == self.owner:
+            result = await self._stop_all()
+        else:
+            # A crashed generation: its marked QEMU processes and VM directories only.
+            result = await reclaim_owner_vms(owner)
+        if not creation_settled and result.status == "confirmed-deleted":
+            return StopResult("unconfirmed", "quicksand-owner-create-unsettled")
+        return result
+
+    async def aclose(self) -> None:
+        await self._stop_all()
+
+
+def owner_processes(owner: str, listing: str) -> list[int]:
+    """QEMU processes whose command line carries exactly this generation's marker."""
+    from .quicksand_sdk import owner_marker
+
+    marker = owner_marker(owner)
+    found = []
+    for line in listing.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        words = command.split()
+        if (
+            pid.isdigit()
+            and words
+            and Path(words[0]).name.startswith("qemu-system-")
+            and any(a == "-name" and b == marker for a, b in zip(words, words[1:]))
+        ):
+            found.append(int(pid))
+    return found
+
+
+async def reclaim_owner_vms(owner: str, *, grace: float = 20.0) -> StopResult:
+    import os
+    import shutil
+    import signal
+    import subprocess
+
+    from .quicksand_sdk import vm_directory_prefix
+
+    def listing() -> str:
+        command = [shutil.which("ps") or "/bin/ps", "-axww", "-o", "pid=,command="]
+        return subprocess.run(command, capture_output=True, text=True, timeout=10).stdout
+
+    try:
+        pids = owner_processes(owner, await asyncio.to_thread(listing))
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            for pid in pids:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, number)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + (grace if number == signal.SIGTERM else 5)
+            while pids and loop.time() < deadline:
+                await asyncio.sleep(0.2)
+                pids = owner_processes(owner, await asyncio.to_thread(listing))
+            if not pids:
+                break
+    except (OSError, subprocess.SubprocessError):
+        return StopResult("unconfirmed", "quicksand-process-list-failed")
+    if pids:
+        return StopResult("unconfirmed", "quicksand-owner-vm-still-running")
+    for directory in Path("/tmp").glob(vm_directory_prefix(owner) + "*"):
+        if directory.is_dir() and not directory.is_symlink():
+            shutil.rmtree(directory, ignore_errors=True)
+    return StopResult("confirmed-deleted", "quicksand-owner-vms-absent")
+
+
+class _ControlledClient:
+    def __init__(self, client, adapter):
+        self._client, self._adapter = client, adapter
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    async def create(self, **kwargs):
+        session = await self._client.create(**kwargs)
+        try:
+            await self._adapter.start_session(session)
+        except BaseException:
+            await self._adapter.terminate(self, session)
+            raise
+        return session
+
+    async def resume(self, state):
+        session = await self._client.resume(state)
+        try:
+            await self._adapter.start_session(session)
+        except BaseException:
+            await self._adapter.terminate(self, session)
+            raise
+        return session

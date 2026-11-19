@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import uuid
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
 from agents.sandbox.errors import (
@@ -27,6 +28,7 @@ from .backend_control import (
     BackendExecutionIdentity,
     validate_bounded_read_limits,
 )
+from .command_environment import forced_proxy_trust_environment
 from .control import ExecutionPlan, StopResult
 from .enforcement import PolicyEnforcement
 from .sessions import SandboxSessionError
@@ -388,6 +390,18 @@ class _ControlledSDKClient:
         return result
 
 
+# A non-TTY Docker exec process leads its own session. The wrapper records that
+# PID (an exclusive, unpredictable name) before exec, so revocation can signal
+# the whole group as the same user, without Python in the image.
+_STDIO_LAUNCH = 'set -C && echo "$$" > "$0" && exec "$@"'
+_STDIO_RECLAIM = (
+    'p=$(cat -- "$0" 2>/dev/null); rm -f -- "$0"; '
+    'case $p in ""|*[!0-9]*) exit 0;; esac; kill -KILL -"$p" 2>/dev/null; exit 0'
+)
+# Revocation closes input first; a process that then exits keeps its own status.
+_STDIO_RECLAIM_GRACE = 1.0
+
+
 class DockerStdioProcess:
     """Docker exec framing and HTTP-hijacked socket ownership."""
 
@@ -395,10 +409,13 @@ class DockerStdioProcess:
         self.api, self.options = api, options
         self.exec_id = None
         self.stream = None
+        self.pid_file = f"/tmp/.koder-stdio-{uuid.uuid4().hex}.pid"
+        self._reclaim: asyncio.Task | None = None
 
     async def start(self, argv):
         if self.exec_id is not None:
             raise RuntimeError("Docker stdio process cannot be restarted")
+        argv = ["/bin/sh", "-c", _STDIO_LAUNCH, self.pid_file, *argv]
 
         def start():
             self.exec_id = self.api.exec_create(cmd=argv, **self.options)["Id"]
@@ -425,7 +442,31 @@ class DockerStdioProcess:
         self._shutdown(socket.SHUT_WR)
 
     def revoke(self):
+        """Wake pending I/O now, then kill the command's process group."""
         self._shutdown(socket.SHUT_RDWR)
+        if self.exec_id is not None and self._reclaim is None:
+            with suppress(RuntimeError):
+                self._reclaim = asyncio.get_running_loop().create_task(
+                    self._reclaim_group(), name="docker-stdio-reclaim"
+                )
+
+    async def _reclaim_group(self):
+        await asyncio.sleep(_STDIO_RECLAIM_GRACE)
+        await run_sync_owned(self._kill_group)
+
+    def _kill_group(self):
+        exec_id = self.api.exec_create(
+            container=self.options["container"],
+            cmd=["/bin/sh", "-c", _STDIO_RECLAIM, self.pid_file],
+            user=self.options["user"],
+            environment={},
+            privileged=False,
+            tty=False,
+            stdin=False,
+            stdout=False,
+            stderr=False,
+        )["Id"]
+        self.api.exec_start(exec_id)
 
     async def _read_exact(self, size):
         data = bytearray()
@@ -482,6 +523,9 @@ class DockerStdioProcess:
 
     async def aclose(self):
         self.revoke()
+        if self._reclaim is not None:
+            with suppress(Exception):
+                await await_owned_task(self._reclaim)
         if self.stream is not None:
             # Close the HTTP response owner first; its later finalizer must not
             # flush an already-closed SocketIO wrapper.
@@ -513,6 +557,8 @@ class DockerBackendControl:
         self.control = None
         self.docker_client = None
         self.forced_proxy = plan.network_path == "ForcedProxy"
+        # Chosen before creation: a direct TLS route, or a stdio relay with no network.
+        self.proxy_relay = False
         self.proxy_endpoint: tuple[str, int] | None = None
         self.proxy_ca_path = "/tmp/koder-proxy-ca.pem"
         self.proxy_curl_home = "/tmp/koder-proxy-client"
@@ -533,6 +579,30 @@ class DockerBackendControl:
         self._required_users = ()
         self._required_groups = ()
         self.resource_options = _resource_options(plan.config.limits.resources)
+
+    async def select_proxy_relay(self, client, options) -> bool:
+        """Relay unless an explicit route or OrbStack's control-image route applies."""
+        network = self.plan.config.network
+        if network.transport == "proxy_relay":
+            self.proxy_relay = True
+        elif network.proxy_route is not None or network.gateway_rules:
+            self.proxy_relay = False
+        else:
+            import docker
+
+            def direct_route_available():
+                api = client.docker_client
+                info = api.info()
+                if info.get("OperatingSystem") != "OrbStack" or info.get("OSType") != "linux":
+                    return False
+                try:
+                    labels = api.images.get(options.image).attrs.get("Config", {}).get("Labels")
+                except docker.errors.ImageNotFound:
+                    return False
+                return (labels or {}).get(_IMAGE_LABEL) == "1"
+
+            self.proxy_relay = not await run_sync_owned(direct_route_available)
+        return self.proxy_relay
 
     async def proxy_host(self, client=None) -> str:
         """Select an explicit route or the measured OrbStack loopback route."""
@@ -648,7 +718,7 @@ class DockerBackendControl:
         client = _AsyncDockerClient(client, _DockerFacade(workload_client, self), self)
         options = options.model_copy(
             update={
-                "network_mode": None if self.forced_proxy else "none",
+                "network_mode": None if self.forced_proxy and not self.proxy_relay else "none",
                 "labels": {**options.labels, _OWNER_LABEL: self.owner},
             }
         )
@@ -662,7 +732,11 @@ class DockerBackendControl:
                 raise BackendControlError(
                     "v1 Docker requires only Koder-owned volumes; image-declared volumes are unsupported"
                 )
-            if self.forced_proxy and (config.get("Labels") or {}).get(_IMAGE_LABEL) != "1":
+            if (
+                self.forced_proxy
+                and not self.proxy_relay
+                and (config.get("Labels") or {}).get(_IMAGE_LABEL) != "1"
+            ):
                 raise BackendControlError(
                     "ForcedProxy requires the trusted Koder control image; build scripts/sandbox-control-image/Dockerfile and select it in clientOptions.image; dependencies must install inside workspace/venv, not the read-only system image"
                 )
@@ -773,19 +847,7 @@ class DockerBackendControl:
     def client_environment(self) -> dict[str, str]:
         if not self.forced_proxy:
             return {}
-        return {
-            "CURL_HOME": self.proxy_curl_home,
-            **{
-                name: self.proxy_ca_path
-                for name in (
-                    "SSL_CERT_FILE",
-                    "REQUESTS_CA_BUNDLE",
-                    "CURL_CA_BUNDLE",
-                    "PIP_CERT",
-                    "NODE_EXTRA_CA_CERTS",
-                )
-            },
-        }
+        return forced_proxy_trust_environment(self.proxy_ca_path, curl_home=self.proxy_curl_home)
 
     def constrain_create(self, kwargs):
         import docker
@@ -940,14 +1002,27 @@ class DockerBackendControl:
         self.docker_client.networks.get("bridge").connect(container)
         container.reload()
 
-    def _probe_proxy(self, container):
-        assert self.proxy_endpoint is not None and self._proxy_ca is not None
+    def _connect_proxy(self, container):
+        """Prepare the trusted route for a freshly started process domain."""
+        if not self.forced_proxy:
+            return
+        if self.proxy_relay:
+            # No interface is attached; only the public CA must exist in compute.
+            self._install_proxy_ca(container, python="python3")
+            self._transport_verified = True
+            return
+        self._install_firewall(container)
+        self._attach_proxy_network(container)
+        self._probe_proxy(container)
+
+    def _install_proxy_ca(self, container, *, python="/usr/local/bin/python"):
+        assert self._proxy_ca is not None
         # Docker's archive API rejects writes into a read-only root even for
         # tmpfs paths. This bounded public certificate is safe as an argument;
         # the private CA key and proxy credential are never sent here.
         copy = container.exec_run(
             [
-                "/usr/local/bin/python",
+                python,
                 "-I",
                 "-c",
                 "import base64,os,sys; "
@@ -967,6 +1042,10 @@ class DockerBackendControl:
         )
         if copy.exit_code != 0:
             raise BackendControlError("could not materialize the public proxy CA")
+
+    def _probe_proxy(self, container):
+        assert self.proxy_endpoint is not None
+        self._install_proxy_ca(container)
         ip, port = self.proxy_endpoint
         result = container.exec_run(
             [
@@ -1018,10 +1097,7 @@ class DockerBackendControl:
                 container.reload()
             self._verify_control_layout(container)
             self._prepare_accounts_and_volumes(container)
-            if self.forced_proxy:
-                self._install_firewall(container)
-                self._attach_proxy_network(container)
-                self._probe_proxy(container)
+            self._connect_proxy(container)
 
         await run_sync_owned(configure_network)
 
@@ -1060,7 +1136,7 @@ class DockerBackendControl:
                 container_id, allow_missing=True, expected_owner=previous_owner
             )
             if container is not None:
-                if self.forced_proxy:
+                if self.forced_proxy and not self.proxy_relay:
                     self._detach_proxy_network(container)
                 container.remove(force=True, v=True)
             for prefix in ("koder-workspace", "koder-runtime"):
@@ -1272,7 +1348,7 @@ class DockerBackendControl:
             )
         networks = set(container.attrs.get("NetworkSettings", {}).get("Networks", {}))
         self._verify_control_layout(container)
-        if self.forced_proxy:
+        if self.forced_proxy and not self.proxy_relay:
             if networks != {"bridge"}:
                 raise BackendControlError("Docker proxy network attachment was not confirmed")
             self._verify_firewall(container)
@@ -1288,17 +1364,31 @@ class DockerBackendControl:
             "MemorySwap": self.resource_options.get("memswap_limit"),
             "PidsLimit": self.resource_options.get("pids_limit"),
         }
+        relay = self.forced_proxy and self.proxy_relay
         result = [
             PolicyEnforcement(
                 "compute network",
                 "backend",
-                "Docker permits only its TLS proxy endpoint and local TCP"
+                "Docker has no external interface; HTTP(S) reaches one host proxy over stdio"
+                if relay
+                else "Docker permits only its TLS proxy endpoint and local TCP"
                 if self.forced_proxy
                 else "Docker network namespace has no external interface",
                 requested="forced-proxy" if self.forced_proxy else "deny-all",
-                effective="forced-proxy" if self.forced_proxy else "none",
+                effective="forced-proxy (stdio-relay)"
+                if relay
+                else "forced-proxy (direct-tls)"
+                if self.forced_proxy
+                else "none",
                 executor="docker-daemon",
                 evidence=(
+                    "HostConfig.NetworkMode=none",
+                    "NetworkSettings has no external network",
+                    "relay OPEN frames carry no destination",
+                    "pinned guest relay source",
+                )
+                if relay
+                else (
                     "iptables/ip6tables exact rules",
                     "read-only control image",
                     "owned workspace volume",
@@ -1534,7 +1624,7 @@ class DockerBackendControl:
 
         def restart_process_domain():
             container = self._container(session.state.container_id)
-            if self.forced_proxy:
+            if self.forced_proxy and not self.proxy_relay:
                 self._detach_proxy_network(container)
             if container.attrs.get("State", {}).get("Running"):
                 container.kill()
@@ -1544,10 +1634,7 @@ class DockerBackendControl:
                 raise BackendControlError("Docker setup process domain did not stop")
             container.start()
             container.reload()
-            if self.forced_proxy:
-                self._install_firewall(container)
-                self._attach_proxy_network(container)
-                self._probe_proxy(container)
+            self._connect_proxy(container)
             return self._verify(session.state.container_id)
 
         result = await run_sync_owned(restart_process_domain)

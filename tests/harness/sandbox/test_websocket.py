@@ -67,6 +67,7 @@ async def bridge(
     aiohttp_tls=None,
     check_pause=0,
     reply_close=True,
+    redactor=None,
 ):
     state = SimpleNamespace(
         seen=[], pongs=[], results=[], tasks=set(), done=asyncio.Event(), writes=0
@@ -76,6 +77,9 @@ async def bridge(
         try:
             async for value in connection:
                 state.seen.append(value)
+                if isinstance(value, str) and value.startswith("close:"):
+                    await connection.close(1000, value.removeprefix("close:"))
+                    return
                 await connection.send(value)
         except ConnectionClosed:
             pass
@@ -115,6 +119,7 @@ async def bridge(
                     tuple((k.decode(), v.decode()) for k, v in request.headers),
                 )
                 state.relay = relay
+                relay.redactor = redactor
                 relay.prepare_request((("x-prepared", "yes"),))
                 upstream_reader, upstream_writer = await asyncio.open_connection(
                     "127.0.0.1",

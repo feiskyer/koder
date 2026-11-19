@@ -211,8 +211,31 @@ Revocation cannot recall bytes already sent or undo completed remote operations,
 and interrupted requests are not automatically replayed.
 
 Use `/sandbox network` to inspect the current phase, requested policy, verified
-backend controls and lock reasons. `/sandbox audit` shows this workspace's
-metadata-only audit events. `/sandbox lock` revokes workspace network admission;
+backend controls and lock reasons. `/sandbox network events [--denied]
+[--limit N]` lists the workspace's recent egress decisions (at most 500, kept in
+memory only): phase, decision, method, destination, path, status or a precise
+denial reason such as `host_not_allowed`, `method_not_allowed`,
+`path_not_allowed` or `upstream_tls_failed`, duration, and whether a credential
+was injected or its echo masked. Hosts and paths are normalized and bounded;
+query values, fragments, headers, bodies, secrets and placeholders are never
+kept. `/sandbox network allow <https://host[:port]> [--methods GET,HEAD]
+[--path-prefix /path] [--phase run|setup] [--save-project]` adds one public
+HTTP(S) rule to the running workspace without restarting compute. It is narrowed
+by every ancestor agent's authority and refused unless the rule survives intact;
+explicitly denied hosts, credentials in the origin and any credential binding
+change are refused. Adoption advances the workspace epoch, so existing proxied
+connections close before new requests use the rule. The rule lasts for the
+session unless `--save-project` writes it to `.koder/settings.local.json`; the
+save is re-resolved and undone if it would change any other effective network
+policy. `/sandbox inspector start` opens a read-only page of the same decisions
+on a random `127.0.0.1` port; nothing listens until it is started, and
+`/sandbox inspector stop` or closing the workspace ends it. Requests need a
+loopback `Host` with that exact port; API calls also need the page's per-instance
+256-bit token in `X-Koder-Inspector-Token`, and a cross-origin `Origin` or
+non-same-origin `Sec-Fetch-Site` is refused. Responses carry a restrictive
+Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and `no-store`; the
+page loads no external resources and exposes no secret.
+`/sandbox audit` shows this workspace's metadata-only audit events. `/sandbox lock` revokes workspace network admission;
 `/sandbox stop` stops the current workspace, and `/sandbox stop --all-owned`
 targets this process's registered workspaces. Stop results distinguish confirmed
 deletion from an unconfirmed outcome. `/sandbox changes [paths]` compares file
@@ -379,10 +402,48 @@ double encoding and traversal remain invalid. Use a separate prefix rule for
 the package tarball directory. The path sent upstream and its audit digest retain
 the declared encoding.
 
-Forced-proxy workspaces expose `NODE_EXTRA_CA_CERTS` alongside the existing CA
-variables. Node reads it at process startup. An explicit client `ca` setting can
-replace Node's default/extra trust and must be configured consistently by that
-client; Koder does not disable certificate verification.
+Every forced-proxy backend receives one managed client environment:
+`HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (with lower-case forms), an empty
+`NO_PROXY`/`no_proxy`, `NODE_USE_ENV_PROXY=1`, and the runtime CA in
+`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `PIP_CERT` and
+`NODE_EXTRA_CA_CERTS` (plus `CURL_HOME` where the backend installs a curl
+configuration). Node 24.0+ and 22.21+ `fetch()` ignore the proxy variables
+unless `NODE_USE_ENV_PROXY=1` is present. Node reads these values at process startup.
+An explicit client `ca` setting can replace Node's default/extra trust and must
+be configured consistently by that client; Koder does not disable certificate
+verification. Credential bindings cannot target any of these names.
+
+When a request actually receives an injected secret (a `sandbox_env`
+replacement, a `host_auth` value or SigV4 key material), Koder masks literal
+echoes of that secret in the response headers, body, trailers and upstream
+WebSocket messages and close reasons. Values of at least 8 bytes are indexed,
+with their URL-encoded and Base64 forms from 12 bytes. Each match becomes a mask
+of exactly the same length (`<REDACTED:koder***>`, or `*` below 16 bytes), so
+`Content-Length`, HTTP/2 frames and binary offsets do not change; matches split
+across chunks are still found. The request's audit event records
+`credential_redacted: true`. Such requests also send `Accept-Encoding: identity`
+so echoes are not hidden inside compressed bytes; set
+`network.redactCompressedEchoes: false` to keep the client's encoding. A child
+cannot disable this when an ancestor keeps it enabled. This is defense in depth:
+grant credentials only to trusted hosts, because a deliberately transformed echo
+is not recognized.
+
+`network.transport: "proxy_relay"` selects a forced proxy without any compute
+network interface. The workspace keeps Docker `network_mode=none`; a pinned,
+standard-library Python relay started over the workspace stdio channel listens
+on guest loopback and carries each connection as a framed stream to one fixed
+host loopback forward proxy. Relay frames carry no destination, every request
+still authenticates with the phase's proxy credentials, and each stream has a
+bounded 64 KiB credit window per direction (at most 32 streams). A malformed or
+out-of-order frame stops the relay and locks the workspace; there is no
+fallback to direct networking. Each phase gets its own relay: sealing SETUP,
+locking, or a Vault revocation cuts its streams. Guests need `python3`; Python
+`urllib`, curl, pip and Node `fetch` work through the plain `http://127.0.0.1`
+proxy URL. Without `proxyRoute`, `transport: "proxy"` or `"auto"` on Docker
+also uses the relay unless OrbStack runs an image with the Koder control-image
+label, which keeps the direct TLS route. Gateway routes still require the direct
+route. `/sandbox network` reports `ForcedProxy (stdio-relay)` or
+`ForcedProxy (direct-tls)`.
 
 Docker can use an existing host route through `sandbox.network.proxyRoute`, with
 `transport: "proxy"`. `bindAddress` is the literal IPv4 interface on the Koder host;
@@ -681,6 +742,42 @@ paused SDK tool call.
 
 ## Backends
 
+`apple-container` runs each workspace in its own lightweight VM through Apple's
+`container` CLI on Apple silicon with macOS 26 or later; start its service with
+`container system start`. Compute always starts with `--network none` and
+`--cap-drop ALL`, so a forced proxy uses the stdio relay (the image needs
+`python3`). The workspace is a copy hydrated through `container exec`; the host
+project is never bind-mounted. `clientOptions.readOnlyMounts` maps host paths
+to guest paths for read-only references; credential directories (`~/.ssh`,
+`~/.aws`, `~/.koder`, Keychains), overlapping sources or targets and hard-link
+aliases are rejected before creation. Owned containers carry an owner label, so
+cleanup lists, removes and confirms their absence. The VM is sized by
+`clientOptions.cpus` and `memoryMib`; `limits.resources` quotas, native expiry,
+`proxyRoute` and published ports are rejected rather than ignored.
+
+`quicksand` runs each workspace in a Microsoft Quicksand QEMU VM. Install it
+with a native-architecture Python (`uv tool install 'koder[quicksand]'`) plus
+the `quicksand-ubuntu` image wheel from
+`https://microsoft.github.io/quicksand/simple/` (the PyPI package is an
+image-less stub); the default `ubuntu` image provides the `python3` and `tar`
+that the relay and command deadlines need. For `alpine`, run `koder sandbox prepare-quicksand --output DIR`: it boots the
+stock image with no network, fetches only GET requests below one Alpine release
+on `dl-cdn.alpinelinux.org` (bounded, no redirects), lets `apk` verify every
+signed index and package checksum offline in the VM, installs `bash`, `python3`
+and `ca-certificates`, and saves the image with a SHA-256 manifest. Point
+`clientOptions.preparedImage` (or an absolute `image`) at it; every boot rechecks
+the digests, ownership and permissions and refuses a changed image. Availability requires
+the interpreter to match the hardware architecture (a Rosetta or Windows on Arm
+x64 Python is refused) and HVF, KVM or WHPX acceleration; set
+`clientOptions.allowSoftwareEmulation` to accept TCG explicitly. VMs boot with
+`NetworkMode.NONE`, so a forced proxy uses the stdio relay. Sealing SETUP saves
+the disk and boots that save, which replaces every SETUP process while keeping
+installed files. VM directories live in private `/tmp/kq-*` directories so
+QEMU's Unix socket paths stay within the platform limit. Each VM's QEMU command line and directory carry its workspace generation, so
+recovering a crashed generation finds, stops and removes exactly its VMs (Quicksand
+also stops QEMU when its Python parent dies); sizing uses `clientOptions.cpus` and `memoryMib`, and
+`limits.resources`, `proxyRoute` and published ports are rejected.
+
 Koder exposes eight backend choices:
 
 | Backend | Use it when | Common requirement |
@@ -732,6 +829,28 @@ are package-specific exceptions, not a global prerelease policy.
 Dependency checks and SDK initialization do not validate an account's access.
 Use the backend verification procedure after configuring credentials and the
 required service resources.
+
+## Serve a workspace over the External Sandbox protocol
+
+`koder sandbox serve` exposes one version 1 workspace to clients of External
+Sandbox protocol revision 1 (core profile: discovery, buffered and streaming
+shell execution, and the Codex process and filesystem RPC):
+
+```bash
+koder sandbox serve --backend docker --image python:3.13-slim --listen 127.0.0.1:8688
+```
+
+The current project is copied into the workspace; clients never write the host
+tree, and changes reach it only through an explicit export. Compute needs
+`/bin/bash` and `python3`; the workspace network is disabled. The server listens
+only on loopback and accepts exactly one loopback `Host`. Browser requests (any
+`Origin` or Fetch Metadata) are refused, since the browser, mounts and proxy
+profiles are not served. Every request needs the printed bearer token in
+`Authorization: Bearer ...`; `--token-file` writes it to a new `0600` file
+instead. `--allow-unauthenticated-loopback` accepts tokenless loopback clients
+for compatibility with original protocol clients. Disconnecting cancels the
+command's process group, and `activeCommands` returns to zero. `Ctrl-C` stops
+the server and deletes the workspace.
 
 ## Status Fields
 
@@ -951,10 +1070,12 @@ Each library folder contains `SKILL.md`. Inherited Koder flat Markdown skills
 also work. For example, a Git source can use
 `{"type":"git_repo","repo":"owner/library","ref":"main","subpath":"skills"}`.
 Git requires the backend image to include Git and permit the remote connection.
-For version 1, declarative Git sources use Docker ForcedProxy and an explicitly
-enabled SETUP network policy. The repository's HTTPS host must allow the Git
-GET/POST requests. Rebuild the control image from `scripts/sandbox-control-image`
-to include its fixed Git executable. Private repositories use a managed
+For version 1, declarative Git sources use a verified ForcedProxy SETUP on
+`docker`, `apple-container` or `quicksand` (direct or stdio-relayed) and an
+explicitly enabled SETUP network policy. The repository's HTTPS host must allow
+the Git GET/POST requests. The image needs `/usr/bin/git`: rebuild the control
+image from `scripts/sandbox-control-image`, or use any image that includes it
+with the relay. Private repositories use a managed
 `host_auth` credential binding for that host and the SETUP phase; do not put a
 token in the Git hostname or repository URL.
 

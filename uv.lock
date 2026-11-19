@@ -405,13 +405,13 @@ wheels = [
 
 [[package]]
 name = "blaxel"
-version = "0.4.21"
+version = "0.4.27"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
     { name = "dockerfile-parse" },
     { name = "httpx" },
-    { name = "mcp", version = "1.30.0", source = { registry = "https://pypi.org/simple" } },
+    { name = "mcp" },
     { name = "pydantic" },
     { name = "pyjwt" },
     { name = "python-dateutil" },
@@ -420,9 +420,9 @@ dependencies = [
     { name = "tomli" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/67/07/2f4249960937900fb2239b60dd06041257a25b9f6779655735abc9811b1a/blaxel-0.4.21.tar.gz", hash = "sha256:5488874a7306c2728f7d47c265ec11ea520a7137ae49a186fabd158a1e21baec", size = 649152, upload-time = "2026-10-29T20:41:47.89Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0b/c2/dee3f1cea37e362d6a3834479af79548ffb84b2bd49b3daf0eadf2b03af9/blaxel-0.4.27.tar.gz", hash = "sha256:98a83178c4c9d5f2de50ecd70da8fe1d96889acfe66113ddb634e06b68d1dc87", size = 721256, upload-time = "2026-11-18T01:46:53.949Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/88/6e/b88679a5d3ea6ce9247fa278fb157c3ee078566e7e6a66cf29771d3212be/blaxel-0.4.21-py3-none-any.whl", hash = "sha256:a59889b42d6ed17444588cd300ebe935818903f83f6b38c035a78dedffa2b0dc", size = 903927, upload-time = "2026-10-29T20:41:46.038Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/37/d469e5e5cd287f4ca1f2d71414a2afef3e4da7cefc6b2f0ad3903c375efa/blaxel-0.4.27-py3-none-any.whl", hash = "sha256:d621b893cffa65aef0f7fd4ea5c846697fe0728b2d3255e7663f99f41f2e00c7", size = 971137, upload-time = "2026-11-18T01:46:51.849Z" },
 ]
 
 [[package]]
@@ -1041,6 +1041,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/fc/f8/98eea607f65de6527f8a2e8885fc8015d3e6f5775df186e443e0964a11c3/distro-1.9.0.tar.gz", hash = "sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed", size = 60722, upload-time = "2023-12-24T09:54:32.31Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/12/b3/231ffd4ab1fc9d679809f356cebee130ac7daa00d6d6f3206dd4fd137e9e/distro-1.9.0-py3-none-any.whl", hash = "sha256:7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2", size = 20277, upload-time = "2023-12-24T09:54:30.421Z" },
+]
+
+[[package]]
+name = "dnslib"
+version = "0.9.26"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/71/269f74ef9bc8ca453af2e1768d4f4c8e7ef5f894d058d27fd1b69c754d7f/dnslib-0.9.26.tar.gz", hash = "sha256:be56857534390b2fbd02935270019bacc5e6b411d156cb3921ac55a7fb51f1a8", size = 82901, upload-time = "2025-03-03T09:17:32.606Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/16/93/167364f10194e374119b211e475ed8763d7591ae4f7001b304282dde5825/dnslib-0.9.26-py3-none-any.whl", hash = "sha256:e68719e633d761747c7e91bd241019ef5a2b61a63f56025939e144c841a70e0d", size = 64161, upload-time = "2025-03-03T09:17:31.47Z" },
 ]
 
 [[package]]
@@ -1785,15 +1794,6 @@ socks = [
 ]
 
 [[package]]
-name = "httpx-sse"
-version = "0.4.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0f/4c/751061ffa58615a32c31b2d82e8482be8dd4a89154f003147acee90f2be9/httpx_sse-0.4.3.tar.gz", hash = "sha256:9b1ed0127459a66014aec3c56bebd93da3c1bc8bb6618c8082039a44889a755d", size = 15943, upload-time = "2025-10-10T21:48:22.271Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/d2/fd/6668e5aec43ab844de6fc74927e155a3b37bf40d7c3790e49fc0406b6578/httpx_sse-0.4.3-py3-none-any.whl", hash = "sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc", size = 8960, upload-time = "2025-10-10T21:48:21.158Z" },
-]
-
-[[package]]
 name = "httpx-ws"
 version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2068,6 +2068,7 @@ version = "0.6.4"
 source = { editable = "." }
 default-groups = ["default-runtime", "dev"]
 dependencies = [
+    { name = "aiohttp" },
     { name = "aiosqlite" },
     { name = "anthropic" },
     { name = "apscheduler" },
@@ -2087,8 +2088,7 @@ dependencies = [
     { name = "httpx", extra = ["socks"] },
     { name = "jsonschema" },
     { name = "litellm" },
-    { name = "mcp", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" }, marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
+    { name = "mcp" },
     { name = "modal" },
     { name = "openai" },
     { name = "openai-agents", extra = ["litellm"] },
@@ -2116,10 +2116,13 @@ blaxel = [
 daytona = [
     { name = "openai-agents", extra = ["daytona"], marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
 ]
+quicksand = [
+    { name = "quick-sandbox" },
+]
 
 [package.dev-dependencies]
 default-runtime = [
-    { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" } },
+    { name = "mcp" },
     { name = "opentelemetry-api", version = "1.45.2", source = { registry = "https://pypi.org/simple" } },
 ]
 dev = [
@@ -2131,6 +2134,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.14.5,<4" },
     { name = "aiosqlite", specifier = ">=0.22.1" },
     { name = "anthropic", specifier = ">=2.3.0" },
     { name = "apscheduler", specifier = ">=3.11.3" },
@@ -2163,6 +2167,7 @@ requires-dist = [
     { name = "pynacl", specifier = ">=1.6.2" },
     { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "pyyaml", specifier = ">=6.0.3" },
+    { name = "quick-sandbox", marker = "extra == 'quicksand'", specifier = ">=0.13.0,<1" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "sounddevice", specifier = ">=0.5.6" },
@@ -2172,7 +2177,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=16.1.1,<17" },
     { name = "whatthepatch", specifier = ">=1.0.7" },
 ]
-provides-extras = ["blaxel", "daytona"]
+provides-extras = ["blaxel", "daytona", "quicksand"]
 
 [package.metadata.requires-dev]
 default-runtime = [
@@ -2613,65 +2618,24 @@ wheels = [
 
 [[package]]
 name = "mcp"
-version = "1.30.0"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15'",
-    "python_full_version == '3.14.*'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
-    "(python_full_version >= '3.11.5' and python_full_version < '3.12') or (python_full_version == '3.12.*' and sys_platform != 'emscripten')",
-    "python_full_version < '3.11.5'",
-]
-dependencies = [
-    { name = "anyio", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "httpx", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "httpx-sse", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "jsonschema", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "pydantic", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "pydantic-settings", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "pyjwt", extra = ["crypto"], marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "python-multipart", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "pywin32", marker = "(sys_platform == 'win32' and extra == 'extra-5-koder-blaxel') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "sse-starlette", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "starlette", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "typing-extensions", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "typing-inspection", marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "uvicorn", marker = "(sys_platform != 'emscripten' and extra == 'extra-5-koder-blaxel') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/ba/93/0142dc84a666daf8ad51a34268f34c12fd6fda4f3810c4be2504eecc8212/mcp-1.30.0.tar.gz", hash = "sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4", size = 680511, upload-time = "2026-09-07T14:34:15.845Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/f4/e58bc33317c92a0203664daaf00bf6f41166cc0149e5d6870a03f7cd004a/mcp-1.30.0-py3-none-any.whl", hash = "sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0", size = 234581, upload-time = "2026-09-07T14:34:14.266Z" },
-]
-
-[[package]]
-name = "mcp"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15'",
-    "python_full_version == '3.14.*'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
-    "(python_full_version >= '3.11.5' and python_full_version < '3.12') or (python_full_version == '3.12.*' and sys_platform != 'emscripten')",
-    "python_full_version < '3.11.5'",
-]
 dependencies = [
-    { name = "anyio", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "httpx2", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "jsonschema", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "mcp-types", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "opentelemetry-api", version = "1.44.0", source = { registry = "https://pypi.org/simple" }, marker = "(extra != 'extra-5-koder-blaxel' and extra != 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
+    { name = "anyio" },
+    { name = "httpx2" },
+    { name = "jsonschema" },
+    { name = "mcp-types" },
+    { name = "opentelemetry-api", version = "1.44.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
     { name = "opentelemetry-api", version = "1.45.2", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "pydantic", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "pyjwt", extra = ["crypto"], marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "python-multipart", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "pywin32", marker = "(sys_platform == 'win32' and extra != 'extra-5-koder-blaxel') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "sse-starlette", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "starlette", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "typing-extensions", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "typing-inspection", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "uvicorn", marker = "(sys_platform != 'emscripten' and extra != 'extra-5-koder-blaxel') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
+    { name = "pydantic" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "python-multipart" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
+    { name = "sse-starlette" },
+    { name = "starlette" },
+    { name = "typing-extensions" },
+    { name = "typing-inspection" },
+    { name = "uvicorn", marker = "sys_platform != 'emscripten'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9d/8d/e0d339616f4810e9051d4aba6887afab289ab1f81875fe908b606cdfd0e3/mcp-2.3.0.tar.gz", hash = "sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8", size = 4171955, upload-time = "2026-10-02T22:06:56.091Z" }
 wheels = [
@@ -2683,8 +2647,8 @@ name = "mcp-types"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pydantic", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
-    { name = "typing-extensions", marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
+    { name = "pydantic" },
+    { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9e/2d/7c251e34207f6c51000312fc8839111ac45cfe02023f90b44e7f1051dd8e/mcp_types-2.3.0.tar.gz", hash = "sha256:d1e46549edb35ee19a94940fcee6d1addd7e589ab7ea92dda83f5d84781fc362", size = 65898, upload-time = "2026-10-02T22:06:57.863Z" }
 wheels = [
@@ -3033,8 +2997,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "griffelib" },
     { name = "httpx2" },
-    { name = "mcp", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "mcp", version = "2.3.0", source = { registry = "https://pypi.org/simple" }, marker = "extra != 'extra-5-koder-blaxel' or extra == 'group-5-koder-default-runtime'" },
+    { name = "mcp" },
     { name = "openai" },
     { name = "pydantic" },
     { name = "pyjwt" },
@@ -4045,6 +4008,41 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/da/92/1446574745d74df0c92e6aa4a7b0b3130706a4142b2d1a5869f2eaa423c6/pyyaml-6.0.3-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:16249ee61e95f858e83976573de0f5b2893b3677ba71c9dd36b9cf8be9ac6d65", size = 829923, upload-time = "2025-09-25T21:32:54.537Z" },
     { url = "https://files.pythonhosted.org/packages/f0/7a/1c7270340330e575b92f397352af856a8c06f230aa3e76f86b39d01b416a/pyyaml-6.0.3-cp314-cp314t-win_amd64.whl", hash = "sha256:4ad1906908f2f5ae4e5a8ddfce73c320c2a1429ec52eafd27138b7f1cbe341c9", size = 174062, upload-time = "2025-09-25T21:32:55.767Z" },
     { url = "https://files.pythonhosted.org/packages/f1/12/de94a39c2ef588c7e6455cfbe7343d3b2dc9d6b6b2f40c4c6565744c873d/pyyaml-6.0.3-cp314-cp314t-win_arm64.whl", hash = "sha256:ebc55a14a21cb14062aa4162f906cd962b28e2e9ea38f9b4391244cd8de4ae0b", size = 149341, upload-time = "2025-09-25T21:32:56.828Z" },
+]
+
+[[package]]
+name = "quick-sandbox"
+version = "0.13.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "packaging" },
+    { name = "quicksand-core" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ad/62/d0960604b1ac34294e4c804462d89c9d93a6cc4a3e171648836498154222/quick_sandbox-0.13.1-py3-none-any.whl", hash = "sha256:4aceacff25617efbe3e109e2b264f35d3bc9e3329e8994ec705f21fc0a66394b", size = 20562, upload-time = "2026-11-02T19:40:04.531Z" },
+]
+
+[[package]]
+name = "quicksand-core"
+version = "0.14.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "certifi" },
+    { name = "dnslib", marker = "sys_platform == 'darwin'" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "quicksand-smb" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ec/2b/8b39a144071cfbf575c3bebea51b15d98bbdc21a7ada647f90fca6f336af/quicksand_core-0.14.1-py3-none-any.whl", hash = "sha256:be397cd560dd607fb67bba034c953a27cd960ed06572b395a9bd87913ce6c3f3", size = 91309, upload-time = "2026-11-02T19:40:52.24Z" },
+]
+
+[[package]]
+name = "quicksand-smb"
+version = "0.5.3"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6c/8f/71ac001244135c0b8cc0254b79e28b8fa94e4fffde42b00eb6c82d96ae51/quicksand_smb-0.5.3-py3-none-any.whl", hash = "sha256:1c8b53011c8d5beb9953685c410b65ce5ef7350f5c200c8d973323f7cde60c3f", size = 27474, upload-time = "2026-09-01T17:00:22.984Z" },
 ]
 
 [[package]]

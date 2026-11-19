@@ -18,6 +18,7 @@ _SUBCOMMANDS = (
     "review",
     "completion",
     "upgrade",
+    "sandbox",
 )
 
 # Commonly used top-level flags.

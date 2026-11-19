@@ -4559,15 +4559,31 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 return result
             finally:
                 reset_tool_permission_context(token)
+        if control_action == "inspector":
+            from koder_agent.harness.commands.sandbox_control import inspector_command
+
+            return await inspector_command(selected, control_args[1:])
         if control_action in {"network", "audit", "lock", "stop", "changes"}:
             from koder_agent.harness.commands.sandbox_control import (
                 audit_summary,
                 changes_summary,
+                network_events,
                 network_summary,
                 preservation_receipts,
                 preservation_summary,
             )
 
+            if control_action == "network" and control_args[1:2] == ["events"]:
+                return network_events(selected, control_args[2:])
+            if control_action == "network" and control_args[1:2] == ["allow"]:
+                from koder_agent.harness.commands.sandbox_control import network_allow
+
+                return await network_allow(
+                    selected,
+                    control_args[2:],
+                    cwd=cwd,
+                    resolve_policy=lambda: resolve_sandbox_settings(cwd, **sandbox_options).policy,
+                )
             if control_action == "network":
                 state = resolve_sandbox_settings(cwd, **sandbox_options)
                 return network_summary(selected, policy=state.policy)

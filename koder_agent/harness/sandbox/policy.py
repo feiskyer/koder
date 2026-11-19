@@ -54,6 +54,11 @@ BACKEND_ALIASES = {
     "blaxel": "blaxel",
     "sdk-daytona": "daytona",
     "daytona": "daytona",
+    "apple-container": "apple-container",
+    "apple_container": "apple-container",
+    "sdk-apple-container": "apple-container",
+    "quicksand": "quicksand",
+    "sdk-quicksand": "quicksand",
 }
 
 

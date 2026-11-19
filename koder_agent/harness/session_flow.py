@@ -1798,6 +1798,7 @@ async def run_harness_session_flow(
         "review",
         "completion",
         "upgrade",
+        "sandbox",
     }
     if not is_subcommand:
         from koder_agent.utils import setup_openai_client
@@ -1917,6 +1918,11 @@ async def run_harness_session_flow(
         from koder_agent.harness.cli.headless import handle_completion_command
 
         return handle_completion_command(args)
+
+    if args.command == "sandbox":
+        from koder_agent.harness.cli.sandbox_serve import handle_sandbox_command
+
+        return await handle_sandbox_command(args)
 
     if args.command == "upgrade":
         from koder_agent.harness.cli.headless import handle_upgrade_command

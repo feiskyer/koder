@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,11 @@ BACKEND_ALIASES = {
     "unix-local": "unix-local",
     "sdk-docker": "docker",
     "docker": "docker",
+    "apple-container": "apple-container",
+    "apple_container": "apple-container",
+    "sdk-apple-container": "apple-container",
+    "quicksand": "quicksand",
+    "sdk-quicksand": "quicksand",
     "sdk-cloudflare": "cloudflare",
     "cloudflare": "cloudflare",
     "sdk-e2b": "e2b",
@@ -82,6 +88,20 @@ def _check_docker_daemon() -> tuple[bool, str | None]:
         )
     except Exception as exc:
         return False, f"docker daemon unavailable: {exc}"
+    return True, None
+
+
+def _check_apple_container() -> tuple[bool, str | None]:
+    hint = "Run 'container system start' on an Apple silicon Mac (macOS 26+)"
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return False, f"Apple container requires Apple silicon macOS; {hint}"
+    binary = shutil.which("container")
+    if binary is None:
+        return False, f"container CLI not found; {hint}"
+    try:
+        subprocess.run([binary, "system", "status"], check=True, capture_output=True, timeout=3)
+    except Exception:
+        return False, f"container system service is not running; {hint}"
     return True, None
 
 
@@ -231,6 +251,45 @@ BACKEND_SPECS: tuple[BackendSpec, ...] = (
     ),
 )
 
+BACKEND_SPECS += (
+    BackendSpec(
+        backend_id="apple-container",
+        module="koder_agent.harness.sandbox.apple_container_sdk",
+        client_class="AppleContainerSandboxClient",
+        options_class="AppleContainerSandboxClientOptions",
+        setup_hint="Install Apple's container CLI and run 'container system start' "
+        "on an Apple silicon Mac (macOS 26+).",
+        validation_tier="required-when-available",
+        availability_check=_check_apple_container,
+        capabilities=SandboxBackendCapabilities(
+            supports_shell=True,
+            supports_filesystem=True,
+            supports_pty="unsupported",
+            supports_background=False,
+        ),
+    ),
+)
+BACKEND_SPECS += (
+    BackendSpec(
+        backend_id="quicksand",
+        module="koder_agent.harness.sandbox.quicksand_sdk",
+        client_class="QuicksandSandboxClient",
+        options_class="QuicksandSandboxClientOptions",
+        dependency_modules=("quicksand_core",),
+        setup_hint="Install the quicksand extra with a native-architecture Python; the "
+        "default ubuntu image comes from https://microsoft.github.io/quicksand/simple/.",
+        validation_tier="required-when-available",
+        availability_check=lambda: __import__(
+            "koder_agent.harness.sandbox.quicksand_platform", fromlist=["check_quicksand"]
+        ).check_quicksand(),
+        capabilities=SandboxBackendCapabilities(
+            supports_shell=True,
+            supports_filesystem=True,
+            supports_pty="unsupported",
+            supports_background=False,
+        ),
+    ),
+)
 BACKEND_IDS = tuple(spec.backend_id for spec in BACKEND_SPECS)
 _SPECS_BY_ID = {spec.backend_id: spec for spec in BACKEND_SPECS}
 
@@ -396,6 +455,13 @@ def create_backend_client_and_options(
             "image": os.environ.get("KODER_SANDBOX_DOCKER_IMAGE", "python:3.13-slim"),
             "network_mode": "none" if policy is not None and not policy.network_access else None,
         }
+    elif backend_id == "apple-container":
+        defaults = {
+            "image": os.environ.get("KODER_SANDBOX_APPLE_CONTAINER_IMAGE", "python:3.13-slim"),
+            "container_bin": shutil.which("container") or "container",
+        }
+    elif backend_id == "quicksand":
+        defaults = {}
     elif backend_id == "cloudflare":
         defaults = {
             "worker_url": os.environ.get("CLOUDFLARE_SANDBOX_WORKER_URL", ""),

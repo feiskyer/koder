@@ -35,8 +35,9 @@ def test_git_plan_selects_forced_proxy_and_rejects_unsupported_paths_before_crea
         "network": {"setup": {"mode": "enabled"}},
     }
     policy = SandboxPolicy.from_config(raw)
-    plan, _ = prepare_backend_plan(policy, SimpleNamespace(backend="docker"))
-    assert plan.network_path == "ForcedProxy"
+    for backend in ("docker", "apple-container", "quicksand"):
+        plan, _ = prepare_backend_plan(policy, SimpleNamespace(backend=backend))
+        assert plan.network_path == "ForcedProxy", backend
     with pytest.raises(BackendControlError, match="online Git is unsupported on e2b"):
         prepare_backend_plan(policy, SimpleNamespace(backend="e2b"))
     raw["network"]["transport"] = "host_tools"

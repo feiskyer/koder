@@ -237,7 +237,7 @@ def fixture(base, secret, *, application=False):
     )
 
 
-async def verify(base, image, report, cases):
+async def verify(base, image, report, cases, transport="proxy"):
     import docker
     from agents import Runner
     from agents.testing import ScriptedModel, assistant_message, function_call
@@ -313,7 +313,7 @@ async def verify(base, image, report, cases):
         "memory": False,
         "network": {
             "mode": "disabled",
-            "transport": "proxy",
+            "transport": transport,
             "setup": {
                 "mode": "restricted",
                 "allowedHosts": ["git.test"],
@@ -1197,6 +1197,12 @@ def main():
         action="append",
     )
     parser.add_argument("--keep-artifacts", action="store_true")
+    parser.add_argument(
+        "--network-transport",
+        choices=("proxy", "proxy_relay"),
+        default="proxy",
+        help="proxy lets Docker choose its route; proxy_relay forces the stdio relay",
+    )
     args = parser.parse_args()
     output = args.output.resolve()
     host = (
@@ -1242,7 +1248,10 @@ def main():
         os.chdir(base)
         sys.path.insert(0, str(ROOT))
         try:
-            asyncio.run(verify(base, args.image, report, report["requested_cases"]))
+            report["network_transport"] = args.network_transport
+            asyncio.run(
+                verify(base, args.image, report, report["requested_cases"], args.network_transport)
+            )
         except (Exception, asyncio.CancelledError) as error:
             report["passed"] = False
             report["error"] = f"{type(error).__name__}: {error}"

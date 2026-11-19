@@ -14,6 +14,54 @@ Inspect the result of each selected case: the suite includes `pwd`, workspace
 writes, escape attempts and timeout checks. A passing single case does not prove
 the others, and skipped or unconfigured cases are not passing runtime evidence.
 
+## Backend conformance suite
+
+`scripts/sandbox_conformance.py` runs contract tests against real version 1
+workspaces without any model call. Run it with a plain Python 3.11+ interpreter
+(not under `uv run`, which can put the checkout's `.venv` first on `PATH`); it
+re-executes through the installed Koder runtime, its dependency parity check,
+a temporary HOME/XDG tree and the isolated runner's guards:
+
+```bash
+python3 scripts/sandbox_conformance.py --koder "$(command -v koder)" \
+  --backend docker --image python:3.13-slim \
+  --profile stdio --profile filesystem --profile resources \
+  --report /tmp/docker-conformance.json
+```
+
+`core` (`C-EXEC-01..05`) always runs. Other profiles are `stdio`
+(`C-STDIO-01..04`), `filesystem` (`C-FS-01..05`), `proxy` (`C-NET-01..03`),
+`proxy-tls` (`C-TLS-01..04`, implies `proxy`) and `resources` (`C-RES-01..02`).
+Proxy profiles use a disposable local HTTPS upstream (HTTP/1.1, HTTP/2 and a
+WebSocket echo) with a fresh 24-hour EC P-256 root that only the workspace's
+egress gate trusts; nothing is added to a system keychain. Its routes echo the
+received credential, redirect to a forbidden path and stream until revoked.
+`--tls-client` selects the guest clients for `C-TLS-01` (default: Python
+`urllib`, curl and Node `fetch`); the selection is recorded in the report.
+
+The JSON report lists each contract's status. `conforms` is true only when
+every contract of every selected profile has a passing test and the run was
+complete: `-k`/`-m` filters, skips, expected failures or a missing contract set
+`partial_run: true` and `conforms: false`. Hosted backends are refused because
+the isolated runner blocks their remote services. The suite's own self-tests
+run in ordinary test runs and prove that injected defects (ignored timeouts,
+truncated streams, lenient redirects, missing echo masking) fail the matching
+contracts.
+
+Version 1 `unix-local` requires the optional signed macOS runtime. Docker's
+direct forced-proxy route needs an image with its control layout; build the
+conformance image, which also provides curl and Node 24:
+
+```bash
+docker build -t koder-sandbox-conformance:local scripts/sandbox-conformance-image
+```
+
+`--network-transport proxy_relay` checks the stdio relay route even with that
+labeled image; a plain image such as `python:3.13-slim` selects the relay
+automatically. The direct Docker route listens with TLS, which Python `urllib`
+cannot use as a proxy, so run its proxy profiles with `--tls-client curl` (and
+`node`).
+
 For persistent E2B acceptance with the configured test account:
 
 ```bash

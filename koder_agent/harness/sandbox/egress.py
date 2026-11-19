@@ -11,10 +11,12 @@ import re
 import secrets
 import socket
 import ssl
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -114,6 +116,7 @@ class ManagedStreamResponse:
     http_version: str = "HTTP/1.1"
     trailers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     headers_end_stream: bool = False
+    credential_redacted: bool = False
 
 
 class _SSEFrames:
@@ -166,6 +169,142 @@ class _SSEFrames:
                         self.line_bytes = 0
                         self.starting = False
                         self.prefix.clear()
+
+
+_REDACTION_MIN_BYTES = 8
+_REDACTION_DERIVED_MIN_BYTES = 12
+_REDACTION_WINDOW = 4096
+
+
+def _redaction_mask(size: int) -> bytes:
+    """Exactly ``size`` mask bytes, so framing and offsets never change."""
+    if size >= 16:
+        return b"<REDACTED:koder" + b"*" * (size - 16) + b">"
+    return b"*" * size
+
+
+def _credential_literals(binding: CredentialBinding, record: CredentialRecord) -> set[bytes]:
+    """The injected secret bytes plus their common direct echo encodings."""
+    auth = binding.auth
+    values = [record.value]
+    if auth is not None and auth.type == "sigv4":
+        try:
+            parts = json.loads(record.value)
+            values = [value for value in parts.values() if isinstance(value, str)]
+        except (ValueError, AttributeError):
+            pass
+    elif auth is not None and auth.type == "basic":
+        values.append(base64.b64encode(f"{auth.username}:{record.value}".encode()).decode())
+    literals = set()
+    for value in values:
+        raw = value.encode()
+        if len(raw) < _REDACTION_MIN_BYTES:
+            continue
+        literals.add(raw)
+        if len(raw) >= _REDACTION_DERIVED_MIN_BYTES:
+            literals.add(quote(value, safe="").encode())
+            literals.add(base64.b64encode(raw).rstrip(b"="))
+            literals.add(base64.urlsafe_b64encode(raw).rstrip(b"="))
+    return literals
+
+
+class _StreamingLiteralRedactor:
+    """Scans arbitrary chunk boundaries with O(max_secret_len) tail holdback.
+
+    Only a tail that is a proper prefix of some secret literal is retained, so
+    ordinary stream bytes are released at once. Every occurrence starting
+    before the emitted boundary is therefore complete in the scanned buffer and
+    masked; a mask crossing the boundary carries over onto the retained bytes.
+    """
+
+    def __init__(self, secrets) -> None:
+        literals = set()
+        for secret in secrets:
+            if len(secret) < _REDACTION_MIN_BYTES:
+                continue
+            if len(secret) <= _REDACTION_WINDOW:
+                literals.add(bytes(secret))
+                continue
+            # Overlapping windows cover every byte while bounding the holdback.
+            last = len(secret) - _REDACTION_WINDOW
+            for start in (*range(0, last, _REDACTION_WINDOW // 2), last):
+                literals.add(bytes(secret[start : start + _REDACTION_WINDOW]))
+        if not literals:
+            raise ValueError("no redactable credential literal")
+        self._literals = tuple((literal, _prefix_table(literal)) for literal in sorted(literals))
+        self._pending = b""
+        self._overlay = b""
+        self.redacted = False
+
+    def _mask(self, data: bytes, overlay: bytes) -> tuple[bytearray, list[list[int]]]:
+        found = []
+        for literal, _ in self._literals:
+            start = data.find(literal)
+            while start >= 0:
+                found.append((start, start + len(literal)))
+                start = data.find(literal, start + 1)
+        regions: list[list[int]] = []
+        for start, end in sorted(found):
+            if regions and start <= regions[-1][1]:
+                regions[-1][1] = max(regions[-1][1], end)
+            else:
+                regions.append([start, end])
+        masked = bytearray(data)
+        masked[: len(overlay)] = overlay
+        for start, end in regions:
+            # Overlay bytes keep the mask whose first part was already emitted.
+            start = max(start, len(overlay))
+            if start < end:
+                masked[start:end] = _redaction_mask(end - start)
+        return masked, regions
+
+    def redact(self, data: bytes) -> tuple[bytes, bool]:
+        """Mask one complete value, such as a header, outside the stream state."""
+        masked, regions = self._mask(bytes(data), b"")
+        self.redacted |= bool(regions)
+        return bytes(masked), bool(regions)
+
+    def feed(self, chunk: bytes, *, final: bool = False) -> tuple[bytes, bool]:
+        data = self._pending + bytes(chunk)
+        masked, regions = self._mask(data, self._overlay)
+        cut = len(data) - (
+            0
+            if final
+            else max(_partial_suffix(literal, table, data) for literal, table in self._literals)
+        )
+        mask_end = max(
+            [len(self._overlay), *(end for start, end in regions if start < cut)], default=0
+        )
+        hit = bool(self._overlay) or any(start < cut for start, _ in regions)
+        self._overlay = bytes(masked[cut:mask_end]) if mask_end > cut else b""
+        self._pending = data[cut:]
+        self.redacted |= hit
+        return bytes(masked[:cut]), hit
+
+
+def _prefix_table(literal: bytes) -> tuple[int, ...]:
+    """Knuth-Morris-Pratt failure function for one literal."""
+    table, length = [0] * len(literal), 0
+    for index in range(1, len(literal)):
+        while length and literal[index] != literal[length]:
+            length = table[length - 1]
+        if literal[index] == literal[length]:
+            length += 1
+        table[index] = length
+    return tuple(table)
+
+
+def _partial_suffix(literal: bytes, table: tuple[int, ...], data: bytes) -> int:
+    """Length of the longest proper prefix of ``literal`` that ends ``data``."""
+    length = 0
+    for value in data[-(len(literal) - 1) :]:
+        while length and value != literal[length]:
+            length = table[length - 1]
+        if value == literal[length]:
+            length += 1
+            if length == len(literal):
+                length = table[length - 1]
+    return length
 
 
 @dataclass(frozen=True)
@@ -412,11 +551,18 @@ class EgressGate:
         *,
         ssl_context: ssl.SSLContext | None = None,
         websocket_ssl_context: ssl.SSLContext | None = None,
+        upstream_ca_bundle: str | Path | None = None,
         resolver: Resolver = _resolve,
         maximum_sse_frame_bytes: int = 1024 * 1024,
     ):
         if type(maximum_sse_frame_bytes) is not int or maximum_sse_frame_bytes <= 0:
             raise ValueError("SSE frame limit must be a positive integer")
+        if upstream_ca_bundle is not None:
+            # Explicit upstream roots replace system trust, e.g. for a local fixture.
+            if ssl_context is not None or websocket_ssl_context is not None:
+                raise ValueError("upstream_ca_bundle replaces both upstream TLS contexts")
+            ssl_context = ssl.create_default_context(cafile=str(upstream_ca_bundle))
+            websocket_ssl_context = ssl.create_default_context(cafile=str(upstream_ca_bundle))
         self.maximum_sse_frame_bytes = maximum_sse_frame_bytes
         self.vault = vault
         self.ssl_context = ssl_context or ssl.create_default_context()
@@ -1194,6 +1340,12 @@ class EgressGate:
                 if any(name.lower() == "cookie" for name, _ in outgoing):
                     raise EgressDeniedError("protected_cookie_override")
                 outgoing.append(("Cookie", cookie))
+        if used and state.owner.plan.config.network.redact_compressed_echoes:
+            # Literal echo redaction cannot inspect compressed response bytes.
+            outgoing = [
+                (name, value) for name, value in outgoing if name.lower() != "accept-encoding"
+            ]
+            outgoing.append(("accept-encoding", "identity"))
         if len(body) > rule.max_request_bytes:
             raise EgressDeniedError("request_too_large")
         if signature is not None:
@@ -1275,6 +1427,8 @@ class EgressGate:
         durable = True
         acquired = False
         acquired_keys = []
+        url = policy = None
+        started = time.monotonic()
         try:
             if (
                 not isinstance(request.method, str)
@@ -1327,8 +1481,10 @@ class EgressGate:
                     raise EgressDeniedError("credential_position_not_allowed")
                 outgoing = replace(request, method=websocket.upstream_method, headers=application)
             headers, body, used = self._prepare_request(state, outgoing, url, rule)
+            redactor = self._response_redactor(state, used)
             if websocket is not None:
                 headers = _headers(websocket.prepare_request(headers))
+                websocket.redactor = redactor
             trailers = self.validate_trailers(owner, request.trailers, headers, request=True)
             await self._check_guard(
                 request.guard, state, outgoing.method, url, headers, body, trailers, deadline
@@ -1406,6 +1562,7 @@ class EgressGate:
                 websocket_header_bytes=websocket_limits[2]
                 if websocket is not None
                 else _MAX_HEADER_BYTES,
+                redactor=redactor,
             ) as response:
                 if response.http_version == "HTTP/2":
                     event = replace(event, scope=event.scope + "-upstream-h2")
@@ -1424,11 +1581,37 @@ class EgressGate:
                         if websocket is not None
                         else event.request_bytes,
                         reason=None if response.complete else "stream_closed_early",
+                        credential_redacted=response.credential_redacted or None,
                     ),
                     durable=durable,
                 )
+                self._observe(
+                    owner,
+                    admission,
+                    request,
+                    url,
+                    policy,
+                    decision="allowed" if response.complete else "error",
+                    reason=None if response.complete else "stream_closed_early",
+                    rule=rule,
+                    status=response.status,
+                    started=started,
+                    injected=event.credential_id is not None,
+                    redacted=response.credential_redacted,
+                )
         except (EgressDeniedError, ControlDeniedError) as exc:
             reason = exc.reason if isinstance(exc, EgressDeniedError) else "authority_changed"
+            self._observe(
+                owner,
+                admission,
+                request,
+                url,
+                policy,
+                decision="denied" if event is None else "error",
+                reason=reason,
+                rule=rule,
+                started=started,
+            )
             if event is not None:
                 if response is not None:
                     event = replace(
@@ -1437,6 +1620,7 @@ class EgressGate:
                         request_bytes=websocket.request_bytes
                         if websocket is not None
                         else event.request_bytes,
+                        credential_redacted=response.credential_redacted or None,
                     )
                 await self._end_event(
                     owner, event, "unknown" if sent else "failure", reason, durable
@@ -1461,6 +1645,20 @@ class EgressGate:
             owner.revoke_access("audit_unavailable")
             raise
         except BaseException as exc:
+            if not isinstance(exc, (asyncio.CancelledError, GeneratorExit)):
+                self._observe(
+                    owner,
+                    admission,
+                    request,
+                    url,
+                    policy,
+                    decision="error",
+                    reason="upstream_tls_failed"
+                    if isinstance(exc, ssl.SSLError)
+                    else "upstream_failed",
+                    rule=rule,
+                    started=started,
+                )
             if event is not None:
                 if response is not None:
                     event = replace(
@@ -1469,6 +1667,7 @@ class EgressGate:
                         request_bytes=websocket.request_bytes
                         if websocket is not None
                         else event.request_bytes,
+                        credential_redacted=response.credential_redacted or None,
                     )
                 await self._end_event(
                     owner,
@@ -1486,6 +1685,55 @@ class EgressGate:
             if acquired and state is not None and rule is not None:
                 for key in acquired_keys:
                     state.requests[key] -= 1
+
+    @staticmethod
+    def _response_redactor(state, used) -> _StreamingLiteralRedactor | None:
+        """Mask echoes of secrets this request actually injected (defense in depth)."""
+        literals = set()
+        for binding, record in state.credentials:
+            if binding.id in used:
+                literals |= _credential_literals(binding, record)
+        return _StreamingLiteralRedactor(literals) if literals else None
+
+    @staticmethod
+    def _observe(
+        owner,
+        admission,
+        request,
+        url,
+        policy,
+        *,
+        decision,
+        reason=None,
+        rule=None,
+        status=None,
+        started=None,
+        injected=False,
+        redacted=False,
+    ):
+        ring = getattr(owner, "egress_events", None)
+        if ring is None:
+            return
+        if reason == "rule_mismatch" and url is not None and policy is not None:
+            from .egress_inspector import explain_mismatch
+
+            reason = explain_mismatch(policy, url, request.method)
+        ring.record(
+            phase=admission.phase,
+            transport="proxy" if request.via_proxy else "host_tools",
+            decision=decision,
+            method=request.method,
+            scheme=getattr(url, "scheme", None),
+            host=getattr(url, "host", None),
+            port=getattr(url, "port", None),
+            path=getattr(url, "path", None),
+            rule_id=getattr(rule, "id", None),
+            reason=reason,
+            http_status=status,
+            started=started,
+            credential_injected=injected,
+            credential_redacted=redacted,
+        )
 
     @staticmethod
     async def _end_event(owner, event, result, reason, durable):
@@ -1639,6 +1887,7 @@ class EgressGate:
         on_write,
         websocket=None,
         websocket_header_bytes=_MAX_HEADER_BYTES,
+        redactor=None,
     ):
         from .http2_client import Http2ExchangeError, exchange_http2
         from .websocket import WebSocketError
@@ -1781,15 +2030,26 @@ class EgressGate:
                 if name.lower() == "connection"
                 for piece in value.split(",")
             )
+
+            def redacted(items):
+                if redactor is None:
+                    return tuple(items)
+                return tuple(
+                    (name, redactor.redact(value.encode("latin-1"))[0].decode("latin-1"))
+                    for name, value in items
+                )
+
+            def visible(items):
+                return redacted(
+                    (name, value) for name, value in items if name.lower() not in protected
+                )
+
             if websocket is not None:
                 protected.update(
                     {"sec-websocket-accept", "sec-websocket-extensions", "sec-websocket-protocol"}
                 )
-                websocket.headers = tuple(
-                    (name, value)
-                    for name, value in response_headers
-                    if name.lower() not in protected
-                )
+                websocket.headers = visible(response_headers)
+                websocket.credential_redacted = redactor is not None and redactor.redacted
                 yield websocket
                 return
             is_sse = any(
@@ -1812,27 +2072,37 @@ class EgressGate:
                         raise EgressDeniedError("response_too_large")
                     if frames is not None:
                         frames.feed(chunk)
+                    if redactor is not None:
+                        chunk, _ = redactor.feed(chunk)
+                        response.credential_redacted = redactor.redacted
+                        if not chunk:
+                            continue
                     yield chunk
-                response.trailers = self.validate_trailers(
-                    state.owner,
-                    wire.trailers if negotiated == "h2" else response_trailers,
-                    response_headers,
-                    request=False,
+                if redactor is not None:
+                    tail, _ = redactor.feed(b"", final=True)
+                    response.credential_redacted = redactor.redacted
+                    if tail:
+                        yield tail
+                response.trailers = redacted(
+                    self.validate_trailers(
+                        state.owner,
+                        wire.trailers if negotiated == "h2" else response_trailers,
+                        response_headers,
+                        request=False,
+                    )
                 )
+                response.credential_redacted = redactor is not None and redactor.redacted
                 response.complete = True
 
             response = ManagedStreamResponse(
                 status,
-                tuple(
-                    (name, value)
-                    for name, value in response_headers
-                    if name.lower() not in protected
-                ),
+                visible(response_headers),
                 chunks(),
                 is_sse=is_sse,
                 deadline=deadline,
                 http_version="HTTP/2" if negotiated == "h2" else "HTTP/1.1",
                 headers_end_stream=negotiated == "h2" and wire.headers_end_stream,
+                credential_redacted=redactor is not None and redactor.redacted,
             )
             try:
                 yield response

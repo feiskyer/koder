@@ -29,7 +29,11 @@ from koder_agent.harness.sandbox.control import (
     WorkspaceControl,
     WorkspaceIdentity,
 )
-from koder_agent.harness.sandbox.docker_control import DockerStdioProcess
+from koder_agent.harness.sandbox.docker_control import (
+    _STDIO_LAUNCH,
+    _STDIO_RECLAIM,
+    DockerStdioProcess,
+)
 from koder_agent.harness.sandbox.sdk_binding import ManagedSandbox
 from koder_agent.mcp.server_config import MCPServerConfig, MCPServerType, MCPWorkspaceLaunch
 from koder_agent.mcp.server_factory import MCPServerFactory
@@ -71,12 +75,23 @@ class DockerSocketFixture:
         self.threads = []
         self.peer = None
         self.socket_timeout = None
+        self.reclaimed = False
 
     def exec_create(self, *, cmd, **options):
-        self.options = {"cmd": cmd, **options}
+        if cmd[:3] == ["/bin/sh", "-c", _STDIO_RECLAIM]:
+            # Revocation's group kill runs as a separate, same-user exec.
+            assert options["user"] == self.options["user"] and not options["privileged"]
+            self.reclaimed = True
+            return {"Id": "reclaim-exec"}
+        # Strip the PID-recording launch wrapper; the host child stands in for its exec.
+        assert cmd[:3] == ["/bin/sh", "-c", _STDIO_LAUNCH] and cmd[3].startswith("/tmp/.koder-")
+        self.options = {"cmd": cmd[4:], **options}
         return {"Id": "owned-exec"}
 
-    def exec_start(self, exec_id, *, socket, tty):
+    def exec_start(self, exec_id, *, socket=False, tty=False):
+        if exec_id == "reclaim-exec":
+            self.kill()
+            return b""
         assert exec_id == "owned-exec" and socket and not tty
         import socket as sockets
 

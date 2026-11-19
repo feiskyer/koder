@@ -53,6 +53,8 @@ class WebSocketRelay:
         self.request_bytes = 0
         self.received_bytes = 0
         self.headers = ()
+        self.redactor = None
+        self.credential_redacted = False
         self._request = None
         self._pending = []
         self._decoders = [None, None]
@@ -319,16 +321,24 @@ class WebSocketRelay:
                         OP_BINARY: destination.send_binary,
                         OP_CONT: destination.send_continuation,
                     }[event.opcode]
-                    send(event.data, fin=event.fin)
+                    data = event.data
+                    if side == 1 and self.redactor is not None:
+                        # Equal-length masks keep message sizes; FIN releases the tail.
+                        data, _ = self.redactor.feed(data, final=event.fin)
+                        self.credential_redacted = self.redactor.redacted
+                    send(data, fin=event.fin)
                     await self._write(1 - side, destination.data_to_send(), charge=False)
             elif event.opcode == OP_CLOSE:
                 async with self._locks[1 - side]:
                     await self._check()
                     if destination.state is OPEN:
                         close = protocol.close_rcvd
-                        destination.send_close(
-                            None if close.code == 1005 else close.code, close.reason
-                        )
+                        reason = close.reason
+                        if side == 1 and self.redactor is not None and reason:
+                            masked, _ = self.redactor.redact(reason.encode())
+                            reason = masked.decode()
+                            self.credential_redacted = self.redactor.redacted
+                        destination.send_close(None if close.code == 1005 else close.code, reason)
                         await self._write(
                             1 - side,
                             destination.data_to_send(),

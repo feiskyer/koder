@@ -52,6 +52,23 @@ LEGACY_KEYS = frozenset(
     }
 )
 SANDBOX_KEYS = LEGACY_KEYS | ENHANCEMENT_KEYS
+# Upper-case names owned by a forced-proxy route; credentials may not bind them.
+FORCED_PROXY_ENVIRONMENT = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "NODE_USE_ENV_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "CURL_HOME",
+        "PIP_CERT",
+        "NODE_EXTRA_CA_CERTS",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -100,12 +117,13 @@ class ProxyRoute:
 class NetworkConfig:
     run: StageNetworkPolicy = field(default_factory=StageNetworkPolicy)
     setup: StageNetworkPolicy = field(default_factory=StageNetworkPolicy)
-    transport: Literal["auto", "proxy", "host_tools", "native"] = "auto"
+    transport: Literal["auto", "proxy", "proxy_relay", "host_tools", "native"] = "auto"
     tls_inspection: Literal["all", "selective"] = "all"
     enforcement: Literal["required", "cooperative"] = "required"
     tool_coverage: Literal["managed", "complete"] = "managed"
     gateway_rules: tuple[str, ...] = ()
     proxy_route: ProxyRoute | None = None
+    redact_compressed_echoes: bool = True
 
 
 @dataclass(frozen=True)
@@ -212,6 +230,8 @@ def config_digest_data(config: SandboxConfigV1) -> dict[str, Any]:
         data["network"].pop("gateway_rules")
     if config.network.proxy_route is None:
         data["network"].pop("proxy_route")
+    if config.network.redact_compressed_echoes:
+        data["network"].pop("redact_compressed_echoes")
     for phase in ("setup", "run"):
         if data["network"][phase]["subnets"] is None:
             data["network"][phase].pop("subnets")
@@ -373,6 +393,7 @@ def normalize_sandbox_source(
                 "toolCoverage",
                 "gatewayRules",
                 "proxyRoute",
+                "redactCompressedEchoes",
                 "subnets",
             },
             "sandbox.network",
@@ -575,6 +596,7 @@ def _network(raw: Any) -> NetworkConfig:
             "toolCoverage",
             "gatewayRules",
             "proxyRoute",
+            "redactCompressedEchoes",
         },
         label,
     )
@@ -615,7 +637,7 @@ def _network(raw: Any) -> NetworkConfig:
         setup=_stage(data.get("setup", {}), f"{label}.setup"),
         transport=_choice(
             data.get("transport", "auto"),
-            ("auto", "proxy", "host_tools", "native"),
+            ("auto", "proxy", "proxy_relay", "host_tools", "native"),
             f"{label}.transport",
         ),
         tls_inspection=_choice(
@@ -631,6 +653,9 @@ def _network(raw: Any) -> NetworkConfig:
         ),
         gateway_rules=gateway_rules,
         proxy_route=route,
+        redact_compressed_echoes=_boolean(
+            data.get("redactCompressedEchoes", True), f"{label}.redactCompressedEchoes"
+        ),
     )
     if network.proxy_route is not None and network.transport != "proxy":
         raise ValueError(f"{label}.proxyRoute requires explicit transport: proxy")
@@ -697,18 +722,7 @@ def _credentials(raw: Any) -> tuple[CredentialBinding, ...]:
             env = _text(item.get("env"), f"{label}.env")
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env):
                 raise ValueError(f"{label}.env must be an environment variable name")
-            if env.upper() in {
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "NO_PROXY",
-                "SSL_CERT_FILE",
-                "SSL_CERT_DIR",
-                "REQUESTS_CA_BUNDLE",
-                "CURL_CA_BUNDLE",
-                "NODE_EXTRA_CA_CERTS",
-                "KODER_GATEWAY_ROUTES",
-            }:
+            if env.upper() in FORCED_PROXY_ENVIRONMENT | {"KODER_GATEWAY_ROUTES"}:
                 raise ValueError(f"{label}.env conflicts with managed proxy/TLS configuration")
             if "auth" in item or not (header or body):
                 raise ValueError(
@@ -1034,6 +1048,8 @@ def parse_sandbox_config(data: dict[str, Any]) -> SandboxConfigV1 | None:
     ):
         if step.kind == "fetch_artifact" and step.rule_id not in setup_rules:
             raise ValueError(f"bootstrap fetch_artifact requires a SETUP rule: {step.rule_id}")
-        if step.network == "proxy" and network.transport not in {"auto", "proxy"}:
-            raise ValueError("bootstrap proxy command requires network.transport: auto or proxy")
+        if step.network == "proxy" and network.transport not in {"auto", "proxy", "proxy_relay"}:
+            raise ValueError(
+                "bootstrap proxy command requires network.transport: auto, proxy or proxy_relay"
+            )
     return config

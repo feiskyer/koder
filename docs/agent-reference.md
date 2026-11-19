@@ -82,7 +82,7 @@ guards, so prefer `scripts/test.sh` for broad runs.
 ### CLI Subcommands
 
 Top-level subcommands: `mcp`, `config`, `auth`, `plugin` (alias `plugins`),
-`agents`, `doctor`, `review`, `completion`, `upgrade`, `vault`. Run
+`agents`, `doctor`, `review`, `completion`, `upgrade`, `vault`, `sandbox`. Run
 `uv run koder <subcommand> --help` for its actions. Nested `--help` (for example
 `koder auth login --help`) falls through to the main parser, so read
 `koder_agent/cli.py` for nested flags. Frequently used forms:
@@ -90,6 +90,7 @@ Top-level subcommands: `mcp`, `config`, `auth`, `plugin` (alias `plugins`),
 ```bash
 uv run koder mcp add myserver "python -m server"   # also: add-json, list, get, remove, approve, serve, reset-project-choices
 uv run koder config show --effective               # also: list, path, set, edit, init, validate, export, import
+uv run koder sandbox serve --backend docker        # External Sandbox protocol server over one workspace copy
 uv run koder auth login google                     # providers: google, claude, chatgpt, antigravity, copilot
 uv run koder auth login --token - claude           # token ingest without a browser (stdin or KODER_AUTH_TOKEN)
 uv run koder auth status --json                    # also: list, revoke

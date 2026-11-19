@@ -40,6 +40,7 @@ from .backend_control import (
     BackendExecutionIdentity,
     validate_bounded_read_limits,
 )
+from .config import FORCED_PROXY_ENVIRONMENT
 from .control import ExecutionPlan, Phase, StopResult
 from .enforcement import PolicyEnforcement, sandbox_policy_digest
 from .process_domain import join_source, process_domain_path, run_process_domain
@@ -781,7 +782,7 @@ class BlaxelBackendControl:
             + "assert ctypes.CDLL(None,use_errno=True).prctl(38,1,0,0,0)==0\n"
             "os.setgroups([]);os.setgid(u.pw_gid);os.setuid(u.pw_uid)\n"
             "proxy={k:v for k,v in os.environ.items() if k.upper() in "
-            "{'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','SSL_CERT_FILE','SSL_CERT_DIR','REQUESTS_CA_BUNDLE','CURL_CA_BUNDLE'}}\n"
+            f"{tuple(sorted(FORCED_PROXY_ENVIRONMENT))!r}}}\n"
             f"os.environ.clear();os.environ.update({_CONTROL_ENV!r});os.environ.update(proxy)\n"
             f"os.environ.update({self.workload_environment!r});os.environ['HOME']=u.pw_dir\n"
             "os.execvp(sys.argv[1],sys.argv[1:])\n"

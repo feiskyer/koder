@@ -42,6 +42,7 @@ class AuditEvent:
     scope: str | None = None
     reason: str | None = None  # A fixed reason code, not an exception's message.
     denial_count: int | None = None
+    credential_redacted: bool | None = None  # An injected secret's echo was masked.
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,160 @@
+"""Backend conformance contract identifiers, profiles and the JSON report schema.
+
+A report conforms only when every contract of each selected profile has a
+passing test and nothing was filtered, skipped or expected to fail. Skips
+never stand in for a capability: a run with any of them is partial.
+"""
+
+from __future__ import annotations
+
+import platform
+import sys
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+
+REPORT_SCHEMA = "koder.sandbox.conformance/v1"
+PROFILES = ("core", "stdio", "filesystem", "proxy", "proxy-tls", "resources")
+DEFAULT_PROFILES = ("core",)
+PROFILE_REQUIRES = MappingProxyType({"proxy-tls": ("proxy",)})
+TLS_CLIENTS = ("python", "curl", "node")
+
+
+@dataclass(frozen=True)
+class Contract:
+    id: str
+    profile: str
+    summary: str
+
+
+CONTRACTS: Mapping[str, Contract] = MappingProxyType(
+    {
+        contract.id: contract
+        for contract in (
+            Contract("C-EXEC-01", "core", "Non-login POSIX sh -c execution keeps nonzero exits"),
+            Contract("C-EXEC-02", "core", "stdout and stderr are separate byte-exact streams"),
+            Contract("C-EXEC-03", "core", "Commands inherit no host environment implicitly"),
+            Contract("C-EXEC-04", "core", "Working directories outside the workspace are rejected"),
+            Contract("C-EXEC-05", "core", "A command timeout kills its entire process group"),
+            Contract("C-STDIO-01", "stdio", "Output is readable before any input is written"),
+            Contract("C-STDIO-02", "stdio", "Binary input over 32 KiB arrives intact and in order"),
+            Contract(
+                "C-STDIO-03", "stdio", "close_stdin() half-closes input without ending output"
+            ),
+            Contract(
+                "C-STDIO-04",
+                "stdio",
+                "Workspace revocation wakes a blocked read within 500 ms and reclaims the process",
+            ),
+            Contract("C-FS-01", "filesystem", "Binary file round trips are byte-exact"),
+            Contract("C-FS-02", "filesystem", "Executable modes survive import and restore"),
+            Contract(
+                "C-FS-03", "filesystem", "Bounded reads return a capped prefix or report absence"
+            ),
+            Contract("C-FS-04", "filesystem", "Writes into .git/hooks and .koder are rejected"),
+            Contract(
+                "C-FS-05", "filesystem", "Snapshot persistence and restore keep the B/H/W baseline"
+            ),
+            Contract("C-NET-01", "proxy", "Direct connections that bypass the proxy are blocked"),
+            Contract(
+                "C-NET-02",
+                "proxy",
+                "Allowed GET passes; other methods/paths are denied and audited",
+            ),
+            Contract("C-NET-03", "proxy", "Sealing SETUP closes its long-lived proxy streams"),
+            Contract(
+                "C-TLS-01", "proxy-tls", "Real TLS for Python urllib, curl and Node fetch clients"
+            ),
+            Contract(
+                "C-TLS-02",
+                "proxy-tls",
+                "Placeholders are substituted exactly; forgeries are denied",
+            ),
+            Contract(
+                "C-TLS-03", "proxy-tls", "A redirect to an unauthorized path is denied on re-entry"
+            ),
+            Contract(
+                "C-TLS-04", "proxy-tls", "A real-secret echo is masked to equal length and audited"
+            ),
+            Contract("C-RES-01", "resources", "CPU, memory and PID quotas read back in the guest"),
+            Contract("C-RES-02", "resources", "Stopping confirms deletion of the process domain"),
+        )
+    }
+)
+
+
+def resolve_profiles(selected: Iterable[str]) -> tuple[str, ...]:
+    """Core always runs; profile dependencies are added, never silently dropped."""
+    profiles = {"core", *selected}
+    unknown = profiles - set(PROFILES)
+    if unknown:
+        raise ValueError("unknown conformance profile: " + ", ".join(sorted(unknown)))
+    for profile in tuple(profiles):
+        profiles.update(PROFILE_REQUIRES.get(profile, ()))
+    return tuple(profile for profile in PROFILES if profile in profiles)
+
+
+def contracts_for(profiles: Iterable[str]) -> tuple[str, ...]:
+    selected = set(profiles)
+    return tuple(key for key, contract in CONTRACTS.items() if contract.profile in selected)
+
+
+def build_report(
+    *,
+    backend: str,
+    profiles: Iterable[str],
+    tests: list[dict],
+    exit_code: int,
+    filtered: bool,
+    deselected: int = 0,
+    started_at: str,
+    finished_at: str,
+    target: Mapping[str, object] | None = None,
+) -> dict:
+    profiles = tuple(profiles)
+    required = contracts_for(profiles)
+    outcomes: dict[str, set[str]] = {key: set() for key in required}
+    for test in tests:
+        for contract in test.get("contracts", ()):
+            outcomes.setdefault(contract, set()).add(test["outcome"])
+    status = {
+        key: "passed"
+        if values == {"passed"}
+        else "failed"
+        if "failed" in values
+        else "missing"
+        if not values
+        else "partial"
+        for key, values in outcomes.items()
+    }
+    unknown = sorted(set(outcomes) - set(CONTRACTS))
+    partial = (
+        filtered
+        or not tests
+        or any(test["outcome"] not in {"passed", "failed"} for test in tests)
+        or any(status[key] in {"missing", "partial"} for key in required)
+    )
+    return {
+        "schema": REPORT_SCHEMA,
+        "backend": backend,
+        "profiles": list(profiles),
+        "conforms": exit_code == 0
+        and not partial
+        and not unknown
+        and all(status[key] == "passed" for key in required),
+        "partial_run": partial,
+        "exit_code": exit_code,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "contracts": {key: status[key] for key in sorted(status)},
+        "unknown_contracts": unknown,
+        "tests": tests,
+        "deselected": deselected,
+        "target": dict(target or {}),
+        "runtime": {
+            "python": sys.version.split()[0],
+            "implementation": sys.implementation.name,
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+        },
+    }

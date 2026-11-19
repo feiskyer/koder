@@ -73,7 +73,11 @@ from .backend_control import (
     WorkspaceFilePolicyBackend,
     execution_identity_for,
 )
-from .command_environment import cleanup_environment_file, prepare_command_environment
+from .command_environment import (
+    build_forced_proxy_environment,
+    cleanup_environment_file,
+    prepare_command_environment,
+)
 from .compaction import SandboxCompaction
 from .enforcement import (
     autoapproval_blockers,
@@ -241,6 +245,8 @@ class ManagedSandbox:
         self.enforcement = ()
         self.phase_access = None
         self.proxy = None
+        self._relay = None
+        self.inspector = None
         self._command_activities = {}
         self._command_watchers = set()
         self._turn_activity = None
@@ -1054,6 +1060,26 @@ class ManagedSandbox:
 
             if not isinstance(self.backend_control, ProxyBackendControl):
                 raise BackendControlError("backend has no enforced proxy transport")
+            from .backend_control import RelayProxyBackend
+
+            if isinstance(
+                self.backend_control, RelayProxyBackend
+            ) and await self.backend_control.select_proxy_relay(client, options):
+                from .proxy_relay import ProxyRelayService
+
+                self.proxy = await self.control_runtime.relay_proxy()
+                endpoint = urlsplit(await self.proxy.start())
+                self.backend_control.configure_proxy(
+                    "127.0.0.1", endpoint.port, public_ca=self.proxy.ca_certificate
+                )
+                self._relay = ProxyRelayService(self)
+        if (
+            self.execution_plan is not None
+            and self.execution_plan.network_path == "ForcedProxy"
+            and self._relay is None
+        ):
+            from urllib.parse import urlsplit
+
             proxy_host = await self.backend_control.proxy_host(client)
             route = self.execution_plan.config.network.proxy_route
             self.proxy = await self.control_runtime.proxy_for(
@@ -2460,6 +2486,9 @@ class ManagedSandbox:
         values = dict(self.phase_access.env)
         if self.proxy is not None:
             endpoint = urlsplit(await self.proxy.start())
+            if self._relay is not None:
+                # The guest reaches the host proxy only through its loopback relay.
+                endpoint = urlsplit(await self._relay.url())
             self.control.recheck(self.phase_access.admission)
             auth = (
                 quote(self.phase_access.username, safe="")
@@ -2467,10 +2496,7 @@ class ManagedSandbox:
                 + quote(self.phase_access.password, safe="")
             )
             url = urlunsplit((endpoint.scheme, auth + "@" + endpoint.netloc, "", "", ""))
-            values.update(
-                {name: url for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")}
-            )
-            values.update({"NO_PROXY": "", "no_proxy": ""})
+            values.update(build_forced_proxy_environment(url))
             values.update(self.backend_control.client_environment)
             configured = self.control.plan.config.network.gateway_rules
             if configured:
@@ -2849,7 +2875,8 @@ class ManagedSandbox:
                 admission = self.control.capture(setup=self.control.phase == Phase.SETUP)
                 activity = await self.control.begin_activity(command=True, timeout=timeout)
             session = await self.workspace.start()
-            wrapped = f"cd -- {shlex.quote(directory)} || exit $?\nexec {command}"
+            # Execute in the same root-relative directory that the policy checked.
+            wrapped = f"cd -- {shlex.quote(relative)} || exit $?\nexec {command}"
             environment_file = None
             try:
                 values = await self.workload_environment()
@@ -3335,6 +3362,16 @@ class ManagedSandbox:
         if self._file_bridge is not None:
             try:
                 await self._file_bridge.aclose()
+            except BaseException as error:
+                memory_error = memory_error or error
+        if self._relay is not None:
+            try:
+                await self._relay.aclose()
+            except BaseException as error:
+                memory_error = memory_error or error
+        if self.inspector is not None:
+            try:
+                await self.inspector.aclose()
             except BaseException as error:
                 memory_error = memory_error or error
         if (

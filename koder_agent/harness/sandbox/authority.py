@@ -299,10 +299,18 @@ def constrain_plan(
         if any(bound.config.network.enforcement == "required" for bound in inherited)
         else declared.network.enforcement
     )
+    redact = declared.network.redact_compressed_echoes or any(
+        bound.config.network.redact_compressed_echoes for bound in inherited
+    )
     config = replace(
         declared,
         credentials=tuple(credentials),
         limits=narrow_limits(declared.limits, tuple(bound.config.limits for bound in inherited)),
-        network=replace(declared.network, tool_coverage=coverage, enforcement=enforcement),
+        network=replace(
+            declared.network,
+            tool_coverage=coverage,
+            enforcement=enforcement,
+            redact_compressed_echoes=redact,
+        ),
     )
     return replace(plan, config=config, authority_bounds=inherited, declared_config=declared)
