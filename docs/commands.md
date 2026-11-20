@@ -185,7 +185,7 @@ ignored at runtime and preserved during unrelated runtime-config updates.
 ## CLI Subcommands
 
 `auth`, `mcp`, `config`, `agents`, `plugin` (alias `plugins`), `doctor`,
-`review`, `completion`, and `upgrade` remain available outside the TUI.
+`review`, `completion`, `upgrade`, and `web` remain available outside the TUI.
 
 `koder review` accepts `--base`, `--uncommitted`, `--mode code|security|spec`,
 `--effort`, `--focus`, and a PR reference. It exits with `0` for a complete

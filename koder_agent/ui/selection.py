@@ -38,6 +38,11 @@ def resolve_renderer(
     requested = RendererMode.NEXT
     if not interactive:
         return RendererSelection(requested, RendererMode.PLAIN, "non-interactive")
+    from .frontend import current_frontend
+
+    if current_frontend() is not None:
+        # A bound frontend owns presentation; the terminal type is irrelevant.
+        return RendererSelection(requested, requested, "frontend")
     if env.get("TERM", "").strip().lower() == "dumb":
         return RendererSelection(requested, RendererMode.PLAIN, "dumb-terminal")
     return RendererSelection(requested, requested)

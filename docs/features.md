@@ -8,6 +8,7 @@ This guide is the topic map for the `koder` CLI. Start here when you want to kno
 |---|---|---|
 | First run | [Getting Started](getting-started.md) | Install Koder, configure a model, start a session, and run a safe first task. |
 | Terminal usage | [Interactive TUI](interactive-tui.md) | Prompt controls, slash commands, mentions, shell mode, history, status output, and voice input. |
+| Browser usage | [Web](web.md) | `koder web`: the same sessions, configuration, approvals and commands in a browser, and how access to it is limited. |
 | Models and config | [Configuration Guide](configuration.md) | API keys, OAuth providers, base URLs, reasoning effort, settings bundles, MCP config, and provider examples. |
 | Sessions and memory | [Sessions and Memory](sessions-and-memory.md) | Named sessions, goals, scheduled loops, resume, clear, compact, rewind, memory files, history, and AutoDream. |
 | Agents and teams | [Agents and Teams](agents-and-teams.md) | Project agents, background subagents, `task_delegate`, `/fork`, `/peers`, teammate modes, and shared team memory. |
@@ -24,6 +25,7 @@ This guide is the topic map for the `koder` CLI. Start here when you want to kno
 | Mode | Command | When To Use It |
 |---|---|---|
 | Interactive | `koder` | Daily coding work with live output, slash completion, file mentions, shell mode, and persistent context. |
+| Web | `koder web` | The same interactive sessions in a browser, several at once, shared with the terminal. |
 | Single prompt | `koder "fix this test"` | One task from your shell while still recording the turn in the selected session. |
 | Print mode | `koder --print "summarize"` | Script-friendly output. Pair with `--output-format json` or `stream-json` for automation. |
 | Named session | `koder -s my-project` | Keep a project or topic in a durable conversation thread. |

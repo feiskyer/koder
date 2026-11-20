@@ -565,6 +565,7 @@ def _build_cli_parser(first_arg: Optional[str]) -> argparse.ArgumentParser:
         "completion",
         "upgrade",
         "sandbox",
+        "web",
     ):
         subparsers = parser.add_subparsers(dest="command", help="Available commands")
         create_mcp_subparsers(subparsers)
@@ -578,8 +579,10 @@ def _build_cli_parser(first_arg: Optional[str]) -> argparse.ArgumentParser:
         create_upgrade_subparser(subparsers)
         create_vault_subparsers(subparsers)
         from .harness.cli.sandbox_serve import add_sandbox_arguments
+        from .web.cli import add_web_arguments
 
         add_sandbox_arguments(subparsers)
+        add_web_arguments(subparsers)
     else:
         parser.add_argument(
             "prompt", nargs="*", help="Prompt text (if not provided, starts interactive mode)"
@@ -613,6 +616,8 @@ def _append_subcommand_help(help_text: str) -> str:
         "                      completion <bash|zsh|fish>",
         "  upgrade             Upgrade the koder installation",
         "                      upgrade [--dry-run]",
+        "  web                 Serve the browser client for this machine",
+        "                      web [--host <addr>] [--port <n>] [--no-open]",
         "",
         "Use `koder <command> --help` for subcommand details.",
     ]

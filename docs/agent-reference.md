@@ -82,7 +82,7 @@ guards, so prefer `scripts/test.sh` for broad runs.
 ### CLI Subcommands
 
 Top-level subcommands: `mcp`, `config`, `auth`, `plugin` (alias `plugins`),
-`agents`, `doctor`, `review`, `completion`, `upgrade`, `vault`, `sandbox`. Run
+`agents`, `doctor`, `review`, `completion`, `upgrade`, `vault`, `sandbox`, `web`. Run
 `uv run koder <subcommand> --help` for its actions. Nested `--help` (for example
 `koder auth login --help`) falls through to the main parser, so read
 `koder_agent/cli.py` for nested flags. Frequently used forms:
@@ -105,6 +105,7 @@ uv run koder doctor --json                         # Environment diagnostics
 uv run koder review --uncommitted                  # Headless review; or --base main, or a PR ref like #123
 uv run koder upgrade --dry-run                     # Show upgrade command without running it
 uv run koder completion zsh                        # bash, zsh, or fish
+uv run koder web --no-open                         # Browser client; also --host, --port, --allowed-host, --idle-minutes
 ```
 
 ## Architecture
@@ -164,6 +165,9 @@ koder_agent/
 ├── ui/                # Presentation-only state, renderer provenance, and safe Rich-to-PTK spans
 ├── utils/             # Client setup, system prompts, session helpers, model info/deprecation,
 │                      #   image input, terminal theme
+├── web/               # `koder web`: gateway (server, supervisor, store), wire protocol, history
+│   ├── worker/        #   projection, and the per-session worker (host, prompt, stream, channel)
+│   └── static/        #   Built browser client (source in webui/)
 └── version.py         # Shared lightweight version resolver
 ```
 
@@ -270,6 +274,15 @@ These are ownership and safety contracts established by past fixes. When you cha
 - **Terminal Text Safety**: `ui/segments.py` converts Rich segments directly to inert prompt-toolkit fragments. Keep strings literal, preserve symbolic ANSI colors, and exclude control segments, raw control sequences, hyperlink metadata, and `ZeroWidthEscape`; do not serialize untrusted content to ANSI and parse it back.
 - **Paint-frame Ownership**: `ui/window.py` adapts only matching upstream copy methods on next-owned Window instances, releasing the recursive closure that retains old Screens. Preserve the upstream source guard, BSD notice, cell/cursor parity tests and safe fallback. Do not globally patch prompt-toolkit or disable/freeze garbage collection to meet a UI timing budget.
 - **Renderer Provenance**: TUI scenario launches require an actual first-frame receipt from `ui/selection.py`, with a fresh run nonce and matching requested/effective renderer and interpreter. A visible prompt alone is not proof of a new host; the receipt must report `effective_renderer` `next`.
+
+#### Web
+
+- **One Runtime, Another Frontend**: `koder web` adds no second agent or tool path. A session worker (`web/worker/`) runs `run_harness_session_flow` with a frontend bound through `ui/frontend.py`; `WebPrompt`/`WebHost` implement the surface the flow uses on `InteractivePrompt` and `ui/host.py`. Scheduling, tools, permissions, hooks and persistence stay with their owners. A frontend change must not add a capability the terminal lacks (for example a way to set the permission mode); controls send the same slash commands.
+- **Host Contract Parity**: `WebHost` mirrors the terminal host's input contract: idle submit, steer while running, queue settlement (send after a normal end, hold after an interrupt unless it asked to send), `run_operation` cancellation raising `TerminalOperationCancelledError`, the interrupt ladder (dismiss an open request first; deny a foreground child's request and interrupt its parent), and one decision record per answered approval. Human input arrives only through the task-local `InputPort`; an unanswerable or faulty request is a denial.
+- **Process Per Session**: The runtime keeps process-wide state (`os.chdir`, model environment, the active checkpoint session), so the gateway (`web/supervisor.py`) starts one worker process per live session and never hosts two sessions in one process. The worker's protocol uses private duplicates of stdin/stdout (`web/worker/channel.py`); the public descriptors point at the null device and the worker log. A process that presents through a frontend calls `ui.frontend.claim_process()`, which also sends MCP stdio children's stderr to their log files.
+- **Wire Protocol**: `web/protocol.py` documents the line-delimited JSON messages. The worker does not number events; the supervisor reduces them into a snapshot and assigns `seq`, so a browser joins or resumes with a snapshot plus the events after it. Block order follows `after` within a turn, and records made while a turn ran (a decision, a steer message) precede what the turn shows next. Change the reducer in `web/supervisor.py` and `webui/src/core/store.ts` together.
+- **Gateway Trust**: Everything under `/api` requires the launch token (cookie or bearer). A loopback server answers only to loopback host names; unsafe methods and the event socket must come from the server's own origin. The token link may redirect only to a known client route. `/api/cli` runs `koder` subcommands only and refuses forms that need a terminal. Do not add an endpoint that executes arbitrary programs or reads files outside what a session's own tools would.
+- **Built Client**: `webui/` builds into `koder_agent/web/static/`, which is tracked and shipped in the wheel; `tests/web/test_static.py` fails when `index.html` references a missing asset. Avoid directory names the wheel verifier forbids (`dist`, `build`, `tests`, `tokens`, `profile`).
 
 #### Shell permissions
 

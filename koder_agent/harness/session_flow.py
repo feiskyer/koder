@@ -1762,6 +1762,9 @@ async def run_harness_session_flow(
     from koder_agent.ui.startup import current_startup_terminal
 
     startup_terminal = current_startup_terminal()
+    from koder_agent.ui.frontend import current_frontend
+
+    frontend = current_frontend()
 
     from koder_agent.cli import _build_cli_parser
 
@@ -1799,6 +1802,7 @@ async def run_harness_session_flow(
         "completion",
         "upgrade",
         "sandbox",
+        "web",
     }
     if not is_subcommand:
         from koder_agent.utils import setup_openai_client
@@ -1928,6 +1932,11 @@ async def run_harness_session_flow(
         from koder_agent.harness.cli.headless import handle_upgrade_command
 
         return await handle_upgrade_command(args)
+
+    if args.command == "web":
+        from koder_agent.web.cli import handle_web_command
+
+        return await handle_web_command(args)
 
     if getattr(args, "continue_session", False):
         continued_session_id = await EnhancedSQLiteSession.get_most_recent_session_for_cwd(
@@ -2174,7 +2183,7 @@ async def run_harness_session_flow(
         except ValueError as exc:
             print_reflowable(console, Panel(str(exc), title="Error", border_style="red"))
             return 1
-    else:
+    elif frontend is None:
         stdin_text = _read_piped_stdin()
 
     from koder_agent.core.file_index import ProjectFileIndex
@@ -2182,15 +2191,20 @@ async def run_harness_session_flow(
     from koder_agent.core.scheduler import AgentScheduler
     from koder_agent.harness.permissions.interactive_approver import build_interactive_approver
 
-    interactive_stdin = False
-    try:
-        interactive_stdin = sys.stdin.isatty()
-    except Exception:
-        interactive_stdin = False
+    # A bound frontend is the interactive owner: its channel carries input and
+    # approvals, so neither stdin nor stdout needs to be a terminal.
+    interactive_stdin = frontend is not None
+    interactive_output = frontend is not None
+    if frontend is None:
+        try:
+            interactive_stdin = sys.stdin.isatty()
+        except Exception:
+            interactive_stdin = False
+        interactive_output = sys.stdout.isatty()
 
     defer_channel_bootstrap = _defer_channel_bootstrap_for_tui(
         args,
-        interactive_terminal=interactive_stdin and sys.stdout.isatty(),
+        interactive_terminal=interactive_stdin and interactive_output,
         stdin_text=stdin_text,
         has_stream_json_input=bool(stream_json_messages),
     )
@@ -2469,6 +2483,18 @@ async def run_harness_session_flow(
                 config_service=command_handler.config_service,
             )
             commands_dict = interactive_prompt.commands
+        elif frontend is not None:
+            interactive_prompt = frontend.create_prompt(
+                commands_dict,
+                usage_tracker=scheduler.usage_tracker,
+                session_id=args.session,
+                file_index=file_index,
+                agents=agent_list,
+                config_service=command_handler.config_service,
+                scheduler_state=scheduler_state,
+                command_handler=command_handler,
+                permission_service=permission_service,
+            )
         else:
             interactive_prompt = InteractivePrompt(
                 commands_dict,
@@ -2559,7 +2585,7 @@ async def run_harness_session_flow(
             prompt = _build_prompt_text(prompt_text=prompt_text, stdin_text=stdin_text)
 
         renderer_selection = resolve_renderer(
-            interactive=interactive_stdin and sys.stdout.isatty() and not bool(prompt),
+            interactive=interactive_stdin and interactive_output and not bool(prompt),
         )
         configure_renderer = getattr(interactive_prompt, "configure_renderer", None)
         if configure_renderer is not None:
@@ -3023,7 +3049,7 @@ async def run_harness_session_flow(
                 try:
                     await ensure_terminal(scheduler_state.scheduler)
                     user_input = await interactive_prompt.get_input()
-                    if not user_input and not os.isatty(0):
+                    if not user_input and frontend is None and not os.isatty(0):
                         break
                 except EOFError:
                     break
@@ -3075,6 +3101,14 @@ async def run_harness_session_flow(
                             session_switch = _parse_session_switch(slash_response)
                             if session_switch:
                                 new_session_id, clear_viewport = session_switch
+                                redirect = getattr(
+                                    interactive_prompt, "redirect_session_switch", None
+                                )
+                                if redirect is not None:
+                                    # The frontend's owner opens the target in its
+                                    # own runtime; this one keeps its session.
+                                    await redirect(new_session_id, clear=clear_viewport)
+                                    continue
                                 try:
                                     scheduler = await _switch_active_session(
                                         scheduler_state,
@@ -3193,10 +3227,19 @@ async def run_harness_session_flow(
                                     },
                                     mcp_servers=getattr(scheduler, "_mcp_servers", []),
                                 )
+                                # A frontend may attach images to this submission.
+                                attachments = getattr(
+                                    interactive_prompt, "take_multimodal_input", None
+                                )
+                                turn_arguments = {}
+                                if attachments is not None:
+                                    multimodal_input = attachments(processed_input)
+                                    if multimodal_input is not None:
+                                        turn_arguments["multimodal_input"] = multimodal_input
                                 # Mark response start for timing
                                 interactive_prompt.mark_response_start()
                                 response = await scheduler_state.dispatch_handle(
-                                    processed_input, task_text=user_input
+                                    processed_input, task_text=user_input, **turn_arguments
                                 )
                                 # Mark response complete and notify if long-running
                                 interactive_prompt.mark_response_complete()

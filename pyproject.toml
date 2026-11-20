@@ -146,4 +146,6 @@ exclude = [
     "GEMINI.md",
     "CONTRIBUTING.md",
     "uv.lock",
+    "webui/",
+    ".impeccable/",
 ]

@@ -162,10 +162,12 @@ def _next_terminal_owns_stderr() -> bool:
     output would be written straight over the composer and status line.
     """
     try:
+        from koder_agent.ui.frontend import process_has_frontend
         from koder_agent.ui.output import HostStdout
     except Exception:  # pragma: no cover - UI package unavailable
         return False
-    return isinstance(sys.stderr, HostStdout)
+    # A bound frontend (the web session worker) keeps stderr as its own log.
+    return isinstance(sys.stderr, HostStdout) or process_has_frontend()
 
 
 class _StdioStderrLogMixin:

@@ -53,6 +53,10 @@ unless explicitly requested.
 - `tools/` exposes SDK-facing tools; execution belongs in the owning
   `harness/` or `core/` service. `ui/host.py` owns interactive rendering;
   non-TTY/headless output stays plain.
+- `web/` serves `koder web`: a gateway plus one session worker per live
+  session that runs the same session flow behind `ui/frontend.py`. The
+  client's source is `webui/`; its build in `web/static/` is tracked. See
+  [web client validation](CONTRIBUTING.md#web-client).
 - `version.py` resolves versions without importing LiteLLM. Model consumers
   initialize the SDK through `litellm_cost_map.get_litellm()`.
 
@@ -66,6 +70,7 @@ invariants are required when changing their owning code:
 - [MCP](docs/agent-reference.md#mcp)
 - [Hooks, memory, and sessions](docs/agent-reference.md#hooks-memory-and-sessions)
 - [Terminal UI and output](docs/agent-reference.md#terminal-ui-and-output)
+- [Web](docs/agent-reference.md#web)
 - [Shell permissions](docs/agent-reference.md#shell-permissions)
 - [Agents, tasks, and channels](docs/agent-reference.md#agents-tasks-and-channels)
 

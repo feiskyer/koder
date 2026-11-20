@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Koder</title>
+    <link rel="icon" href="/seal.svg" type="image/svg+xml" />
+    <script>
+      // Apply the stored theme and language before first paint.
+      (function () {
+        try {
+          var theme = localStorage.getItem("koder.theme") || "system";
+          var dark = theme === "dark" || (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+          var lang = localStorage.getItem("koder.lang") || (navigator.language || "en");
+          document.documentElement.lang = /^zh/i.test(lang) ? "zh-CN" : "en";
+        } catch (_) {
+          document.documentElement.dataset.theme = "light";
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

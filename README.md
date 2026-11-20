@@ -134,6 +134,7 @@ Review the current diff for correctness and missing verification.
 | Task | Command |
 |---|---|
 | Open the TUI | `koder` |
+| Open the browser client | `koder web` |
 | Run one prompt | `koder "fix the failing test"` |
 | Print script-friendly output | `koder --print "summarize"` |
 | Use a named session | `koder -s my-project` |
@@ -393,6 +394,7 @@ See [Sandbox Guide](docs/sandbox.md) and [Permissions and Privacy](docs/permissi
 - [Feature Guide](docs/features.md) - topic map for Koder's main user-facing capabilities
 - [Getting Started](docs/getting-started.md) - first install, provider setup, and a safe first session
 - [Interactive TUI](docs/interactive-tui.md) - prompt controls, slash commands, mentions, shell mode, and voice input
+- [Web](docs/web.md) - `koder web`: the same sessions, configuration and approvals in a browser
 - [Configuration Guide](docs/configuration.md) - config files, environment variables, providers, OAuth, and settings bundles
 - [Sessions and Memory](docs/sessions-and-memory.md) - named sessions, goals, scheduled loops, resume, compaction, rewind, memory, and local storage
 - [Agents and Teams](docs/agents-and-teams.md) - background subagents, project agents, teams, teammate modes, and team memory

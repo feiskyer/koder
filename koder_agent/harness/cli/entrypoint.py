@@ -27,6 +27,7 @@ SUBCOMMANDS = {
     "completion",
     "upgrade",
     "sandbox",
+    "web",
 }
 
 

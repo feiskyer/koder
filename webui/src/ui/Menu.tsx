@@ -1,0 +1,107 @@
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+
+export interface MenuItem {
+  label: string;
+  /** Marks the current choice of a group. */
+  checked?: boolean;
+  onSelect: () => void;
+}
+
+export interface MenuGroup {
+  title?: string;
+  items: MenuItem[];
+}
+
+interface Props {
+  label: string;
+  className?: string;
+  groups: MenuGroup[];
+  children: ReactNode;
+  dataMode?: string;
+}
+
+/** A button that opens a short list of choices below it. */
+export function Menu({ label, className = "", groups, children, dataMode }: Props) {
+  const [open, setOpen] = useState(false);
+  const [place, setPlace] = useState<CSSProperties>({});
+  const root = useRef<HTMLSpanElement>(null);
+
+  const toggle = () => {
+    const rect = root.current?.getBoundingClientRect();
+    if (rect && !open) {
+      // Fixed to the viewport: a scrolling list around the button cannot clip it.
+      const upward = rect.bottom > window.innerHeight - 220;
+      setPlace({
+        right: Math.max(8, window.innerWidth - rect.right),
+        ...(upward ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
+      });
+    }
+    setOpen(!open);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    root.current?.querySelector<HTMLButtonElement>('[role^="menuitem"]')?.focus();
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+
+  const onKey = (event: React.KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      setOpen(false);
+      root.current?.querySelector<HTMLButtonElement>(".menu-button")?.focus();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const items = [...(root.current?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]') ?? [])];
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next = (at + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  };
+
+  return (
+    <span className="menu" ref={root} onKeyDown={onKey}>
+      <button
+        className={`menu-button ${className}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={label}
+        data-mode={dataMode}
+        onClick={(event) => {
+          event.stopPropagation();
+          toggle();
+        }}
+      >
+        {children}
+      </button>
+      {open && (
+        <div className="menu-list" role="menu" aria-label={label} style={place}>
+          {groups.map((group, index) => (
+            <div key={index} role="group" aria-label={group.title}>
+              {group.title && <p>{group.title}</p>}
+              {group.items.map((item) => (
+                <button
+                  key={item.label}
+                  role={item.checked === undefined ? "menuitem" : "menuitemradio"}
+                  aria-checked={item.checked}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setOpen(false);
+                    item.onSelect();
+                  }}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </span>
+  );
+}

@@ -1,0 +1,129 @@
+/* Seal: ink, paper, cinnabar. One red, reserved for the human's decision. */
+@font-face {
+  font-family: "Commit Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("@fontsource/commit-mono/files/commit-mono-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Commit Mono";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("@fontsource/commit-mono/files/commit-mono-latin-700-normal.woff2") format("woff2");
+}
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Commit Mono", "SF Mono", ui-monospace, Menlo, Consolas, "PingFang SC",
+    "Microsoft YaHei", monospace;
+
+  /* Fixed scale, ratio about 1.15. */
+  --text-xs: 0.6875rem;
+  --text-sm: 0.75rem;
+  --text-md: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-lg: 1rem;
+  --text-xl: 1.1875rem;
+  --text-2xl: 1.5rem;
+  --mono-sm: 0.71875rem;
+  --mono-md: 0.78125rem;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+
+  --radius-1: 2px;
+  --radius-2: 4px;
+  --radius-3: 6px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --fast: 120ms;
+  --base: 180ms;
+
+  --sidebar-width: 272px;
+  --inspector-width: 320px;
+  --measure: 72ch;
+}
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --paper: #fcfbf9;
+  --paper-2: #f5f3ef;
+  --paper-3: #ece9e3;
+  --rule: #e2ded6;
+  --rule-strong: #cdc7bc;
+  --ink: #1a1816;
+  --ink-2: #57534d;
+  --ink-3: #6f6a63;
+  --cinnabar: #c9301a;
+  --cinnabar-ink: #b02a17;
+  --cinnabar-wash: #fbe9e4;
+  --cinnabar-rule: #eeb9ad;
+  --gold: #8a6212;
+  --gold-fill: #b8862b;
+  --gold-wash: #f8efd9;
+  --gold-rule: #e3cf9c;
+  --on-cinnabar: #fffdfb;
+  --add-wash: #f6ecd0;
+  --del-wash: #fbe3dd;
+  --shadow: 0 1px 2px rgb(40 30 20 / 0.06), 0 8px 24px rgb(40 30 20 / 0.1);
+  --selection: #f3d9b0;
+  /* Agent identity hues: warm and distinct, never green or blue. */
+  --agent-1: #8a6212;
+  --agent-2: #9c3b2a;
+  --agent-3: #6f4a5e;
+  --agent-4: #5c5a55;
+  --agent-5: #a0672c;
+  /* Syntax: ink weights plus the two world colours. */
+  --syn-keyword: #9c3b2a;
+  --syn-string: #7a5a12;
+  --syn-number: #8a4b1c;
+  --syn-comment: #8a857d;
+  --syn-title: #1a1816;
+  --syn-meta: #6f4a5e;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #181513;
+  --paper-2: #1f1b18;
+  --paper-3: #28231f;
+  --rule: #312b26;
+  --rule-strong: #453d36;
+  --ink: #ede7dd;
+  --ink-2: #b5ada1;
+  --ink-3: #91897e;
+  --cinnabar: #e2513a;
+  --cinnabar-ink: #f07a66;
+  --cinnabar-wash: #3a1d17;
+  --cinnabar-rule: #6e3126;
+  --gold: #d9ab58;
+  --gold-fill: #c9963f;
+  --gold-wash: #33281a;
+  --gold-rule: #5c4a26;
+  --on-cinnabar: #1a1412;
+  --add-wash: #342a18;
+  --del-wash: #3b1f1a;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 10px 30px rgb(0 0 0 / 0.5);
+  --selection: #5a4424;
+  --agent-1: #d9ab58;
+  --agent-2: #e98c79;
+  --agent-3: #c9a0b6;
+  --agent-4: #b5ada1;
+  --agent-5: #e0a264;
+  --syn-keyword: #f09a88;
+  --syn-string: #d9b56a;
+  --syn-number: #e3a06a;
+  --syn-comment: #857d72;
+  --syn-title: #ede7dd;
+  --syn-meta: #c9a0b6;
+}

@@ -91,6 +91,24 @@ async def test_stderr_is_unchanged_without_a_next_host(home, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_stderr_goes_to_log_file_in_a_process_that_presents_through_a_frontend(
+    home, monkeypatch
+):
+    from koder_agent.ui import frontend
+
+    calls = []
+    monkeypatch.setattr(server_factory, "stdio_client", _recording_stdio_client(calls))
+    # The web session worker claims its process; stderr there is the worker log.
+    monkeypatch.setattr(frontend, "_process_claimed", True)
+    server = MCPServerFactory._create_stdio_server(_config())
+
+    async with server.create_streams():
+        errlog = calls[0]["errlog"]
+        assert errlog is not None
+        assert errlog.name == str(mcp_stderr_log_path("noisy server"))
+
+
+@pytest.mark.asyncio
 async def test_real_child_stderr_lands_in_log_not_terminal(home, monkeypatch):
     marker = "npm notice run npx from child"
     script = (

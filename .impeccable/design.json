@@ -1,0 +1,272 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-20T13:20:06+00:00",
+  "title": "Design System: Koder Web",
+  "extensions": {
+    "colorMeta": {
+      "cinnabar": {
+        "role": "primary",
+        "displayName": "Cinnabar",
+        "canonical": "#c9301a",
+        "tonalRamp": [
+          "#381914",
+          "#6a271d",
+          "#a13020",
+          "#de361e",
+          "#df6857",
+          "#e1998f",
+          "#e9c6c1",
+          "#f7efed"
+        ]
+      },
+      "gold-fill": {
+        "role": "secondary",
+        "displayName": "Ochre Gold",
+        "canonical": "#b8862b",
+        "tonalRamp": [
+          "#352a18",
+          "#624c24",
+          "#94702d",
+          "#cb9430",
+          "#d2ab64",
+          "#d9c297",
+          "#e6dac5",
+          "#f6f3ee"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#fcfbf9",
+        "tonalRamp": [
+          "#2e291e",
+          "#544933",
+          "#7c6a45",
+          "#a78c54",
+          "#b8a57d",
+          "#cabea6",
+          "#ded8cc",
+          "#f4f3f0"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#1a1816",
+        "tonalRamp": [
+          "#282624",
+          "#48433f",
+          "#68615a",
+          "#887e73",
+          "#a29b93",
+          "#bcb8b3",
+          "#d7d5d3",
+          "#f3f2f2"
+        ]
+      },
+      "rule-strong": {
+        "role": "neutral",
+        "displayName": "Rule",
+        "canonical": "#cdc7bc",
+        "tonalRamp": [
+          "#2a2723",
+          "#4b463c",
+          "#6d6454",
+          "#90836c",
+          "#a89f8e",
+          "#c0bab0",
+          "#d9d6d1",
+          "#f3f3f1"
+        ]
+      },
+      "lacquer-paper": {
+        "role": "neutral",
+        "displayName": "Lacquer",
+        "canonical": "#181513",
+        "tonalRamp": [
+          "#292624",
+          "#49423e",
+          "#6a5f57",
+          "#8c7b6f",
+          "#a59991",
+          "#beb7b2",
+          "#d8d4d2",
+          "#f3f2f2"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "title": {
+        "displayName": "Title",
+        "purpose": "The start page question only."
+      },
+      "message": {
+        "displayName": "Message",
+        "purpose": "What the person sent; request headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Model prose, capped at 72ch."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Controls, lists and captions."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Everything the machine produced or will run."
+      }
+    },
+    "shadows": [
+      {
+        "name": "float",
+        "value": "0 1px 2px rgb(40 30 20 / 0.06), 0 8px 24px rgb(40 30 20 / 0.1)",
+        "purpose": "Menus, completion list, dialogs, palette. Nothing that sits on the page."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Drawer and chevron movement."
+      },
+      {
+        "name": "fast",
+        "value": "120ms",
+        "purpose": "Hover and focus state changes."
+      },
+      {
+        "name": "base",
+        "value": "180ms",
+        "purpose": "The session drawer."
+      },
+      {
+        "name": "press",
+        "value": "170ms",
+        "purpose": "The seal landing on a decision; the one authored motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "panel-overlay",
+        "value": "1100px"
+      },
+      {
+        "name": "drawer",
+        "value": "860px"
+      },
+      {
+        "name": "phone",
+        "value": "520px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The main action of a panel or dialog. Paper with a ruled edge; never filled with ink.",
+      "html": "<button class=\"ds-btn-primary\">New session</button>",
+      "css": ".ds-btn-primary { height: 32px; padding: 0 12px; border: 1px solid var(--rule-strong, #cdc7bc); border-radius: 4px; background: var(--paper, #fcfbf9); color: var(--ink, #1a1816); font: 600 13px -apple-system, 'Segoe UI', sans-serif; cursor: pointer; transition: border-color 120ms; } .ds-btn-primary:hover { border-color: var(--ink, #1a1816); } .ds-btn-primary:focus-visible { outline: 2px solid var(--ink, #1a1816); outline-offset: 2px; }"
+    },
+    {
+      "name": "Send button",
+      "kind": "button",
+      "refersTo": "button-send",
+      "description": "Sending is the person's own word, so it takes the seal's colour. The only filled button.",
+      "html": "<button class=\"ds-btn-send\">Send</button>",
+      "css": ".ds-btn-send { height: 32px; padding: 0 12px; border: 1px solid var(--cinnabar, #c9301a); border-radius: 4px; background: var(--cinnabar, #c9301a); color: var(--on-cinnabar, #fffdfb); font: 600 13px -apple-system, 'Segoe UI', sans-serif; cursor: pointer; transition: background 120ms; } .ds-btn-send:hover { background: var(--cinnabar-ink, #b02a17); border-color: var(--cinnabar-ink, #b02a17); } .ds-btn-send:focus-visible { outline: 2px solid var(--ink, #1a1816); outline-offset: 2px; }"
+    },
+    {
+      "name": "Chip",
+      "kind": "chip",
+      "refersTo": "chip",
+      "description": "Header fact that opens a menu: model and effort, permission mode.",
+      "html": "<button class=\"ds-chip\"><b>gpt-5.1-codex</b> · high</button>",
+      "css": ".ds-chip { height: 24px; padding: 0 8px; border: 1px solid var(--rule, #e2ded6); border-radius: 4px; background: none; color: var(--ink-2, #57534d); font: 12px/22px -apple-system, 'Segoe UI', sans-serif; cursor: pointer; transition: border-color 120ms; } .ds-chip b { color: var(--ink, #1a1816); font-weight: 600; } .ds-chip:hover { border-color: var(--ink, #1a1816); }"
+    },
+    {
+      "name": "Plate",
+      "kind": "card",
+      "refersTo": "plate",
+      "description": "A tool result: caption row (verb, subject, facts) over the machine's text.",
+      "html": "<section class=\"ds-plate\"><header><b>Ran</b><span>bash scripts/test.sh -q</span><i>exit 1</i></header><pre>1 failed, 23 passed in 4.81s</pre></section>",
+      "css": ".ds-plate { border: 1px solid var(--rule, #e2ded6); border-radius: 4px; overflow: hidden; font-family: -apple-system, 'Segoe UI', sans-serif; } .ds-plate header { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--rule, #e2ded6); background: var(--paper-2, #f5f3ef); font-size: 13px; } .ds-plate header b { font-weight: 600; color: var(--ink, #1a1816); } .ds-plate header span { flex: 1; color: var(--ink-2, #57534d); font: 11.5px 'Commit Mono', ui-monospace, Menlo, monospace; } .ds-plate header i { padding: 0 5px; border: 1px solid var(--cinnabar-rule, #eeb9ad); border-radius: 2px; color: var(--cinnabar-ink, #b02a17); font: normal 11px 'Commit Mono', ui-monospace, Menlo, monospace; } .ds-plate pre { margin: 0; padding: 8px 12px; color: var(--ink-2, #57534d); font: 11.5px/1.55 'Commit Mono', ui-monospace, Menlo, monospace; }"
+    },
+    {
+      "name": "Request card",
+      "kind": "custom",
+      "refersTo": "request-card",
+      "description": "A pending approval: the action, the exact command, the runtime's answers with their keys, and an empty seal frame.",
+      "html": "<div class=\"ds-request\"><header><div><h2>Run shell command</h2><p>Mutating git command</p></div><svg width=\"36\" height=\"36\" viewBox=\"0 0 32 32\"><rect x=\"2.5\" y=\"2.5\" width=\"27\" height=\"27\" rx=\"3\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/></svg></header><pre>git commit -am \"fix(scheduler): await stream settlement\"</pre><ol><li class=\"ds-on\"><kbd>y</kbd>Yes, once</li><li><kbd>n</kbd>No, and tell Koder what to do instead</li></ol></div>",
+      "css": ".ds-request { display: grid; gap: 10px; padding: 14px 16px; border: 1.5px solid var(--cinnabar, #c9301a); border-radius: 6px; background: var(--paper, #fcfbf9); color: var(--ink, #1a1816); font: 13px -apple-system, 'Segoe UI', sans-serif; } .ds-request header { display: flex; justify-content: space-between; color: var(--cinnabar, #c9301a); } .ds-request h2 { margin: 0; font-size: 16px; font-weight: 650; color: var(--ink, #1a1816); } .ds-request p { margin: 0; color: var(--ink-2, #57534d); } .ds-request pre { margin: 0; padding: 8px 10px; border: 1px solid var(--rule, #e2ded6); border-radius: 4px; background: var(--paper-2, #f5f3ef); font: 11.5px/1.55 'Commit Mono', ui-monospace, Menlo, monospace; } .ds-request ol { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 0; padding: 0; list-style: none; } .ds-request li { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border: 1px solid var(--rule, #e2ded6); border-radius: 4px; } .ds-request li.ds-on { border-color: var(--cinnabar, #c9301a); background: var(--cinnabar-wash, #fbe9e4); } .ds-request kbd { min-width: 1.5em; padding: 0 0.4em; border: 1px solid var(--rule-strong, #cdc7bc); border-bottom-width: 2px; border-radius: 4px; background: var(--paper, #fcfbf9); color: var(--ink-2, #57534d); font: 11px/1.5 'Commit Mono', ui-monospace, Menlo, monospace; text-align: center; }"
+    },
+    {
+      "name": "Decision record",
+      "kind": "custom",
+      "refersTo": "request-card",
+      "description": "One line left in the transcript for each answered approval, under the seal's impression.",
+      "html": "<p class=\"ds-decision\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 32 32\"><rect x=\"2.5\" y=\"2.5\" width=\"27\" height=\"27\" rx=\"3\" fill=\"var(--cinnabar, #c9301a)\"/><path d=\"M9.5 16.5l4.5 4.5 8.5-10\" fill=\"none\" stroke=\"var(--on-cinnabar, #fffdfb)\" stroke-width=\"2.6\" stroke-linecap=\"square\"/></svg>Allowed once: run_shell git commit</p>",
+      "css": ".ds-decision { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--ink, #1a1816); font: 13px -apple-system, 'Segoe UI', sans-serif; }"
+    },
+    {
+      "name": "Session row",
+      "kind": "nav",
+      "refersTo": "session-row-current",
+      "description": "A session in the list: state mark, title, time; the current one is a ruled paper box.",
+      "html": "<button class=\"ds-row\"><i></i><span>Fix flaky scheduler cancel test</span><time>now</time></button>",
+      "css": ".ds-row { display: grid; grid-template-columns: 12px 1fr auto; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 0; border-radius: 4px; background: var(--paper, #fcfbf9); box-shadow: inset 0 0 0 1px var(--rule-strong, #cdc7bc); color: var(--ink, #1a1816); font: 600 13px -apple-system, 'Segoe UI', sans-serif; text-align: left; cursor: pointer; } .ds-row i { width: 8px; height: 8px; border-radius: 50%; background: var(--gold-fill, #b8862b); } .ds-row time { color: var(--ink-3, #6f6a63); font: 400 11px 'Commit Mono', ui-monospace, Menlo, monospace; } .ds-row:focus-visible { outline: 2px solid var(--ink, #1a1816); outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The agent proposes; the developer seals.",
+    "overview": "Koder Web is a workbench for supervising a coding agent: read what it did, decide, steer. Approving is the one act only the person performs, so it is the one thing the interface marks in colour. The world is seal, ink and paper: a near-neutral paper ground, soft-black ink for text and hairlines, square corners, one cinnabar red, and ochre gold for work in progress. There is no green, blue or violet anywhere.",
+    "keyCharacteristics": [
+      "One cinnabar red, reserved for the person's acts, pending decisions and failures",
+      "Ink for text and lines only; no ink-filled surfaces or buttons",
+      "System sans for what people and the model write, Commit Mono for what the machine produces",
+      "Flat page: a rule or a paper tone separates; shadow only on what floats",
+      "Every decision stays in the transcript under a square seal impression"
+    ],
+    "rules": [
+      {
+        "name": "Ink is drawn, never flooded",
+        "body": "Ink is for text and lines. No surface, button or badge is filled with ink.",
+        "section": "colors"
+      },
+      {
+        "name": "One red, one meaning",
+        "body": "If an element is red, the person did it, must do it, or something failed.",
+        "section": "colors"
+      },
+      {
+        "name": "Diffs without green",
+        "body": "Added lines carry a gold wash and a plus; removed lines a cinnabar wash and a minus.",
+        "section": "colors"
+      },
+      {
+        "name": "Mono means machine",
+        "body": "If a string could be pasted into a shell or a file, it is mono. Interface labels never are.",
+        "section": "typography"
+      },
+      {
+        "name": "A line or a tone, not both",
+        "body": "A surface is separated by a rule or by a change of paper tone. Shadow is reserved for what floats.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do take every colour, radius and space from a token.",
+      "Do keep cinnabar for the person's acts, pending decisions and failures.",
+      "Do state status in words as well as colour.",
+      "Do send the terminal's own command from a control."
+    ],
+    "donts": [
+      "Don't fill a surface or button with ink.",
+      "Don't use green, blue or violet, including for links, success, diffs or syntax.",
+      "Don't add gradients, glass, coloured side stripes, or shadows on things that do not float.",
+      "Don't nest a bordered box inside a bordered box."
+    ]
+  }
+}

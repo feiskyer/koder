@@ -190,3 +190,10 @@ __marimo__/
 .koder/
 /.mcp.json
 agent-output/
+
+# Koder Web client
+node_modules/
+# Design round scratch (the direction contract under surfaces/ is tracked)
+.impeccable/mocks/
+.impeccable/questions/
+.impeccable/review/

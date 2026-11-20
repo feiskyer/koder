@@ -224,6 +224,42 @@ output, which may contain credentials. Turn, pane, and post-assertion captures
 remain separate. Each completed run replaces or clears its own exception record,
 so an older error record does not survive a successful rerun.
 
+### Web Client
+
+The browser client's source is `webui/` (React, TypeScript, Vite). Its build
+output is `koder_agent/web/static/`, which is tracked so that a wheel or a Git
+install serves the client without Node. After changing `webui/`, rebuild and
+commit both:
+
+```bash
+npm --prefix webui install
+npm --prefix webui run build      # type-checks, then writes koder_agent/web/static/
+npm --prefix webui run dev        # dev server; proxies /api to `koder web` on port 7654
+```
+
+`tests/web/` covers the session worker, the gateway and the built client's
+completeness under the isolated runner. Behaviour in a real browser is
+validated by scenarios:
+
+```bash
+uv run --no-project --with playwright==1.65.1 \
+    python scripts/web_feature_scenarios.py --output-dir /tmp/koder-web-evidence
+uv run --no-project --with playwright==1.65.1 \
+    python scripts/web_feature_scenarios.py --list          # what runs and what does not apply
+```
+
+The runner needs the system Chrome and uses the checkout's `.venv` as the
+runtime under test (`--runtime-python` selects another). It runs every
+terminal scenario from `tests/e2e/tui_feature_scenarios.json` that does not
+depend on a terminal, with the same fixtures, turns and post-assertions, and
+the web's own scenarios from `tests/e2e/web_feature_scenarios.json`. That file
+also records which terminal scenarios are excluded and why, and where only the
+wording of an expectation differs. A scenario whose steps need a terminal
+(cursor keys, resizing, tmux panes, process-ownership fixtures) is listed as
+skipped with the reason, not silently dropped. Each scenario writes its turn
+captures, a screenshot of a failed turn, the gateway log and the session
+process logs under the output directory, and `report.json` summarizes the run.
+
 ### Code Quality Standards
 
 1. **Type Hints**: Use type annotations for function parameters and return values

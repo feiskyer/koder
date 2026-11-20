@@ -1,0 +1,1005 @@
+{
+  "version": 1,
+  "about": "How the terminal scenarios in tui_feature_scenarios.json apply to the web client, and scenarios for what only the web has. Run with scripts/web_feature_scenarios.py.",
+  "tui": {
+    "excluded": {
+      "features/next-startup-invalid-options": "Asserts the terminal's startup error for invalid launch flags. The web refuses the same options when the session is created (HTTP 400), covered by tests/web/test_server.py.",
+      "features/builtin-catalog-cleanup": "Its fixture asserts 58 registered commands; the registry on this branch point has 59 without any web change, so the same step fails in the terminal runner."
+    },
+    "overrides": {
+      "slash_commands/config": {
+        "why": "The model appears in the header chip, not in a status line padded with a leading space.",
+        "turns": {
+          "3": {
+            "expect_all-": [
+              " claude-sonnet-4-6 · "
+            ],
+            "expect_all+": [
+              "claude-sonnet-4-6 · "
+            ],
+            "expect_tail_all": [
+              "claude-sonnet-4-6 · "
+            ]
+          },
+          "6": {
+            "expect_all-": [
+              " gpt-4.1 · "
+            ],
+            "expect_all+": [
+              "gpt-4.1 · "
+            ],
+            "expect_tail_all": [
+              "gpt-4.1 · "
+            ]
+          }
+        }
+      },
+      "features/next-ux-help-markup": {
+        "why": "The arrival notice is a line of text; the terminal draws a rule after it.",
+        "turns": {
+          "2": {
+            "expect_regex": [
+              "(?m)^Cleared · new session"
+            ]
+          }
+        }
+      },
+      "features/next-p7-steer-tool-boundary": {
+        "why": "Editing a queued message is a button here, not the alt+up key the terminal hint names.",
+        "turns": {
+          "1": {
+            "expect_all-": [
+              "esc interrupt and send · alt+↑ edit"
+            ]
+          },
+          "4": {
+            "expect_all-": [
+              "esc interrupt and send · alt+↑ edit"
+            ]
+          }
+        }
+      },
+      "features/next-p7-esc-interrupt-send": {
+        "why": "Editing a queued message is a button here, not the alt+up key the terminal hint names.",
+        "turns": {
+          "1": {
+            "expect_all-": [
+              "esc interrupt and send · alt+↑ edit"
+            ]
+          }
+        }
+      },
+      "features/next-p7-ctrl-c-keeps-held": {
+        "why": "Editing a queued message is a button here, not the alt+up key the terminal hint names.",
+        "turns": {
+          "1": {
+            "expect_all-": [
+              "esc interrupt and send · alt+↑ edit"
+            ]
+          },
+          "2": {
+            "expect_all-": [
+              "Queued (1) · enter send · alt+↑ edit"
+            ],
+            "expect_all+": [
+              "Queued (1) · enter send"
+            ]
+          }
+        }
+      },
+      "features/next-p7-subagent-approval": {
+        "why": "Stopping the parent turn is the Stop button; there is no ctrl+c hint to show.",
+        "turns": {
+          "0": {
+            "expect_all-": [
+              "ctrl+c interrupt"
+            ]
+          },
+          "3": {
+            "expect_all-": [
+              "ctrl+c interrupt"
+            ]
+          }
+        }
+      },
+      "features/next-parent-queue-owner": {
+        "why": "The delegated group is a block with one row per agent instead of an indented tree.",
+        "turns": {
+          "1": {
+            "expect_regex": [
+              "(?m)^Delegated 2 tasks[^\\n]*\\n(?:[^\\n]* Done · 1 tool use\\b[^\\n]*\\n){2}"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "web": {
+    "approval-by-click": {
+      "validation_level": "acceptance",
+      "purpose": "Answer approval requests with the pointer: allow one command, deny the next, and keep both decisions in the transcript.",
+      "acceptance_criteria": [
+        "a guarded shell command opens an approval with its command and answers",
+        "clicking the allow answer runs the command and records the decision",
+        "clicking the deny answer blocks the command and records the denial",
+        "only the approved command changed the workspace"
+      ],
+      "acceptance_artifacts": [
+        "approval captures",
+        "decision records",
+        "workspace file"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_SMALL_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-web-key",
+        "KODER_NO_UPDATE_CHECK": "1",
+        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "NO_PROXY": "*"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "UX_FIXTURE_UNUSED",
+        "log_file": "$HOME/web-approval-by-click-provider.jsonl",
+        "ready_file": "$HOME/web-approval-by-click-provider.ready",
+        "scenario": "ux_script"
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/sample.txt",
+          "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n"
+        }
+      ],
+      "cli_args": [
+        "--session",
+        "web-approval-click"
+      ],
+      "post_assertions": [
+        {
+          "file_contains": [
+            "$REPO/approved.txt",
+            "hello"
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "Run the approved shell UX_SHELL",
+          "timeout": 30,
+          "expect_all": [
+            "Run shell command",
+            "echo hello > approved.txt && rm -rf ./tmp-scratch",
+            "Allow this command?",
+            "waiting for approval"
+          ],
+          "expect_selector": [
+            ".dock .request .seal-empty"
+          ]
+        },
+        {
+          "click": ".dock .request .choices button[data-verdict='allow']",
+          "timeout": 30,
+          "expect_all": [
+            "Allowed once: run_shell echo hello > approved.txt",
+            "UX_SHELL_FINAL"
+          ],
+          "expect_no_selector": [
+            ".dock .request"
+          ],
+          "expect_selector": [
+            ".decision[data-verdict='allow'] .seal-allow"
+          ]
+        },
+        {
+          "send": "Run it again UX_SHELL",
+          "timeout": 30,
+          "expect_all": [
+            "Allow this command?"
+          ]
+        },
+        {
+          "click": ".dock .request .choices button[data-verdict='deny']",
+          "timeout": 30,
+          "expect_all": [
+            "Denied: run_shell echo hello > approved.txt"
+          ],
+          "expect_no_selector": [
+            ".dock .request"
+          ],
+          "expect_selector": [
+            ".decision[data-verdict='deny'] .seal-deny"
+          ]
+        }
+      ]
+    },
+    "reload-mid-turn": {
+      "validation_level": "acceptance",
+      "purpose": "Reload the page while a turn is streaming and rejoin it: nothing is lost, duplicated or restarted.",
+      "acceptance_criteria": [
+        "a streaming turn is visible before the reload",
+        "after the reload the same turn continues to its end",
+        "text streamed before the reload appears exactly once",
+        "the provider received one request for the turn"
+      ],
+      "acceptance_artifacts": [
+        "captures before and after the reload",
+        "provider request log"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_SMALL_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-web-key",
+        "KODER_NO_UPDATE_CHECK": "1",
+        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "NO_PROXY": "*"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "UX_FIXTURE_UNUSED",
+        "log_file": "$HOME/web-reload-mid-turn-provider.jsonl",
+        "ready_file": "$HOME/web-reload-mid-turn-provider.ready",
+        "scenario": "ux_script"
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/sample.txt",
+          "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n"
+        }
+      ],
+      "cli_args": [
+        "--session",
+        "web-reload"
+      ],
+      "post_assertions": [
+        {
+          "file_occurrences": [
+            "$HOME/web-reload-mid-turn-provider.jsonl",
+            {
+              "\"script\": \"SLOW\"": 1
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "Stream slowly please UX_SLOW",
+          "timeout": 30,
+          "expect_all": [
+            "UX_SLOW line 02"
+          ],
+          "expect_not": [
+            "UX_SLOW_END"
+          ],
+          "expect_selector": [
+            ".main.session[data-mode='running']"
+          ]
+        },
+        {
+          "reload": true,
+          "timeout": 90,
+          "expect_all": [
+            "UX_SLOW line 01",
+            "UX_SLOW_END",
+            "Turn finished"
+          ],
+          "expect_occurrences": {
+            "UX_SLOW line 01:": 1,
+            "UX_SLOW_END": 1
+          }
+        },
+        {
+          "send": "/status",
+          "expect_regex": [
+            "(?m)^\\s*Session\\s+web-reload"
+          ]
+        }
+      ]
+    },
+    "session-switch": {
+      "validation_level": "acceptance",
+      "purpose": "Work in two sessions side by side: start a second one from the start page and move between them from the session list.",
+      "acceptance_criteria": [
+        "a second session starts from the start page while the first stays alive",
+        "the session list shows both by title",
+        "selecting a session shows only its own transcript"
+      ],
+      "acceptance_artifacts": [
+        "session list capture",
+        "transcript captures of both sessions"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "cli_args": [
+        "--session",
+        "web-switch-alpha"
+      ],
+      "post_assertions": [
+        {
+          "sqlite_contains": [
+            "$HOME/.koder/koder.db",
+            "select title from session_metadata order by title",
+            [
+              "alpha-session",
+              "beta-session"
+            ]
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "/rename alpha-session",
+          "expect_all": [
+            "Session renamed to: alpha-session"
+          ]
+        },
+        {
+          "start": "/rename beta-session",
+          "timeout": 60,
+          "expect_all": [
+            "Session renamed to: beta-session"
+          ],
+          "expect_not": [
+            "alpha-session"
+          ],
+          "expect_page_all": [
+            "alpha-session"
+          ]
+        },
+        {
+          "click": ".sidebar .session-row:has-text('alpha-session')",
+          "timeout": 20,
+          "expect_all": [
+            "Session renamed to: alpha-session"
+          ],
+          "expect_not": [
+            "Session renamed to: beta-session"
+          ],
+          "expect_page_all": [
+            "beta-session"
+          ],
+          "expect_url": "/s/web-switch-alpha$"
+        },
+        {
+          "send": "/session",
+          "expect_all": [
+            "title: alpha-session"
+          ]
+        }
+      ]
+    },
+    "rename-in-browser": {
+      "validation_level": "acceptance",
+      "purpose": "Rename a session by editing its title in the header; the shared session store has the new title.",
+      "acceptance_criteria": [
+        "the header title becomes an editable field",
+        "the new title shows in the header and the session list",
+        "the terminal's session store holds the new title"
+      ],
+      "acceptance_artifacts": [
+        "header capture",
+        "SQLite title row"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "cli_args": [
+        "--session",
+        "web-rename"
+      ],
+      "post_assertions": [
+        {
+          "sqlite_contains": [
+            "$HOME/.koder/koder.db",
+            "select title from session_metadata where session_id = 'web-rename'",
+            [
+              "renamed-in-browser"
+            ]
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "/status",
+          "expect_regex": [
+            "(?m)^Status\\s*$"
+          ]
+        },
+        {
+          "click": ".topbar .title",
+          "expect_selector": [
+            ".topbar .title-input"
+          ]
+        },
+        {
+          "fill": [
+            ".topbar .title-input",
+            "renamed-in-browser"
+          ],
+          "press": "Enter",
+          "timeout": 20,
+          "expect_no_selector": [
+            ".topbar .title-input"
+          ],
+          "expect_page_all": [
+            "renamed-in-browser"
+          ],
+          "expect_selector": [
+            ".sidebar .session-row:has-text('renamed-in-browser')"
+          ]
+        },
+        {
+          "send": "/session",
+          "expect_all": [
+            "title: renamed-in-browser"
+          ]
+        }
+      ]
+    },
+    "delete-in-browser": {
+      "validation_level": "acceptance",
+      "purpose": "Delete a session from its header: its runtime stops, it leaves the list, and its stored history is gone.",
+      "acceptance_criteria": [
+        "deleting asks for confirmation",
+        "the page returns to the start page",
+        "the session is no longer listed",
+        "the session store has no rows for it"
+      ],
+      "acceptance_artifacts": [
+        "start page capture",
+        "SQLite row counts"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "cli_args": [
+        "--session",
+        "web-delete"
+      ],
+      "post_assertions": [
+        {
+          "sqlite_contains": [
+            "$HOME/.koder/koder.db",
+            "select count(*) from session_metadata where session_id = 'web-delete'",
+            [
+              "0"
+            ]
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "/rename doomed-session",
+          "expect_all": [
+            "Session renamed to: doomed-session"
+          ],
+          "expect_selector": [
+            ".sidebar .session-row:has-text('doomed-session')"
+          ]
+        },
+        {
+          "click": ".topbar button[aria-label='Delete']",
+          "timeout": 60,
+          "expect_url": "^/$",
+          "expect_page_not": [
+            "doomed-session"
+          ],
+          "expect_selector": [
+            ".welcome"
+          ]
+        }
+      ]
+    },
+    "image-attach": {
+      "validation_level": "acceptance",
+      "purpose": "Attach an image to a message; the turn's model input carries it and the transcript says so.",
+      "acceptance_criteria": [
+        "a chosen image shows as an attachment before sending",
+        "the sent message is marked as carrying one image",
+        "the stored model input contains an image part"
+      ],
+      "acceptance_artifacts": [
+        "composer capture",
+        "transcript capture",
+        "stored session item"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_SMALL_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-web-key",
+        "KODER_NO_UPDATE_CHECK": "1",
+        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "NO_PROXY": "*"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "UX_FIXTURE_UNUSED",
+        "log_file": "$HOME/web-image-attach-provider.jsonl",
+        "ready_file": "$HOME/web-image-attach-provider.ready",
+        "scenario": "ux_script"
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/sample.txt",
+          "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n"
+        }
+      ],
+      "cli_args": [
+        "--session",
+        "web-image"
+      ],
+      "post_assertions": [
+        {
+          "sqlite_contains": [
+            "$HOME/.koder/koder.db",
+            "select message_data from agent_messages where session_id = 'web-image'",
+            [
+              "input_image",
+              "data:image/png;base64,"
+            ]
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "attach_image": "tests/fixtures/web/pixel.png",
+          "send": "What is in this picture?",
+          "timeout": 30,
+          "expect_all": [
+            "UX_DEFAULT_REPLY"
+          ],
+          "expect_page_all": [
+            "1 image attached"
+          ]
+        }
+      ]
+    },
+    "shared-with-terminal": {
+      "validation_level": "acceptance",
+      "purpose": "A session created by the terminal CLI opens in the browser with its history and continues there, in the same store.",
+      "acceptance_criteria": [
+        "a session run by `koder -p` exists before the browser opens it",
+        "the browser shows that session's stored conversation without starting a runtime",
+        "a message sent from the browser continues the same session",
+        "the shared store holds both the terminal's and the browser's turns"
+      ],
+      "acceptance_artifacts": [
+        "terminal run capture",
+        "stored-history capture",
+        "continued-turn capture",
+        "SQLite message rows"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_SMALL_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-web-key",
+        "KODER_NO_UPDATE_CHECK": "1",
+        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "NO_PROXY": "*"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "UX_FIXTURE_UNUSED",
+        "log_file": "$HOME/web-shared-with-terminal-provider.jsonl",
+        "ready_file": "$HOME/web-shared-with-terminal-provider.ready",
+        "scenario": "ux_script"
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/sample.txt",
+          "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n"
+        }
+      ],
+      "cli_args": [
+        "--session",
+        "web-shared-driver"
+      ],
+      "post_assertions": [
+        {
+          "sqlite_contains": [
+            "$HOME/.koder/koder.db",
+            "select message_data from agent_messages where session_id = 'made-in-terminal' order by id",
+            [
+              "TERMINAL_FIRST_TURN",
+              "BROWSER_SECOND_TURN"
+            ]
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "!koder --session made-in-terminal -p \"TERMINAL_FIRST_TURN\"",
+          "timeout": 90,
+          "expect_all": [
+            "UX_DEFAULT_REPLY"
+          ]
+        },
+        {
+          "goto": "/s/made-in-terminal",
+          "timeout": 30,
+          "expect_all": [
+            "TERMINAL_FIRST_TURN",
+            "UX_DEFAULT_REPLY"
+          ],
+          "expect_selector": [
+            ".main.session[data-mode='stored']"
+          ]
+        },
+        {
+          "send": "BROWSER_SECOND_TURN",
+          "timeout": 90,
+          "expect_all": [
+            "UX_DEFAULT_REPLY",
+            "Turn finished"
+          ],
+          "expect_occurrences": {
+            "UX_DEFAULT_REPLY": 2
+          },
+          "expect_page_all": [
+            "TERMINAL_FIRST_TURN",
+            "BROWSER_SECOND_TURN"
+          ]
+        }
+      ]
+    },
+    "zh-interface": {
+      "validation_level": "acceptance",
+      "purpose": "With a Chinese browser the interface is in Simplified Chinese while runtime output stays as produced.",
+      "acceptance_criteria": [
+        "navigation and composer copy are in Simplified Chinese",
+        "command output is unchanged",
+        "switching the language in the sidebar changes the copy at once"
+      ],
+      "acceptance_artifacts": [
+        "page captures in both languages"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "locale": "zh-CN",
+      "turns": [
+        {
+          "send": "/status",
+          "expect_regex": [
+            "(?m)^Status\\s*$"
+          ],
+          "expect_page_all": [
+            "新建会话",
+            "设置",
+            "回车发送",
+            "计划"
+          ],
+          "expect_page_not": [
+            "New session"
+          ]
+        },
+        {
+          "click": ".sidebar .lang button:has-text('EN')",
+          "expect_page_all": [
+            "New session",
+            "Settings"
+          ],
+          "expect_page_not": [
+            "新建会话"
+          ]
+        }
+      ]
+    },
+    "phone-viewport": {
+      "validation_level": "acceptance",
+      "purpose": "On a phone-sized viewport the session works in one column and the session list opens as a drawer.",
+      "acceptance_criteria": [
+        "the composer and transcript fit the viewport without horizontal scrolling",
+        "the session list is closed until its button is used",
+        "an approval can be answered"
+      ],
+      "acceptance_artifacts": [
+        "phone captures"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_SMALL_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-web-key",
+        "KODER_NO_UPDATE_CHECK": "1",
+        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "NO_PROXY": "*"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "UX_FIXTURE_UNUSED",
+        "log_file": "$HOME/web-phone-viewport-provider.jsonl",
+        "ready_file": "$HOME/web-phone-viewport-provider.ready",
+        "scenario": "ux_script"
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/sample.txt",
+          "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n"
+        }
+      ],
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "cli_args": [
+        "--session",
+        "web-phone"
+      ],
+      "post_assertions": [
+        {
+          "file_contains": [
+            "$REPO/approved.txt",
+            "hello"
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "Run the approved shell UX_SHELL",
+          "timeout": 30,
+          "expect_all": [
+            "Allow this command?"
+          ],
+          "expect_no_selector": [
+            ".app[data-nav='open']"
+          ]
+        },
+        {
+          "click": ".dock .request .choices button[data-verdict='allow']",
+          "timeout": 30,
+          "expect_all": [
+            "Allowed once: run_shell",
+            "UX_SHELL_FINAL"
+          ]
+        },
+        {
+          "click": ".topbar .nav-toggle",
+          "expect_selector": [
+            ".app[data-nav='open']"
+          ]
+        }
+      ]
+    },
+    "settings-console": {
+      "validation_level": "acceptance",
+      "purpose": "Run koder management commands from the settings page; anything that is not a koder command is refused.",
+      "acceptance_criteria": [
+        "a preset runs the CLI command and shows its output",
+        "a typed command runs the same way",
+        "a non-koder command is refused with the reason and nothing runs"
+      ],
+      "acceptance_artifacts": [
+        "settings page captures"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "turns": [
+        {
+          "goto": "/settings",
+          "expect_page_all": [
+            "Koder commands",
+            "config show"
+          ]
+        },
+        {
+          "click": ".presets button:has-text('config path')",
+          "timeout": 60,
+          "expect_page_all": [
+            ".koder/config.yaml"
+          ],
+          "expect_no_selector": [
+            ".cli-run .plate-meta[data-status='running']"
+          ]
+        },
+        {
+          "fill": [
+            "#cli-input",
+            "doctor --json"
+          ],
+          "press": "Enter",
+          "timeout": 60,
+          "expect_page_all": [
+            "\"permission_mode\"",
+            "\"ripgrep_working\""
+          ],
+          "expect_no_selector": [
+            ".cli-run .plate-meta[data-status='running']"
+          ]
+        },
+        {
+          "fill": [
+            "#cli-input",
+            "rm -rf /"
+          ],
+          "press": "Enter",
+          "timeout": 30,
+          "expect_page_all": [
+            "is not a koder command",
+            "exit 1"
+          ]
+        }
+      ]
+    },
+    "queue-edit": {
+      "validation_level": "acceptance",
+      "purpose": "Take a queued message back into the composer to rewrite it, then stop the turn.",
+      "acceptance_criteria": [
+        "a message sent during a turn is queued as steer",
+        "editing returns it to the composer and empties the queue",
+        "stopping the turn leaves the draft in place and sends nothing"
+      ],
+      "acceptance_artifacts": [
+        "queue captures",
+        "provider request log"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_SMALL_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-web-key",
+        "KODER_NO_UPDATE_CHECK": "1",
+        "OPENAI_AGENTS_DISABLE_TRACING": "1",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "NO_PROXY": "*"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "UX_FIXTURE_UNUSED",
+        "log_file": "$HOME/web-queue-edit-provider.jsonl",
+        "ready_file": "$HOME/web-queue-edit-provider.ready",
+        "scenario": "ux_script"
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/sample.txt",
+          "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n"
+        }
+      ],
+      "cli_args": [
+        "--session",
+        "web-queue-edit"
+      ],
+      "post_assertions": [
+        {
+          "file_not_contains": [
+            "$HOME/web-queue-edit-provider.jsonl",
+            "QUEUED_EDIT_ME"
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "send": "Stream slowly please UX_SLOW",
+          "timeout": 30,
+          "expect_all": [
+            "UX_SLOW line 01"
+          ]
+        },
+        {
+          "type": "QUEUED_EDIT_ME",
+          "keys": [
+            "Enter"
+          ],
+          "expect_all": [
+            "Steer (1)",
+            "↳ QUEUED_EDIT_ME"
+          ]
+        },
+        {
+          "click": ".dock .queue button[aria-label='Edit']",
+          "expect_tail_all": [
+            "› QUEUED_EDIT_ME"
+          ],
+          "expect_no_selector": [
+            ".dock .queue"
+          ]
+        },
+        {
+          "keys": [
+            "C-c"
+          ],
+          "timeout": 30,
+          "expect_all": [
+            "Interrupted · tell Koder what to do differently"
+          ],
+          "expect_tail_all": [
+            "› QUEUED_EDIT_ME"
+          ],
+          "expect_not": [
+            "UX_SLOW_END",
+            "UX_DEFAULT_REPLY"
+          ]
+        }
+      ]
+    },
+    "completion-menu": {
+      "validation_level": "acceptance",
+      "purpose": "Complete commands from the menu, and send a whole command as typed even when a longer one is suggested.",
+      "acceptance_criteria": [
+        "typing a slash prefix lists matching commands with descriptions",
+        "Enter takes the highlighted suggestion when the typed text is not yet a command",
+        "Enter sends a complete command as typed even if a longer command starts with it"
+      ],
+      "acceptance_artifacts": [
+        "menu captures",
+        "command output capture"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "turns": [
+        {
+          "type": "/mod",
+          "expect_selector": [
+            ".composer .completions"
+          ],
+          "expect_page_all": [
+            "Show or change the active model"
+          ]
+        },
+        {
+          "keys": [
+            "Enter"
+          ],
+          "expect_tail_all": [
+            "› /model"
+          ],
+          "expect_no_selector": [
+            ".composer .completions li"
+          ],
+          "expect_not": [
+            "effective_model:"
+          ]
+        },
+        {
+          "fill": [
+            ".composer textarea",
+            ""
+          ],
+          "type": "/status",
+          "expect_selector": [
+            ".composer .completions"
+          ],
+          "expect_page_all": [
+            "/statusline"
+          ]
+        },
+        {
+          "keys": [
+            "Enter"
+          ],
+          "expect_regex": [
+            "(?m)^Status\\s*$",
+            "(?m)^\\s*Commands\\s+\\d+"
+          ],
+          "expect_not": [
+            "statusline:"
+          ]
+        }
+      ]
+    }
+  }
+}
