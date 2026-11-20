@@ -25,6 +25,7 @@ class ExternalWorkspace:
         self.backend = ""
         self.root = self.default_cwd = ""
         self.architecture = self.home = ""
+        self.mounts: list[dict] = []
         self._stack = AsyncExitStack()
 
     @property
@@ -37,7 +38,13 @@ class ExternalWorkspace:
 
     @classmethod
     async def open(
-        cls, origin: Path, *, backend: str, image: str | None = None
+        cls,
+        origin: Path,
+        *,
+        backend: str,
+        image: str | None = None,
+        preserve_source_path: bool = False,
+        vault_unlock_fd: int | None = None,
     ) -> ExternalWorkspace:
         from koder_agent.core.session import EnhancedSQLiteSession
         from koder_agent.harness.permissions.modes import PermissionMode
@@ -52,12 +59,8 @@ class ExternalWorkspace:
 
         host = cls()
         state = Path(tempfile.mkdtemp(prefix="koder-external-"))
-        overrides = {
-            "enabled": True,
-            "backend": backend,
-            "version": 1,
-            "network": {"mode": "disabled"},
-        }
+        # The project's sandbox policy (network rules, vault:// bindings) applies.
+        overrides = {"enabled": True, "backend": backend, "version": 1}
         if image:
             overrides["clientOptions"] = {"image": image}
         try:
@@ -87,6 +90,11 @@ class ExternalWorkspace:
                 overrides=overrides,
             )
             host._stack.push_async_callback(host.runtime.aclose)
+            plan = host.runtime.execution_plan
+            if plan is not None and plan.config.credentials:
+                from koder_agent.harness.auth.vault_commands import unlock_vault
+
+                await unlock_vault(controls.vault, descriptor=vault_unlock_fd)
             await host.runtime.run_config()
             session = await host.runtime.workspace.start()
             host.backend = backend
@@ -97,17 +105,59 @@ class ExternalWorkspace:
             if len(lines) < 3 or not lines[2].startswith("/"):
                 raise RuntimeError("External Sandbox clients need /bin/bash and python3 in compute")
             host.architecture, host.home = lines[0], lines[1] or "/root"
+            mount = {
+                "name": "workspace",
+                "hostPath": str(origin),
+                "guestPath": host.default_cwd,
+                "mode": "rw",
+                # A private copy: host files change only through an explicit export.
+                "copy": True,
+            }
+            if preserve_source_path and str(origin) != host.default_cwd:
+                from agents.sandbox.types import User
+
+                # Koder-owned setup: a same-path alias to the copy, never a host mount.
+                alias = shlex.join(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        'mkdir -p "$(dirname "$1")" && ln -sfn "$2" "$1" && test -d "$1"',
+                        "koder-alias",
+                        str(origin),
+                        host.default_cwd,
+                    ]
+                )
+                result = await session.exec(
+                    alias, shell=["sh", "-c"], user=User(name="root"), timeout=30
+                )
+                if result.exit_code:
+                    detail = bytes(result.stderr or b"").decode("utf-8", "replace").strip()
+                    raise RuntimeError(
+                        f"cannot create the guest alias {origin} for the copy"
+                        + (f": {detail[-200:]}" if detail else "")
+                        + "; backends with an immutable root filesystem cannot hold it"
+                    )
+                mount["preservedPaths"] = [str(origin)]
+            host.mounts = [mount]
         except BaseException:
             await host.aclose()
             raise
         return host
 
     async def launch(self, spec) -> GuestCommand:
-        return await GuestCommand.launch(self.backend_control, self.workspace, self.root, spec)
+        # Managed proxy variables and CA trust become guest defaults for this phase.
+        environment = await self.runtime.workload_environment() if self.runtime else {}
+        return await GuestCommand.launch(
+            self.backend_control, self.workspace, self.root, spec, env=environment
+        )
 
-    async def probe(self, script: str) -> bytes:
+    async def probe(self, script: str, *arguments: str) -> bytes:
         command = await self.launch(
-            {"argv": ["/bin/sh", "-c", script], "cwd": self.root, "inheritDefaults": True}
+            {
+                "argv": ["/bin/sh", "-c", script, "koder-probe", *arguments],
+                "cwd": self.root,
+                "inheritDefaults": True,
+            }
         )
         output = bytearray()
         try:

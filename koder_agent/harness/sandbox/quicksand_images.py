@@ -22,7 +22,44 @@ from pathlib import Path
 
 ALPINE_ORIGIN = "https://dl-cdn.alpinelinux.org"
 REPOSITORIES = ("main", "community")
-DEFAULT_PACKAGES = ("bash", "python3", "ca-certificates")
+DEFAULT_PACKAGES = ("bash", "python3", "git", "ripgrep", "ca-certificates", "tar")
+# The non-root workload and relay identities, with their preferred UIDs.
+ACCOUNTS = r"""
+for spec in koder-workload:1000 koder-relay:1001; do
+  name=${spec%%:*}; uid=${spec##*:}
+  id -u "$name" >/dev/null 2>&1 && continue
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --create-home --uid "$uid" "$name" >/dev/null 2>&1 || useradd --create-home "$name" >/dev/null 2>&1
+  else
+    adduser -D -u "$uid" "$name" >/dev/null 2>&1 || adduser -D "$name" >/dev/null 2>&1
+  fi
+done
+if [ -f /etc/rc.conf ]; then sed -i 's/^#*rc_cgroup_mode=.*/rc_cgroup_mode="unified"/' /etc/rc.conf; fi
+echo "KODER-UIDS $(id -u koder-workload) $(id -u koder-relay)"
+"""
+# What each package must provide in a prepared image.
+PROVIDES = {
+    "bash": "command -v bash",
+    "python3": "python3 -I -c 'import ssl, json'",
+    "git": "command -v git",
+    "ripgrep": "command -v rg",
+    "tar": "command -v tar",
+    "ca-certificates": "test -s /etc/ssl/certs/ca-certificates.crt",
+}
+
+
+def _versions() -> dict[str, str]:
+    from importlib.metadata import PackageNotFoundError, version
+
+    found = {}
+    for name in ("quick-sandbox", "quicksand-core"):
+        try:
+            found[name] = version(name)
+        except PackageNotFoundError:
+            continue
+    return found
+
+
 MANIFEST = "koder-quicksand-image.json"
 _INDEX_LIMIT, _PACKAGE_LIMIT, _TOTAL_LIMIT = 16 << 20, 64 << 20, 384 << 20
 _TOKEN = re.compile(r"^[!]?([^<>=~]+)")
@@ -254,10 +291,8 @@ async def prepare_alpine_image(
             ],
             timeout=600,
         )
-        await run(
-            ["sh", "-c", "python3 -I -c 'import ssl, json' && bash -c true && command -v tar"]
-        )
         await run(["rm", "-rf", "/tmp/koder-repo"])
+        users = await _accounts_and_checks(run, packages)
         staging = Path(tempfile.mkdtemp(prefix="kq-prepare-", dir=output.parent))
         await vm.save("image", workspace=str(staging))
         saved = staging / "image"
@@ -267,15 +302,154 @@ async def prepare_alpine_image(
     staging.rmdir()
     for path in (output, *output.rglob("*")):
         path.chmod(0o755 if path.is_dir() else 0o644)
+    return _write_manifest(
+        output,
+        {
+            "base": "alpine",
+            "alpineRelease": release,
+            "arch": arch,
+            "packages": [f"{item['name']}-{item['version']}" for item in plan],
+            "requested": list(packages),
+            "users": users,
+        },
+    )
+
+
+async def _accounts_and_checks(run, packages) -> dict[str, int]:
+    """Create the workload/relay accounts and prove each package is usable."""
+    output = await run(["sh", "-c", ACCOUNTS])
+    line = next((item for item in output.splitlines() if item.startswith("KODER-UIDS ")), "")
+    values = line.split()[1:]
+    if len(values) != 2 or not all(value.isdigit() for value in values):
+        raise ImagePreparationError("the koder-workload and koder-relay accounts were not created")
+    workload, relay = (int(value) for value in values)
+    for name in packages:
+        check = PROVIDES.get(name)
+        if check is not None:
+            await run(["sh", "-c", check])
+    return {"koder-workload": workload, "koder-relay": relay}
+
+
+def _write_manifest(output: Path, fields: dict) -> dict:
+    for path in (output, *output.rglob("*")):
+        path.chmod(0o755 if path.is_dir() else 0o644)
     manifest = {
         "format": 1,
-        "base": "alpine",
-        "alpineRelease": release,
-        "arch": arch,
-        "packages": [f"{item['name']}-{item['version']}" for item in plan],
-        "requested": list(packages),
+        **fields,
+        "quicksandVersion": _versions(),
         "files": _digest_tree(output),
     }
     (output / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (output / MANIFEST).chmod(0o644)
     return manifest
+
+
+async def prepare_quicksand_image(output: Path, *, image: str = "alpine", packages=None) -> dict:
+    """Prepare ``alpine`` (installs packages offline-verified) or ``ubuntu`` (installs none)."""
+    if image == "alpine":
+        return await prepare_alpine_image(output, packages=tuple(packages or DEFAULT_PACKAGES))
+    if image == "ubuntu":
+        return await prepare_ubuntu_image(
+            output, packages=tuple(packages or ("bash", "python3", "tar"))
+        )
+    raise ImagePreparationError("Quicksand images can be prepared from alpine or ubuntu")
+
+
+async def prepare_ubuntu_image(output: Path, *, packages=("bash", "python3", "tar")) -> dict:
+    """Add the accounts to the stock Ubuntu image; refuse packages it lacks."""
+    import shlex
+    import tempfile
+
+    from .quicksand_sdk import (
+        QuicksandSandboxClientOptions,
+        new_vm,
+        stop_vm,
+        unwrap_output,
+        wrap_command,
+    )
+
+    output = Path(output).resolve()
+    if output.exists():
+        raise ImagePreparationError(f"{output} already exists")
+    unknown = [name for name in packages if name not in PROVIDES]
+    if unknown:
+        raise ImagePreparationError(
+            "Ubuntu preparation installs no packages: " + ", ".join(unknown)
+        )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    vm = new_vm(QuicksandSandboxClientOptions(image="ubuntu", cpus=2, memory_mib=1024))
+
+    async def run(argv, *, stdin=None, timeout=300):
+        result = await vm.execute(wrap_command(argv), timeout=timeout)
+        stdout, stderr = unwrap_output(result.stdout)
+        if result.exit_code != 0:
+            raise ImagePreparationError(
+                f"guest step failed: {shlex.join(map(str, argv))[:120]}: "
+                + stderr.decode("utf-8", "replace")[-300:]
+            )
+        return stdout.decode("utf-8", "replace")
+
+    await vm.start()
+    try:
+        release = (await run(["sh", "-c", ". /etc/os-release && echo $VERSION_ID"])).strip()
+        arch = (await run(["uname", "-m"])).strip()
+        users = await _accounts_and_checks(run, packages)
+        staging = Path(tempfile.mkdtemp(prefix="kq-prepare-", dir=output.parent))
+        await vm.save("image", workspace=str(staging))
+    finally:
+        await stop_vm(vm)
+    (staging / "image").rename(output)
+    staging.rmdir()
+    return _write_manifest(
+        output,
+        {
+            "base": "ubuntu",
+            "ubuntuRelease": release,
+            "arch": arch,
+            "requested": list(packages),
+            "users": users,
+        },
+    )
+
+
+def describe_prepared(manifest: dict, output) -> str:
+    release = manifest.get("alpineRelease") or manifest.get("ubuntuRelease")
+    return (
+        f"Prepared {manifest['base']} {release} ({manifest['arch']}) at {output}; "
+        f"accounts {manifest['users']}; set clientOptions.preparedImage to this directory."
+    )
+
+
+async def prepare_command(args) -> str:
+    """``/sandbox prepare quicksand [--image alpine|ubuntu] [--packages a,b] [--output DIR]``."""
+    import time
+
+    from koder_agent.harness.paths import harness_home_dir
+
+    usage = (
+        "Usage: /sandbox prepare quicksand [--image alpine|ubuntu] [--packages a,b] [--output DIR]"
+    )
+    if not args or args[0] != "quicksand":
+        return usage
+    options = {"--image": "alpine", "--packages": "", "--output": ""}
+    rest = list(args[1:])
+    while rest:
+        name = rest.pop(0)
+        if name not in options or not rest:
+            return usage
+        options[name] = rest.pop(0)
+    image = options["--image"]
+    output = options["--output"] or str(
+        harness_home_dir()
+        / "quicksand"
+        / "images"
+        / f"{image}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    )
+    packages = [item.strip() for item in options["--packages"].split(",") if item.strip()]
+    try:
+        manifest = await prepare_quicksand_image(
+            Path(output), image=image, packages=packages or None
+        )
+    except ImagePreparationError as error:
+        return f"Quicksand image preparation failed: {error}"
+    return describe_prepared(manifest, output)

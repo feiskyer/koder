@@ -17,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Literal
 
@@ -26,6 +27,8 @@ from agents.sandbox.session.sandbox_client import BaseSandboxClient, BaseSandbox
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
 from agents.sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from agents.sandbox.types import ExecResult, User
+
+from .guest_cgroup import CGROUP_SETUP, cgroup_values, joined
 
 _SPLIT = ":koder-stderr:"
 
@@ -40,6 +43,8 @@ class QuicksandSandboxClientOptions(BaseSandboxClientOptions):
     image: str = "ubuntu"
     # A Quicksand save directory prepared with python3, tar and CA support.
     prepared_image: str | None = None
+    # Exact guest cgroup v2 quotas (cpu, memory_mib, pids) inside the VM sizing.
+    workload_quotas: dict[str, float] = {}
     cpus: int = 2
     memory_mib: int = 1024
     accel: str = "auto"
@@ -96,10 +101,24 @@ class QuicksandSandboxSession(BaseSandboxSession):
     async def _exec_internal(self, *command, timeout=None) -> ExecResult:
         return await self.run(command, timeout=timeout, user=None)
 
+    @property
+    def workload_quotas(self) -> dict:
+        return dict((self.state.run_options or {}).get("workload_quotas") or {})
+
+    async def setup_workload_cgroup(self) -> None:
+        """Create the guest quota cgroup after every VM boot."""
+        quotas = self.workload_quotas
+        if not quotas:
+            return
+        script = shlex.join(["/bin/sh", "-c", CGROUP_SETUP, "koder-cgroup", *cgroup_values(quotas)])
+        result = await self.vm.execute(script, timeout=30)
+        if result.exit_code != 0:
+            raise QuicksandError("Quicksand guest cgroup quotas could not be applied")
+
     async def run(self, command, *, timeout=None, user=None, stdin: bytes | None = None):
         cwd = str(self.state.manifest.root) if self._workspace_root_ready else None
         result = await self.vm.execute(
-            wrap_command(command),
+            wrap_command(joined(command, self.workload_quotas)),
             timeout=timeout or 300,
             cwd=cwd,
             user=user,
@@ -154,7 +173,8 @@ class QuicksandSandboxSession(BaseSandboxSession):
             stdin=data.read(),
         )
         if result.exit_code != 0:
-            raise QuicksandError("workspace restore failed")
+            detail = bytes(result.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+            raise QuicksandError("workspace restore failed" + (f": {detail}" if detail else ""))
 
     async def restart_process_domain(self) -> None:
         """Keep the disk but replace every guest process: save, stop, boot the save."""
@@ -165,6 +185,7 @@ class QuicksandSandboxSession(BaseSandboxSession):
             options = QuicksandSandboxClientOptions.model_validate(self.state.run_options)
             vm = new_vm(options, image=str(Path(root) / "seal"))
             await vm.start()
+            remember_vm(vm)
         except BaseException:
             shutil.rmtree(root, ignore_errors=True)
             raise
@@ -172,6 +193,7 @@ class QuicksandSandboxSession(BaseSandboxSession):
         previous, self._save_root, self.vm = self._save_root, root, vm
         if previous:
             shutil.rmtree(previous, ignore_errors=True)
+        await self.setup_workload_cgroup()
 
     async def close_vm(self) -> None:
         await stop_vm(self.vm)
@@ -191,6 +213,9 @@ async def stop_vm(vm) -> None:
             cleanup = getattr(vm, "_cleanup", None)
             if cleanup is not None:
                 await cleanup()
+    socket = getattr(vm, "koder_control_socket", None)
+    if socket:
+        shutil.rmtree(Path(socket).parent, ignore_errors=True)
 
 
 def _user_name(user):
@@ -213,7 +238,10 @@ def _sandbox_class():
             root = None if sys.platform == "win32" else "/tmp"
             prefix = vm_directory_prefix(getattr(self, "koder_owner", ""))
             self._temp_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
-            self._image = localize_saved_layers(self._image, self._temp_dir, self._overlay_manager)
+            if getattr(self, "_image", None) is not None:
+                self._image = localize_saved_layers(
+                    self._image, self._temp_dir, self._overlay_manager
+                )
             self._overlay_path = self._temp_dir / FilePatterns.OVERLAY
             self._create_overlay()
 
@@ -269,9 +297,22 @@ def vm_directory_prefix(owner: str) -> str:
     return f"kq-{owner[:12]}-" if owner else "kq-"
 
 
+CONTROL_PORT = "io.koder.ctrl.0"
+
+
 def owner_marker(owner: str) -> str:
     """The QEMU ``-name`` value that identifies a generation's VMs after a crash."""
     return f"koder-{owner}"
+
+
+def remember_vm(vm) -> None:
+    """Record the booted QEMU's PID and start time for crash recovery (best effort)."""
+    import subprocess
+
+    from .quicksand_control import record_vm_identity
+
+    with suppress(OSError, ValueError, subprocess.SubprocessError):
+        record_vm_identity(getattr(vm, "koder_owner", ""), getattr(vm, "_temp_dir", None))
 
 
 def new_vm(options: QuicksandSandboxClientOptions, *, image: str | None = None):
@@ -280,6 +321,23 @@ def new_vm(options: QuicksandSandboxClientOptions, *, image: str | None = None):
 
     from .quicksand_platform import preferred_accelerator
 
+    marker = ["-name", owner_marker(options.owner)] if options.owner else []
+    control_bus, control_socket = [], None
+    if options.owner:
+        # A dedicated virtio-serial port, io.koder.ctrl.0, for the proxy relay; its
+        # host socket lives in an owner-prefixed directory that cleanup reclaims.
+        directory = tempfile.mkdtemp(
+            prefix=vm_directory_prefix(options.owner) + "ctrl-", dir="/tmp"
+        )
+        control_socket = str(Path(directory) / "c.sock")
+        control_bus = [
+            "-device",
+            "virtio-serial-pci",
+            "-chardev",
+            f"socket,id=koderctrl,path={control_socket},server=on,wait=off",
+            "-device",
+            f"virtserialport,chardev=koderctrl,name={CONTROL_PORT}",
+        ]
     # ``save=`` would auto-save on every stop; a prepared image is booted by path.
     vm = _sandbox_class()(
         image=image or options.prepared_image or options.image,
@@ -288,9 +346,10 @@ def new_vm(options: QuicksandSandboxClientOptions, *, image: str | None = None):
         memory=f"{options.memory_mib}M",
         accel=(preferred_accelerator() or "auto") if options.accel == "auto" else options.accel,
         boot_timeout=options.boot_timeout_seconds,
-        extra_qemu_args=["-name", owner_marker(options.owner)] if options.owner else [],
+        extra_qemu_args=[*marker, *control_bus] if options.owner else [],
     )
     vm.koder_owner = options.owner
+    vm.koder_control_socket = control_socket
     return vm
 
 
@@ -307,6 +366,7 @@ class QuicksandSandboxClient(BaseSandboxClient[QuicksandSandboxClientOptions]):
 
         vm = new_vm(options)
         await vm.start()
+        remember_vm(vm)
         accelerator = accelerator_name(getattr(vm, "accelerator", None))
         if accelerator not in HARDWARE_ACCELERATORS and not options.allow_software_emulation:
             await stop_vm(vm)
@@ -333,9 +393,14 @@ class QuicksandSandboxClient(BaseSandboxClient[QuicksandSandboxClientOptions]):
             accelerator=accelerator,
             run_options=options.model_dump(mode="json"),
         )
-        return self._wrap_session(
-            QuicksandSandboxSession(state=state, vm=vm), instrumentation=self._instrumentation
-        )
+        session = QuicksandSandboxSession(state=state, vm=vm)
+        try:
+            # Quotas exist before the first workload command joins them.
+            await session.setup_workload_cgroup()
+        except BaseException:
+            await stop_vm(vm)
+            raise
+        return self._wrap_session(session, instrumentation=self._instrumentation)
 
     async def delete(self, session):
         inner = session._inner
@@ -350,10 +415,11 @@ class QuicksandSandboxClient(BaseSandboxClient[QuicksandSandboxClientOptions]):
             raise TypeError("QuicksandSandboxClient.resume expects its own state")
         options = QuicksandSandboxClientOptions.model_validate(state.run_options)
         vm, state.accelerator = await self._boot(options)
+        # The fresh VM has no workspace yet; the session reads this when built.
         state.workspace_root_ready = False
-        return self._wrap_session(
-            QuicksandSandboxSession(state=state, vm=vm), instrumentation=self._instrumentation
-        )
+        session = QuicksandSandboxSession(state=state, vm=vm)
+        await session.setup_workload_cgroup()
+        return self._wrap_session(session, instrumentation=self._instrumentation)
 
     def deserialize_session_state(self, payload: dict[str, object]) -> SandboxSessionState:
         return QuicksandSessionState.model_validate(payload)

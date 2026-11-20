@@ -36,8 +36,9 @@ def test_forced_proxy_is_relay_only_and_unenforceable_settings_fail():
     for network in ({"transport": "native"}, route):
         with pytest.raises(BackendControlError, match="no network"):
             plan_for(network)
-    with pytest.raises(BackendControlError, match="quotas are unsupported"):
-        plan_for(limits={"resources": {"memoryMiB": 512}})
+    # Quotas size the VM and an exact guest cgroup.
+    plan, _adapter = plan_for(limits={"resources": {"memoryMiB": 512}})
+    assert plan.config.limits.resources.memory_mib == 512
     with pytest.raises(BackendControlError, match="publish ports"):
         plan_for(exposedPorts=[8080])
     with pytest.raises(BackendControlError, match="loopback"):
@@ -90,3 +91,61 @@ async def test_saved_generation_cleanup_rejects_wildcards(monkeypatch):
     _, adapter = plan_for()
     with pytest.raises(BackendControlError, match="exact opaque owner"):
         await adapter.terminate_by_owner("*")
+
+
+def test_quotas_size_the_vm_and_join_every_stdio_command():
+    pytest.importorskip("quicksand_core", reason="the quicksand extra is not installed")
+    from koder_agent.harness.sandbox.quicksand_control import QuicksandStdioProcess
+    from koder_agent.harness.sandbox.quicksand_sdk import QuicksandSandboxClientOptions
+
+    _plan, adapter = plan_for(limits={"resources": {"cpu": 0.5, "memoryMiB": 256, "pids": 64}})
+    manifest = SimpleNamespace(root="/workspace")
+    _client, options = adapter.configure(object(), QuicksandSandboxClientOptions(), manifest)
+    assert options.workload_quotas == {"cpu": 0.5, "memory_mib": 256, "pids": 64}
+    assert options.cpus >= 1 and options.memory_mib >= 512
+    process = QuicksandStdioProcess(object(), cwd="/workspace", quotas=options.workload_quotas)
+    assert process.quotas["pids"] == 64
+
+
+@pytest.mark.asyncio
+async def test_reclaim_checks_recorded_start_times_before_killing(monkeypatch):
+    import json
+    import shutil
+    import uuid
+    from pathlib import Path
+
+    from koder_agent.harness.sandbox import quicksand_control
+
+    owner = uuid.uuid4().hex
+    directory = Path("/tmp") / f"kq-{owner[:12]}-unit"
+    directory.mkdir()
+    try:
+        record = {
+            "owner": owner,
+            "overlay_dir": str(directory),
+            "vms": [{"pid": 4242, "start_time": "T1"}],
+        }
+        (directory / quicksand_control.VM_RECORD).write_text(json.dumps(record))
+        alive = {"running": True}
+        line = f"4242 /opt/q/qemu-system-aarch64 -name koder-{owner} -m 512"
+        monkeypatch.setattr(
+            quicksand_control, "process_listing", lambda: line if alive["running"] else ""
+        )
+        started = {"value": "T2"}
+        monkeypatch.setattr(quicksand_control, "process_start_time", lambda pid: started["value"])
+        killed = []
+
+        def kill(pid, number):
+            killed.append((pid, number))
+            alive["running"] = False
+
+        monkeypatch.setattr("os.kill", kill)
+        result = await quicksand_control.reclaim_owner_vms(owner, grace=1)
+        assert result.status == "unconfirmed" and "identity" in result.reason
+        assert killed == [] and directory.exists(), "a reused PID is never signalled"
+        started["value"] = "T1"
+        result = await quicksand_control.reclaim_owner_vms(owner, grace=1)
+        assert result.status == "confirmed-deleted" and killed[0][0] == 4242
+        assert not directory.exists()
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)

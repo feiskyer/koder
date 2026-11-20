@@ -5073,6 +5073,10 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 return "Exported sandbox files:\n" + "\n".join(exported)
             finally:
                 reset_tool_permission_context(permission_token)
+        if subcommand == "prepare":
+            from koder_agent.harness.sandbox.quicksand_images import prepare_command
+
+            return await prepare_command(_args[1:])
         if subcommand in {"backends", "list"}:
             return _render_backend_choices()
 

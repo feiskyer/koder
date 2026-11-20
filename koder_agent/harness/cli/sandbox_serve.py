@@ -14,32 +14,58 @@ _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 
 def add_sandbox_arguments(subparsers) -> None:
+    import argparse
+
     sandbox = subparsers.add_parser("sandbox", help="Serve or inspect sandbox workspaces")
     actions = sandbox.add_subparsers(dest="sandbox_action")
     serve = actions.add_parser(
         "serve", help="Serve one workspace over External Sandbox protocol revision 1"
     )
     serve.add_argument("--backend", default="docker", help="Workspace backend (default: docker)")
-    serve.add_argument("--listen", default="127.0.0.1:8688", help="Loopback host:port")
+    serve.add_argument(
+        "--listen", "--port", dest="listen", default="127.0.0.1:8688", help="Loopback host:port"
+    )
     serve.add_argument("--image", help="clientOptions.image for container and VM backends")
     serve.add_argument("--cwd", help="Project directory to copy into the workspace")
     serve.add_argument("--token-file", help="Write the bearer token to this new file (0600)")
+    serve.add_argument("--token-fd", type=int, help="Write the bearer token to this descriptor")
+    serve.add_argument("--vault-unlock-fd", type=int, help="Vault passphrase descriptor")
+    serve.add_argument(
+        "--preserve-source-path",
+        action="store_true",
+        help="Also expose the copy at the host project's absolute path inside the guest",
+    )
     serve.add_argument(
         "--allow-unauthenticated-loopback",
         action="store_true",
         help="Accept loopback clients without a bearer token (original protocol clients)",
     )
+    actions.add_parser("status", help="Show which sandbox backends are available here")
+    conformance = actions.add_parser(
+        "conformance",
+        help="Run the backend conformance suite (needs a Koder source checkout)",
+        usage="koder sandbox conformance -- --backend ID [--profile NAME ...]",
+    )
+    conformance.add_argument("arguments", nargs=argparse.REMAINDER)
+    for name, text in (
+        ("changes", "List a served workspace's changes against its host export baseline"),
+        ("export", "Write selected files of a served workspace back to the host project"),
+    ):
+        client = actions.add_parser(name, help=text)
+        client.add_argument("--url", required=True, help="Server URL, e.g. http://127.0.0.1:8688")
+        client.add_argument("--token-file", help="File holding the server's bearer token")
+        if name == "export":
+            client.add_argument("paths", nargs="+", help="Workspace-relative paths")
     add_prepare_arguments(actions)
 
 
 def add_prepare_arguments(actions) -> None:
     prepare = actions.add_parser(
-        "prepare-quicksand", help="Prepare a digest-pinned Alpine image for the quicksand backend"
+        "prepare-quicksand", help="Prepare a digest-pinned image for the quicksand backend"
     )
     prepare.add_argument("--output", required=True, help="New directory for the prepared image")
-    prepare.add_argument(
-        "--packages", default="bash,python3,ca-certificates", help="Comma-separated Alpine packages"
-    )
+    prepare.add_argument("--image", choices=("alpine", "ubuntu"), default="alpine")
+    prepare.add_argument("--packages", help="Comma-separated packages (default: the design set)")
 
 
 def _listen(value: str) -> tuple[str, int]:
@@ -63,23 +89,31 @@ async def handle_sandbox_command(args) -> int:
     if getattr(args, "sandbox_action", None) == "prepare-quicksand":
         from koder_agent.harness.sandbox.quicksand_images import (
             ImagePreparationError,
-            prepare_alpine_image,
+            describe_prepared,
+            prepare_quicksand_image,
         )
 
-        packages = tuple(item.strip() for item in args.packages.split(",") if item.strip())
+        packages = [item.strip() for item in (args.packages or "").split(",") if item.strip()]
         try:
-            manifest = await prepare_alpine_image(Path(args.output), packages=packages)
+            manifest = await prepare_quicksand_image(
+                Path(args.output), image=args.image, packages=packages or None
+            )
         except ImagePreparationError as error:
             print(f"Quicksand image preparation failed: {error}", file=sys.stderr)
             return 1
-        print(
-            f"Prepared Alpine {manifest['alpineRelease']} ({manifest['arch']}) at {args.output} "
-            f"with {len(manifest['packages'])} packages; set clientOptions.preparedImage to it."
-        )
+        print(describe_prepared(manifest, args.output))
         return 0
-    if getattr(args, "sandbox_action", None) != "serve":
+    action = getattr(args, "sandbox_action", None)
+    if action == "status":
+        return _status()
+    if action == "conformance":
+        return _conformance(args.arguments)
+    if action in {"changes", "export"}:
+        return await _client(args)
+    if action != "serve":
         print(
-            "Usage: koder sandbox serve [--backend ID] [--listen 127.0.0.1:PORT]", file=sys.stderr
+            "Usage: koder sandbox <serve|status|conformance|changes|export|prepare-quicksand>",
+            file=sys.stderr,
         )
         return 2
     try:
@@ -88,14 +122,23 @@ async def handle_sandbox_command(args) -> int:
         print(error, file=sys.stderr)
         return 2
     token = None if args.allow_unauthenticated_loopback else secrets.token_urlsafe(32)
-    if token is not None and args.token_file:
-        try:
+    try:
+        if token is not None and args.token_file:
             _write_token(args.token_file, token)
-        except OSError as error:
-            print(f"cannot create the token file: {error.strerror}", file=sys.stderr)
-            return 2
+        if token is not None and args.token_fd is not None:
+            with os.fdopen(args.token_fd, "w", encoding="utf-8") as stream:
+                stream.write(token + "\n")
+    except OSError as error:
+        print(f"cannot deliver the bearer token: {error.strerror}", file=sys.stderr)
+        return 2
     origin = Path(args.cwd or os.getcwd()).resolve()
-    host = await ExternalWorkspace.open(origin, backend=args.backend, image=args.image)
+    host = await ExternalWorkspace.open(
+        origin,
+        backend=args.backend,
+        image=args.image,
+        preserve_source_path=args.preserve_source_path,
+        vault_unlock_fd=args.vault_unlock_fd,
+    )
     runner = None
     try:
         _server, runner, site = await serve(host, listen_host=listen_host, port=port, token=token)
@@ -105,8 +148,9 @@ async def handle_sandbox_command(args) -> int:
         print(f"backend: {args.backend}  workspace: {host.default_cwd} (copy of {origin})")
         if token is None:
             print("authentication: none (loopback clients without a token are accepted)")
-        elif args.token_file:
-            print(f"authentication: bearer token in {args.token_file}")
+        elif args.token_file or args.token_fd is not None:
+            where = args.token_file or f"descriptor {args.token_fd}"
+            print(f"authentication: bearer token in {where}")
         else:
             print(f"authentication: Authorization: Bearer {token}")
         print(
@@ -122,4 +166,65 @@ async def handle_sandbox_command(args) -> int:
         if runner is not None:
             await runner.cleanup()
         await host.aclose()
+    return 0
+
+
+def _status() -> int:
+    from koder_agent.harness.sandbox.registry import BACKEND_IDS, get_backend_status
+
+    for backend_id in BACKEND_IDS:
+        status = get_backend_status(backend_id)
+        state = "available" if status.available else "unavailable"
+        detail = status.setup_hint or status.reason
+        print(f"{backend_id:16} {state:12} {status.validation_tier:28} {detail}")
+    return 0
+
+
+def _conformance(arguments) -> int:
+    import subprocess
+
+    script = Path(__file__).resolve().parents[3] / "scripts" / "sandbox_conformance.py"
+    if not script.is_file():
+        print(
+            "The conformance suite runs from a Koder source checkout: "
+            "python3 scripts/sandbox_conformance.py --backend ID ...",
+            file=sys.stderr,
+        )
+        return 2
+    arguments = list(arguments)
+    if arguments[:1] == ["--"]:
+        arguments = arguments[1:]
+    return subprocess.run([sys.executable, str(script), *arguments], check=False).returncode
+
+
+async def _client(args) -> int:
+    import json
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    parts = urlsplit(args.url)
+    if parts.scheme != "http" or parts.hostname not in _LOOPBACK or parts.path not in {"", "/"}:
+        print("--url must be the server's loopback http:// origin", file=sys.stderr)
+        return 2
+    headers = {}
+    if args.token_file:
+        headers["Authorization"] = "Bearer " + Path(args.token_file).read_text().strip()
+    async with httpx.AsyncClient(trust_env=False, timeout=300) as client:
+        if args.sandbox_action == "changes":
+            response = await client.get(args.url.rstrip("/") + "/koder/changes", headers=headers)
+        else:
+            response = await client.post(
+                args.url.rstrip("/") + "/koder/export",
+                headers={**headers, "Content-Type": "application/json"},
+                content=json.dumps({"paths": args.paths}),
+            )
+    data = response.json()
+    if response.status_code != 200:
+        print(data.get("error", f"HTTP {response.status_code}"), file=sys.stderr)
+        return 1
+    if args.sandbox_action == "changes":
+        print(data["summary"])
+    else:
+        print("Exported to the host project:\n" + "\n".join(data["exported"]))
     return 0

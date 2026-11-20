@@ -95,7 +95,11 @@ class CodexSession:
         self.initialize_seen = self.ready = False
         self.processes: dict[str, _Process] = {}
         self.handles: dict[str, tuple[str, int]] = {}
-        self.snapshot_root = f"/tmp/.koder-external/{self.session_id}"
+        # Private snapshot copies: the runtime area first, then the guest tmp.
+        self.snapshot_roots = [
+            f"/koder-runtime/snapshots/{self.session_id}",
+            f"/tmp/.koder-external/{self.session_id}",
+        ]
         self._send_lock = asyncio.Lock()
 
     async def send(self, value) -> None:
@@ -460,9 +464,6 @@ class CodexSession:
             }
         return result
 
-    def _snapshot(self, handle: str) -> str:
-        return f"{self.snapshot_root}/{hashlib.sha256(handle.encode()).hexdigest()}"
-
     def _handle(self, params) -> str:
         handle = params.get("handleId")
         if not isinstance(handle, str) or not handle or len(handle.encode()) > 32:
@@ -481,11 +482,12 @@ class CodexSession:
             {
                 "op": "open",
                 "path": path,
-                "snapshot": self._snapshot(handle),
+                "roots": self.snapshot_roots,
+                "name": hashlib.sha256(handle.encode()).hexdigest(),
                 "remaining": SNAPSHOT_BYTES - used,
             }
         )
-        self.handles[handle] = (self._snapshot(handle), result["size"])
+        self.handles[handle] = (result["snapshot"], result["size"])
         return {"handleId": handle}
 
     async def _readblock(self, params):
@@ -517,7 +519,8 @@ class CodexSession:
                 self.server.dispose(process.command, process.task)
         if self.handles:
             self.handles.clear()
-            with suppress(Exception):
-                await self._guest({"op": "remove", "path": self.snapshot_root})
+            for root in self.snapshot_roots:
+                with suppress(Exception):
+                    await self._guest({"op": "remove", "path": root})
         if not self.ws.closed:
             await self.ws.close()

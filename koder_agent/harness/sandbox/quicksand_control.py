@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import math
+import shlex
 import uuid
 from contextlib import suppress
 from dataclasses import replace
@@ -19,6 +22,7 @@ from .backend_control import BackendControlError, BackendExecutionIdentity
 from .command_environment import forced_proxy_trust_environment
 from .control import ExecutionPlan, StopResult
 from .enforcement import PolicyEnforcement, sandbox_policy_digest
+from .guest_cgroup import READBACK, WORKLOAD_CGROUP, expected_readback, joined, quotas_for
 
 # Runs in compute: own a new session, report its PID, frame output as lines.
 _FRAMER = (
@@ -46,14 +50,7 @@ def prepare_quicksand_plan(policy, config, prepared_plan):
     limits = config.limits
     if limits.require_native_expiry:
         raise BackendControlError("Quicksand has no native expiry independent of Koder")
-    if any(
-        value is not None
-        for value in (limits.resources.cpu, limits.resources.memory_mib, limits.resources.pids)
-    ):
-        raise BackendControlError(
-            "Quicksand sizes its VM with clientOptions.cpus/memoryMib; "
-            "limits.resources quotas are unsupported"
-        )
+    # limits.resources size the VM and an exact guest cgroup (see configure).
     if policy.raw.get("exposedPorts"):
         raise BackendControlError("Quicksand workspaces cannot publish ports")
     steps = (
@@ -88,8 +85,9 @@ def prepare_quicksand_plan(policy, config, prepared_plan):
 class QuicksandStdioProcess:
     """One guest command with separate byte streams, real stdin EOF and PGID kill."""
 
-    def __init__(self, vm, *, cwd, user=None, env=None):
+    def __init__(self, vm, *, cwd, user=None, env=None, quotas=None):
         self.vm, self.cwd, self.user, self.env = vm, cwd, user, dict(env or {})
+        self.quotas = dict(quotas or {})
         self._input: asyncio.Queue = asyncio.Queue(64)
         self._output: asyncio.Queue = asyncio.Queue(64)
         self._text, self.pid, self.exit_code = "", None, None
@@ -126,7 +124,9 @@ class QuicksandStdioProcess:
         exports = "".join(
             f"export {key}={shlex.quote(value)}; " for key, value in sorted(self.env.items())
         )
-        command = exports + shlex.join(["exec", "python3", "-I", "-c", _FRAMER, *argv])
+        command = exports + shlex.join(
+            ["exec", "python3", "-I", "-c", _FRAMER, *joined(argv, self.quotas)]
+        )
 
         async def run():
             try:
@@ -259,7 +259,15 @@ class QuicksandBackendControl:
             except ImagePreparationError as error:
                 raise BackendControlError(f"Quicksand prepared image refused: {error}") from None
         self.allocation_started = True
-        return _ControlledClient(client, self), options.model_copy(update={"owner": self.owner})
+        quotas = quotas_for(self.plan.config.limits.resources)
+        update = {"owner": self.owner, "workload_quotas": quotas}
+        # The VM is sized around the exact guest quotas: whole CPUs, plus memory
+        # headroom for the guest kernel and agent outside the workload cgroup.
+        if "cpu" in quotas:
+            update["cpus"] = max(options.cpus, math.ceil(float(quotas["cpu"])))
+        if "memory_mib" in quotas:
+            update["memory_mib"] = max(options.memory_mib, int(quotas["memory_mib"]) + 256)
+        return _ControlledClient(client, self), options.model_copy(update=update)
 
     async def prepare_recovery(self, record, *, data_root, allocations):
         return None
@@ -329,7 +337,29 @@ class QuicksandBackendControl:
             "allow_software_emulation"
         ):
             raise BackendControlError("Quicksand VM runs without hardware acceleration")
+        enforcement = []
+        quotas = inner.workload_quotas
+        if quotas:
+            readback = await inner.vm.execute(
+                shlex.join(["/bin/sh", "-c", READBACK, "koder-readback", WORKLOAD_CGROUP]),
+                timeout=30,
+            )
+            observed = readback.stdout.split("\n")[:3] if readback.exit_code == 0 else []
+            if observed != expected_readback(quotas):
+                raise BackendControlError("Quicksand guest cgroup quotas were not confirmed")
+            enforcement.append(
+                PolicyEnforcement(
+                    "compute resources",
+                    "backend",
+                    "VM CPU/RAM sizing plus a guest cgroup v2 quota for every workload command",
+                    requested=", ".join(f"{key}={value}" for key, value in sorted(quotas.items())),
+                    effective=", ".join(observed),
+                    executor="quicksand",
+                    evidence=("QEMU -smp/-m", "guest cgroup koder-workload"),
+                )
+            )
         return (
+            *enforcement,
             PolicyEnforcement(
                 "compute network",
                 "backend",
@@ -337,9 +367,19 @@ class QuicksandBackendControl:
                 if self.forced_proxy
                 else "Quicksand VM has only a loopback interface",
                 requested="forced-proxy" if self.forced_proxy else "deny-all",
-                effective="forced-proxy (stdio-relay)" if self.forced_proxy else "none",
+                effective=(
+                    "forced-proxy (virtio-serial-relay)"
+                    if getattr(inner.vm, "koder_control_socket", None)
+                    else "forced-proxy (stdio-relay)"
+                )
+                if self.forced_proxy
+                else "none",
                 executor="quicksand",
-                evidence=("NetworkMode.NONE", "/sys/class/net == lo"),
+                evidence=(
+                    "NetworkMode.NONE",
+                    "/sys/class/net == lo",
+                    "virtio-serial io.koder.ctrl.0",
+                ),
             ),
             PolicyEnforcement(
                 "process isolation",
@@ -377,8 +417,19 @@ class QuicksandBackendControl:
         if ".." in target.parts or not target.is_relative_to(root):
             raise BackendControlError("workspace stdio cwd must stay inside its owned workspace")
         return QuicksandStdioProcess(
-            session._inner.vm, cwd=str(target), user=getattr(user, "name", user), env=env
+            session._inner.vm,
+            cwd=str(target),
+            user=getattr(user, "name", user),
+            env=env,
+            quotas=session._inner.workload_quotas,
         )
+
+    async def prepare_relay_channel(self, workspace):
+        """The dedicated virtio-serial bus for the proxy relay, when this VM has one."""
+        session = await workspace.start()
+        inner = session._inner
+        socket_path = getattr(inner.vm, "koder_control_socket", None)
+        return VirtioSerialChannel(inner.vm, socket_path) if socket_path else None
 
     async def read_bounded(self, workspace, path, *, user, max_bytes, timeout):
         session = await workspace.start()
@@ -451,6 +502,57 @@ def owner_processes(owner: str, listing: str) -> list[int]:
     return found
 
 
+VM_RECORD = "koder-vm.json"
+
+
+def process_listing() -> str:
+    import shutil
+    import subprocess
+
+    command = [shutil.which("ps") or "/bin/ps", "-axww", "-o", "pid=,command="]
+    return subprocess.run(command, capture_output=True, text=True, timeout=10).stdout
+
+
+def process_start_time(pid: int) -> str | None:
+    """The kernel's start time for ``pid``; a reused PID has a different one."""
+    import shutil
+    import subprocess
+
+    command = [shutil.which("ps") or "/bin/ps", "-o", "lstart=", "-p", str(pid)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def record_vm_identity(owner: str, directory) -> None:
+    """Persist {pid, start_time, owner, overlay_dir} beside a VM's disk layers."""
+    if not owner or directory is None:
+        return
+    pids = owner_processes(owner, process_listing())
+    record = {
+        "owner": owner,
+        "overlay_dir": str(directory),
+        "vms": [{"pid": pid, "start_time": process_start_time(pid)} for pid in pids],
+    }
+    (Path(directory) / VM_RECORD).write_text(json.dumps(record), encoding="utf-8")
+
+
+def recorded_start_times(owner: str) -> dict[int, str]:
+    from .quicksand_sdk import vm_directory_prefix
+
+    times: dict[int, str] = {}
+    for directory in Path("/tmp").glob(vm_directory_prefix(owner) + "*"):
+        try:
+            record = json.loads((directory / VM_RECORD).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if record.get("owner") != owner:
+            continue
+        for vm in record.get("vms", ()):
+            if isinstance(vm.get("pid"), int) and isinstance(vm.get("start_time"), str):
+                times[vm["pid"]] = vm["start_time"]
+    return times
+
+
 async def reclaim_owner_vms(owner: str, *, grace: float = 20.0) -> StopResult:
     import os
     import shutil
@@ -460,11 +562,20 @@ async def reclaim_owner_vms(owner: str, *, grace: float = 20.0) -> StopResult:
     from .quicksand_sdk import vm_directory_prefix
 
     def listing() -> str:
-        command = [shutil.which("ps") or "/bin/ps", "-axww", "-o", "pid=,command="]
-        return subprocess.run(command, capture_output=True, text=True, timeout=10).stdout
+        return process_listing()
 
     try:
-        pids = owner_processes(owner, await asyncio.to_thread(listing))
+        marked = owner_processes(owner, await asyncio.to_thread(listing))
+        recorded = recorded_start_times(owner)
+        # A recorded PID must still have its recorded start time (PID reuse guard).
+        pids = [
+            pid
+            for pid in marked
+            if pid not in recorded
+            or await asyncio.to_thread(process_start_time, pid) == recorded[pid]
+        ]
+        if len(pids) != len(marked):
+            return StopResult("unconfirmed", "quicksand-owner-vm-identity-mismatch")
         for number in (signal.SIGTERM, signal.SIGKILL):
             for pid in pids:
                 with suppress(ProcessLookupError, PermissionError):
@@ -486,6 +597,81 @@ async def reclaim_owner_vms(owner: str, *, grace: float = 20.0) -> StopResult:
     return StopResult("confirmed-deleted", "quicksand-owner-vms-absent")
 
 
+_CONTROL_LAUNCH = r"""
+p=""
+for d in /sys/class/virtio-ports/*; do [ "$(cat "$d/name")" = "$1" ] && p=/dev/$(basename "$d"); done
+[ -n "$p" ] || exit 70
+echo $$ > "$2"
+shift 2
+exec 3<>"$p"
+exec "$@" <&3 >&3 2>/dev/null
+"""
+
+
+class VirtioSerialChannel:
+    """The relay's byte stream over the dedicated virtio-serial port io.koder.ctrl.0.
+
+    The guest program's stdin and stdout are the port itself; the host side is the
+    QEMU chardev socket, so relay frames never share the guest agent's channel.
+    """
+
+    def __init__(self, vm, socket_path):
+        from .quicksand_sdk import CONTROL_PORT
+
+        self.vm, self.socket_path, self.port = vm, socket_path, CONTROL_PORT
+        self.pid_file = f"/run/koder-relay-{uuid.uuid4().hex}.pid"
+        self._task: asyncio.Task | None = None
+        self._reader = self._writer = None
+
+    async def start(self, argv) -> None:
+        command = shlex.join(
+            ["/bin/sh", "-c", _CONTROL_LAUNCH, "koder-ctrl", self.port, self.pid_file, *argv]
+        )
+        self._task = asyncio.create_task(self.vm.execute(command, timeout=86400))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while True:
+            try:
+                self._reader, self._writer = await asyncio.open_unix_connection(self.socket_path)
+                return
+            except OSError:
+                if loop.time() > deadline or self._task.done():
+                    raise ConnectionError("Quicksand control port is unavailable") from None
+                await asyncio.sleep(0.1)
+
+    async def read(self, max_bytes):
+        data = await self._reader.read(max_bytes)
+        return ("stdout", data) if data else None
+
+    async def write(self, value) -> None:
+        self._writer.write(value)
+        await self._writer.drain()
+
+    def revoke(self) -> None:
+        if self._writer is not None and not self._writer.is_closing():
+            self._writer.transport.abort()
+
+    async def aclose(self) -> None:
+        self.revoke()
+        with suppress(Exception):
+            # The guest end must not outlive this relay: the next one reopens the port.
+            await self.vm.execute(
+                shlex.join(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        'kill -9 "$(cat "$1")" 2>/dev/null; rm -f "$1"',
+                        "k",
+                        self.pid_file,
+                    ]
+                ),
+                timeout=10,
+            )
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
 class _ControlledClient:
     def __init__(self, client, adapter):
         self._client, self._adapter = client, adapter
@@ -503,6 +689,13 @@ class _ControlledClient:
         return session
 
     async def resume(self, state):
+        # This generation's marker and quotas: reclaiming the previous generation
+        # matches its own marker and must never hit the VM booted here.
+        state.run_options = {
+            **(state.run_options or {}),
+            "owner": self._adapter.owner,
+            "workload_quotas": quotas_for(self._adapter.plan.config.limits.resources),
+        }
         session = await self._client.resume(state)
         try:
             await self._adapter.start_session(session)

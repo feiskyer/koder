@@ -238,3 +238,51 @@ async def test_codex_processes_and_files_round_trip(served, tmp_path):
     async with asyncio.timeout(15):
         while server.active:
             await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_mounts_report_the_private_copy_and_export_needs_a_token(served, tmp_path):
+    server, client = served
+    server.host.mounts = [
+        {
+            "name": "workspace",
+            "hostPath": "/host/project",
+            "guestPath": "/workspace/repo",
+            "mode": "rw",
+            "copy": True,
+        }
+    ]
+    _, _, body = await call(client, "GET", "/health")
+    assert json.loads(body)["mounts"] == server.host.mounts
+    _, _, body = await call(client, "GET", "/mounts")
+    assert json.loads(body) == {"mounts": server.host.mounts}
+    status, _, body = await call(client, "POST", "/koder/export", json={"paths": ["a.txt"]})
+    assert status == 404 and "no Koder workspace" in json.loads(body)["error"]
+    assert (await call(client, "GET", "/koder/changes"))[0] == 404
+    open_server = ExternalSandboxServer(LocalHost(tmp_path), token=None)
+    open_client = TestClient(TestServer(open_server.app()))
+    await open_client.start_server()
+    open_client.headers = {}
+    try:
+        status, _, body = await call(open_client, "POST", "/koder/export", json={"paths": ["a"]})
+        assert status == 403 and "bearer token" in json.loads(body)["error"]
+    finally:
+        await open_client.close()
+
+
+def test_sandbox_cli_parses_every_action():
+    import argparse
+
+    from koder_agent.harness.cli.sandbox_serve import add_sandbox_arguments
+
+    parser = argparse.ArgumentParser()
+    add_sandbox_arguments(parser.add_subparsers(dest="command"))
+    serve = parser.parse_args(
+        ["sandbox", "serve", "--port", "127.0.0.1:9", "--token-fd", "5", "--preserve-source-path"]
+    )
+    assert (serve.listen, serve.token_fd, serve.preserve_source_path) == ("127.0.0.1:9", 5, True)
+    export = parser.parse_args(["sandbox", "export", "--url", "http://127.0.0.1:9", "a", "b"])
+    assert export.paths == ["a", "b"]
+    assert parser.parse_args(["sandbox", "status"]).sandbox_action == "status"
+    conformance = parser.parse_args(["sandbox", "conformance", "--", "--backend", "docker"])
+    assert conformance.arguments[-2:] == ["--backend", "docker"]

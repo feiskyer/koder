@@ -26,6 +26,8 @@ from agents.sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from agents.sandbox.types import ExecResult, User
 from pydantic import Field
 
+from .guest_cgroup import CGROUP_SETUP, cgroup_values, joined
+
 OWNER_ENV = "KODER_WORKSPACE_OWNER"
 OWNER_LABEL = "io.koder.workspace-control"
 IDLE_COMMAND = (
@@ -69,6 +71,8 @@ class AppleContainerSandboxClientOptions(BaseSandboxClientOptions):
     # Host path -> guest path; validated by the control adapter before creation.
     read_only_mounts: dict[str, str] = Field(default_factory=dict)
     labels: dict[str, str] = Field(default_factory=dict)
+    # Exact guest cgroup v2 quotas (cpu, memory_mib, pids) inside the VM sizing.
+    workload_quotas: dict[str, float | int] = Field(default_factory=dict)
 
 
 class AppleContainerSessionState(SandboxSessionState):
@@ -136,6 +140,31 @@ class AppleContainerSandboxSession(BaseSandboxSession):
     def from_state(cls, state: AppleContainerSessionState) -> AppleContainerSandboxSession:
         return cls(state=state)
 
+    @property
+    def workload_quotas(self) -> dict:
+        return dict(self.state.run_options.get("workload_quotas") or {})
+
+    async def setup_workload_cgroup(self) -> None:
+        """Create the guest quota cgroup after every VM (re)start."""
+        quotas = self.workload_quotas
+        if not quotas:
+            return
+        code, _stdout, stderr = await self._run(
+            "exec",
+            self.state.container_id,
+            "/bin/sh",
+            "-c",
+            CGROUP_SETUP,
+            "koder-cgroup",
+            *cgroup_values(quotas),
+            timeout=30,
+        )
+        if code != 0:
+            raise RuntimeError(
+                "Apple container guest cgroup quotas could not be applied: "
+                + stderr.decode("utf-8", "replace")[-200:]
+            )
+
     async def _after_start(self) -> None:
         await super()._after_start()
         # Later commands start in the materialized workspace root, as on Docker.
@@ -165,7 +194,7 @@ class AppleContainerSandboxSession(BaseSandboxSession):
                 for argument in ("--env", f"{name}={value}")
             ),
             self.state.container_id,
-            *(str(part) for part in command),
+            *joined(command, self.workload_quotas),
         ]
 
     async def _run(self, *arguments, input=None, timeout=60):
@@ -306,9 +335,14 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
             owner_id=owner,
             run_options=options.model_dump(mode="json"),
         )
-        return self._wrap_session(
-            AppleContainerSandboxSession(state=state), instrumentation=self._instrumentation
-        )
+        session = AppleContainerSandboxSession(state=state)
+        try:
+            # Quotas exist before the first workload command joins them.
+            await session.setup_workload_cgroup()
+        except RuntimeError:
+            await run_container(options.container_bin, "rm", "--force", container_id, timeout=30)
+            raise
+        return self._wrap_session(session, instrumentation=self._instrumentation)
 
     async def delete(self, session):
         inner = session._inner
@@ -333,6 +367,7 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
                 )
                 if code != 0:
                     raise AppleContainerError("saved container could not be restarted")
+                await session.setup_workload_cgroup()
             return self._wrap_session(session, instrumentation=self._instrumentation)
         # The container is gone: start an equivalent one; start() restores the snapshot.
         options = AppleContainerSandboxClientOptions.model_validate(
@@ -349,9 +384,9 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
             await run_container(options.container_bin, "rm", "--force", container_id, timeout=30)
             raise AppleContainerError("container run failed during recovery")
         state.container_id, state.workspace_root_ready = container_id, False
-        return self._wrap_session(
-            AppleContainerSandboxSession(state=state), instrumentation=self._instrumentation
-        )
+        session = AppleContainerSandboxSession(state=state)
+        await session.setup_workload_cgroup()
+        return self._wrap_session(session, instrumentation=self._instrumentation)
 
     def deserialize_session_state(self, payload: dict[str, object]) -> SandboxSessionState:
         return AppleContainerSessionState.model_validate(payload)

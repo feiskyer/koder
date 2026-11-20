@@ -444,9 +444,13 @@ class ProxyRelayService:
             if self.relay is None:
                 epoch = control.epoch
                 session = await self.runtime.workspace.start()
-                process = await self.runtime.backend_control.prepare_stdio(
-                    self.runtime.workspace, cwd=str(session.state.manifest.root), env={}
-                )
+                # A backend may offer a dedicated control bus instead of workload stdio.
+                channel = getattr(self.runtime.backend_control, "prepare_relay_channel", None)
+                process = await channel(self.runtime.workspace) if channel else None
+                if process is None:
+                    process = await self.runtime.backend_control.prepare_stdio(
+                        self.runtime.workspace, cwd=str(session.state.manifest.root), env={}
+                    )
                 relay = ControlPipeProxyRelay(
                     process,
                     proxy_port=urlsplit(await self.runtime.proxy.start()).port,

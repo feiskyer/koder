@@ -91,6 +91,7 @@ Top-level subcommands: `mcp`, `config`, `auth`, `plugin` (alias `plugins`),
 uv run koder mcp add myserver "python -m server"   # also: add-json, list, get, remove, approve, serve, reset-project-choices
 uv run koder config show --effective               # also: list, path, set, edit, init, validate, export, import
 uv run koder sandbox serve --backend docker        # External Sandbox protocol server over one workspace copy
+uv run koder sandbox status                         # also: changes, export, conformance, prepare-quicksand
 uv run koder auth login google                     # providers: google, claude, chatgpt, antigravity, copilot
 uv run koder auth login --token - claude           # token ingest without a browser (stdin or KODER_AUTH_TOKEN)
 uv run koder auth status --json                    # also: list, revoke

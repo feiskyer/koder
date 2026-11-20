@@ -106,6 +106,9 @@ class ExternalSandboxServer:
         app.router.add_post("/exec", self.exec_http)
         app.router.add_get("/exec/ws", self.exec_ws)
         app.router.add_get("/codex", self.codex)
+        # Koder extensions: review the private copy and export to the host explicitly.
+        app.router.add_get("/koder/changes", self.changes)
+        app.router.add_post("/koder/export", self.export)
         return app
 
     @web.middleware
@@ -141,13 +144,42 @@ class ExternalSandboxServer:
                 "shell": "/bin/bash",
                 "defaultCwd": host.default_cwd,
                 "activeCommands": self.active,
-                "mounts": [],
-                "network": "disabled",
+                "mounts": list(getattr(host, "mounts", [])),
             }
         )
 
     async def mounts(self, request):
-        return reply({"mounts": []})
+        return reply({"mounts": list(getattr(self.host, "mounts", []))})
+
+    async def changes(self, request):
+        from koder_agent.harness.commands.sandbox_control import changes_summary
+
+        runtime = getattr(self.host, "runtime", None)
+        if runtime is None:
+            return reply({"error": "this server has no Koder workspace"}, 404)
+        return reply({"summary": await changes_summary(runtime)})
+
+    async def export(self, request):
+        """Write selected workspace files back to the host project, by explicit request."""
+        if self.token is None:
+            return reply({"error": "export needs a server started with a bearer token"}, 403)
+        runtime = getattr(self.host, "runtime", None)
+        if runtime is None:
+            return reply({"error": "this server has no Koder workspace"}, 404)
+        try:
+            data = json.loads(await request.text())
+            paths = data.get("paths") if isinstance(data, dict) else None
+            if (
+                not isinstance(paths, list)
+                or not paths
+                or len(paths) > 1024
+                or not all(isinstance(item, str) and item for item in paths)
+            ):
+                raise ValueError("paths must be a nonempty list of workspace-relative paths")
+            exported = await runtime.export(paths)
+        except (ValueError, PermissionError) as error:
+            return reply({"error": str(error)}, 400)
+        return reply({"exported": list(exported)})
 
     # --- buffered execution --------------------------------------------------
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import stat
 import uuid
 from contextlib import suppress
@@ -26,6 +27,7 @@ from .backend_control import BackendControlError, BackendExecutionIdentity
 from .command_environment import forced_proxy_trust_environment
 from .control import ExecutionPlan, StopResult
 from .enforcement import PolicyEnforcement
+from .guest_cgroup import WORKLOAD_CGROUP, cgroup_values, joined
 
 _SENSITIVE = (".ssh", ".aws", ".koder", ".gnupg", ".config/gcloud", "Library/Keychains")
 _LAUNCH = 'set -C && echo "$$" > "$0" && exec "$@"'
@@ -42,13 +44,7 @@ def prepare_apple_container_plan(policy, config, prepared_plan):
         raise BackendControlError("Apple container compute has no network for a proxyRoute")
     if config.limits.require_native_expiry:
         raise BackendControlError("Apple container has no native expiry independent of Koder")
-    resources = config.limits.resources
-    if any(value is not None for value in (resources.cpu, resources.memory_mib, resources.pids)):
-        # Never ignore a quota: VM CPU/RAM come from clientOptions, PIDs are unsupported.
-        raise BackendControlError(
-            "Apple container sizes its VM with clientOptions.cpus/memoryMib; "
-            "limits.resources quotas are unsupported"
-        )
+    # limits.resources size the VM and an exact guest cgroup (see configure).
     steps = (
         *config.bootstrap,
         *(step for package in config.capabilities for step in package.setup),
@@ -116,8 +112,9 @@ def validate_read_only_mounts(mounts: dict[str, str], *, home: Path | None = Non
 class AppleContainerStdioProcess:
     """``container exec --interactive``: separate streams, real EOF, PGID reclaim."""
 
-    def __init__(self, binary, container_id, *, cwd, user=None, env=None):
+    def __init__(self, binary, container_id, *, cwd, user=None, env=None, quotas=None):
         self.binary, self.container_id = binary, container_id
+        self.quotas = dict(quotas or {})
         self.cwd, self.user, self.env = cwd, user, dict(env or {})
         self.pid_file = f"/tmp/.koder-stdio-{uuid.uuid4().hex}.pid"
         self.process = None
@@ -145,7 +142,7 @@ class AppleContainerStdioProcess:
             "-c",
             _LAUNCH,
             self.pid_file,
-            *argv,
+            *joined(argv, self.quotas),
         ]
         self.process = await asyncio.create_subprocess_exec(
             self.binary,
@@ -278,12 +275,28 @@ class AppleContainerBackendControl:
             raise BackendControlError("workspace root must be an owned absolute guest directory")
         mounts = validate_read_only_mounts(options.read_only_mounts)
         self.binary = options.container_bin
-        self.options = options.model_copy(
-            update={
-                "read_only_mounts": mounts,
-                "labels": {**options.labels, OWNER_LABEL: self.owner},
-            }
-        )
+        resources = self.plan.config.limits.resources
+        quotas = {
+            name: value
+            for name, value in (
+                ("cpu", resources.cpu),
+                ("memory_mib", resources.memory_mib),
+                ("pids", resources.pids),
+            )
+            if value is not None
+        }
+        update = {
+            "read_only_mounts": mounts,
+            "labels": {**options.labels, OWNER_LABEL: self.owner},
+            "workload_quotas": quotas,
+        }
+        # The VM is sized around the exact guest quotas: whole CPUs, plus memory
+        # headroom for the guest kernel and init outside the workload cgroup.
+        if "cpu" in quotas:
+            update["cpus"] = float(max(1, math.ceil(float(quotas["cpu"]))))
+        if "memory_mib" in quotas:
+            update["memory_mib"] = max(options.memory_mib, int(quotas["memory_mib"]) + 256)
+        self.options = options.model_copy(update=update)
         self.allocation_started = True
         return _ControlledClient(client, self), self.options
 
@@ -366,7 +379,38 @@ class AppleContainerBackendControl:
             expected_memory,
         ):
             raise BackendControlError("Apple container memory allocation was not confirmed")
+        enforcement = []
+        quotas = inner.workload_quotas
+        if quotas:
+            code, stdout, _ = await run_container(
+                self.binary,
+                "exec",
+                inner.state.container_id,
+                "/bin/sh",
+                "-c",
+                'cd "$1" && cat memory.max pids.max cpu.max',
+                "koder-readback",
+                WORKLOAD_CGROUP,
+                timeout=10,
+            )
+            memory, pids, cpu = cgroup_values(quotas)
+            observed = stdout.decode("ascii", "replace").split("\n") if code == 0 else []
+            expected = [memory or "max", pids or "max", (cpu + " 100000") if cpu else "max 100000"]
+            if observed[:3] != expected:
+                raise BackendControlError("Apple container guest cgroup quotas were not confirmed")
+            enforcement.append(
+                PolicyEnforcement(
+                    "compute resources",
+                    "backend",
+                    "VM CPU/RAM sizing plus a guest cgroup v2 quota for every workload command",
+                    requested=", ".join(f"{key}={value}" for key, value in sorted(quotas.items())),
+                    effective=", ".join(observed[:3]),
+                    executor="apple-container",
+                    evidence=("container inspect resources", "guest cgroup koder-workload"),
+                )
+            )
         return (
+            *enforcement,
             PolicyEnforcement(
                 "compute network",
                 "backend",
@@ -402,6 +446,11 @@ class AppleContainerBackendControl:
                 raise BackendControlError("Apple container process domain did not restart")
         if not await inner.running():
             raise BackendControlError("Apple container did not restart after sealing")
+        try:
+            # A VM restart starts with a fresh cgroup tree.
+            await inner.setup_workload_cgroup()
+        except RuntimeError as error:
+            raise BackendControlError(str(error)) from None
         if self.forced_proxy:
             await self._install_proxy_ca(inner)
         return await self.verify(workspace)
@@ -427,6 +476,7 @@ class AppleContainerBackendControl:
             cwd=str(target),
             user=getattr(user, "name", user),
             env=env,
+            quotas=session._inner.workload_quotas,
         )
 
     async def read_bounded(self, workspace, path, *, user, max_bytes, timeout):

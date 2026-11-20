@@ -28,8 +28,8 @@ class GuestCommand:
         self.closed = False
 
     @classmethod
-    async def launch(cls, backend, workspace, root, spec) -> GuestCommand:
-        process = await backend.prepare_stdio(workspace, cwd=root, env={})
+    async def launch(cls, backend, workspace, root, spec, *, env=None) -> GuestCommand:
+        process = await backend.prepare_stdio(workspace, cwd=root, env=dict(env or {}))
         command = cls(process)
         try:
             await process.start(["python3", "-I", "-c", SUPERVISOR])

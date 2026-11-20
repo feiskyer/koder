@@ -772,19 +772,30 @@ to guest paths for read-only references; credential directories (`~/.ssh`,
 `~/.aws`, `~/.koder`, Keychains), overlapping sources or targets and hard-link
 aliases are rejected before creation. Owned containers carry an owner label, so
 cleanup lists, removes and confirms their absence. The VM is sized by
-`clientOptions.cpus` and `memoryMib`; `limits.resources` quotas, native expiry,
-`proxyRoute` and published ports are rejected rather than ignored.
+`clientOptions.cpus` and `memoryMib`. `limits.resources` sets exact quotas: the VM
+gets whole CPUs and memory headroom, and a guest cgroup v2 `koder-workload`
+enforces the CPU, memory (no swap) and PID limits; every workload command joins
+it, the cgroup is rebuilt after each VM restart, and verification reads the
+values back. Native expiry, `proxyRoute` and published ports are rejected rather
+than ignored.
 
-`quicksand` runs each workspace in a Microsoft Quicksand QEMU VM. Install it
+`quicksand` runs each workspace in a Microsoft Quicksand QEMU VM. The proxy relay uses
+a dedicated virtio-serial port, `io.koder.ctrl.0`, separate from Quicksand's
+guest agent channel; `/sandbox network` reports it as `virtio-serial-relay`. Install it
 with a native-architecture Python (`uv tool install 'koder[quicksand]'`) plus
 the `quicksand-ubuntu` image wheel from
 `https://microsoft.github.io/quicksand/simple/` (the PyPI package is an
 image-less stub); the default `ubuntu` image provides the `python3` and `tar`
-that the relay and command deadlines need. For `alpine`, run `koder sandbox prepare-quicksand --output DIR`: it boots the
-stock image with no network, fetches only GET requests below one Alpine release
-on `dl-cdn.alpinelinux.org` (bounded, no redirects), lets `apk` verify every
-signed index and package checksum offline in the VM, installs `bash`, `python3`
-and `ca-certificates`, and saves the image with a SHA-256 manifest. Point
+that the relay and command deadlines need. Prepare an image with `/sandbox prepare quicksand [--image alpine|ubuntu]
+[--packages a,b] [--output DIR]` (or `koder sandbox prepare-quicksand --output
+DIR [--image ...]`). For `alpine` it boots the stock image with no network,
+fetches only GET requests below one Alpine release on `dl-cdn.alpinelinux.org`
+(bounded, no redirects), lets `apk` verify every signed index and package
+checksum offline in the VM, and installs `bash`, `python3`, `git`, `ripgrep`,
+`ca-certificates` and `tar` by default. `ubuntu` installs nothing and refuses
+packages it lacks. Both create the `koder-workload` and `koder-relay` accounts,
+check every requested package, and save the image with a SHA-256 manifest that
+records the Quicksand versions, release and account UIDs. Point
 `clientOptions.preparedImage` (or an absolute `image`) at it; every boot rechecks
 the digests, ownership and permissions and refuses a changed image. Availability requires
 the interpreter to match the hardware architecture (a Rosetta or Windows on Arm
@@ -857,20 +868,39 @@ Sandbox protocol revision 1 (core profile: discovery, buffered and streaming
 shell execution, and the Codex process and filesystem RPC):
 
 ```bash
-koder sandbox serve --backend docker --image python:3.13-slim --listen 127.0.0.1:8688
+koder sandbox serve --backend docker --image python:3.13-slim --port 127.0.0.1:8688
 ```
 
-The current project is copied into the workspace; clients never write the host
-tree, and changes reach it only through an explicit export. Compute needs
-`/bin/bash` and `python3`; the workspace network is disabled. The server listens
-only on loopback and accepts exactly one loopback `Host`. Browser requests (any
-`Origin` or Fetch Metadata) are refused, since the browser, mounts and proxy
-profiles are not served. Every request needs the printed bearer token in
-`Authorization: Bearer ...`; `--token-file` writes it to a new `0600` file
-instead. `--allow-unauthenticated-loopback` accepts tokenless loopback clients
-for compatibility with original protocol clients. Disconnecting cancels the
+The current project is copied into the workspace and reported as the
+`workspace` mount with `"copy": true`; clients never write the host tree. The
+project's sandbox policy applies, including network rules and `vault://`
+bindings (`--vault-unlock-fd` unlocks the Vault), and guest commands receive
+the managed proxy and CA environment for the current phase. Compute needs
+`/bin/bash` and `python3`. `--preserve-source-path` also makes the copy reachable
+at the host project's absolute path inside the guest; backends with an immutable
+root filesystem, such as Docker version 1, refuse it at startup.
+
+The server listens only on loopback and accepts exactly one loopback `Host`.
+Browser requests (any `Origin` or Fetch Metadata) are refused, since the browser,
+mounts and proxy profiles are not served. Every request needs the bearer token
+in `Authorization: Bearer ...`: it is printed, or written to a new `0600` file
+with `--token-file` or to an inherited descriptor with `--token-fd`.
+`--allow-unauthenticated-loopback` accepts tokenless loopback clients for
+compatibility with original protocol clients. Disconnecting cancels the
 command's process group, and `activeCommands` returns to zero. `Ctrl-C` stops
 the server and deletes the workspace.
+
+Review and export are explicit:
+
+```bash
+koder sandbox changes --url http://127.0.0.1:8688 --token-file token
+koder sandbox export --url http://127.0.0.1:8688 --token-file token src/app.py
+```
+
+Export is available only on a server started with a token. `koder sandbox
+status` lists each backend's availability and validation tier, and `koder
+sandbox conformance -- --backend ID ...` runs the backend conformance suite from
+a source checkout.
 
 ## Status Fields
 

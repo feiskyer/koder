@@ -132,8 +132,11 @@ def test_plan_routes_forced_proxy_through_the_relay_only():
             plan_for(network)
     with pytest.raises(BackendControlError, match="publish ports"):
         plan_for(exposedPorts=[8080])
-    with pytest.raises(BackendControlError, match="quotas are unsupported"):
-        plan_for(limits={"resources": {"pids": 64}})
+    # Quotas size the VM and an exact guest cgroup; non-positive values are refused.
+    plan, adapter = plan_for(limits={"resources": {"cpu": 0.5, "memoryMiB": 256, "pids": 64}})
+    assert plan.config.limits.resources.pids == 64
+    with pytest.raises(ValueError, match="positive"):
+        plan_for(limits={"resources": {"pids": 0}})
     with pytest.raises(BackendControlError, match="loopback"):
         adapter.configure_proxy("10.0.0.1", 3128, "/dev/null")
 
@@ -205,3 +208,22 @@ async def test_stdio_has_real_eof_and_revocation_reclaims(fake_container, tmp_pa
     await blocked.aclose()
     assert blocked.process.returncode is not None
     assert stat.S_ISREG(os.stat(fake_container.binary).st_mode)
+
+
+def test_quotas_size_the_vm_and_wrap_every_workload_command():
+    from koder_agent.harness.sandbox.apple_container_sdk import (
+        AppleContainerSandboxClientOptions,
+        cgroup_values,
+        joined,
+    )
+
+    _plan, adapter = plan_for(limits={"resources": {"cpu": 0.5, "memoryMiB": 256, "pids": 64}})
+    manifest = SimpleNamespace(root="/workspace")
+    _client, options = adapter.configure(object(), AppleContainerSandboxClientOptions(), manifest)
+    assert options.cpus == 1.0 and options.memory_mib == 1024
+    assert options.workload_quotas == {"cpu": 0.5, "memory_mib": 256, "pids": 64}
+    assert cgroup_values(options.workload_quotas) == [str(256 * 1024 * 1024), "64", "50000"]
+    wrapped = joined(["python3", "-c", "print(1)"], options.workload_quotas)
+    assert wrapped[:2] == ["/bin/sh", "-c"] and "koder-workload/cgroup.procs" in wrapped[2]
+    assert wrapped[-3:] == ["python3", "-c", "print(1)"]
+    assert joined(["true"], {}) == ["true"]

@@ -121,11 +121,15 @@ def run():
   with os.fdopen(fd,"wb") as stream:stream.write(base64.b64decode(request["dataBase64"]))
   return {}
  if op=="open":
-  info=regular(path,True);target=request["snapshot"]
-  if os.path.lexists(target):raise Failure("EEXIST","invalid")
+  info=regular(path,True)
   if info.st_size>request["remaining"]:raise Failure("EFBIG","invalid")
-  os.makedirs(os.path.dirname(target),mode=0o700,exist_ok=True)
-  shutil.copyfile(path,target);return {"size":os.path.getsize(target)}
+  for root in request["roots"]:
+   try:os.makedirs(root,mode=0o700,exist_ok=True)
+   except OSError:continue
+   target=os.path.join(root,request["name"])
+   if os.path.lexists(target):raise Failure("EEXIST","invalid")
+   shutil.copyfile(path,target);return {"size":os.path.getsize(target),"snapshot":target}
+  raise Failure("EACCES","error")
  if op=="readBlock":
   try:size=os.path.getsize(request["snapshot"])
   except FileNotFoundError:raise Failure("EBADF","invalid")
