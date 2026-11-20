@@ -433,6 +433,10 @@ def _url(value: str) -> _URL:
         raise EgressDeniedError("invalid_url") from None
 
 
+# Denials a user may resolve with network.onDenied "ask"; deny lists never qualify.
+ASKABLE_DENIALS = frozenset({"host_not_allowed", "rule_mismatch", "rule_required"})
+
+
 def _path_matches(path: str, prefix: str) -> bool:
     from urllib.parse import unquote
 
@@ -589,6 +593,9 @@ class EgressGate:
         self._tokens: dict[bytes, _PhaseState] = {}
         self._locks: WeakKeyDictionary[WorkspaceControl, asyncio.Lock] = WeakKeyDictionary()
         self._unsubscribe = vault.add_revocation_listener(self._vault_revoked)
+        # network.onDenied "ask": per-owner approvers and grants for one epoch/phase.
+        self._denial_approvers: dict = {}
+        self._session_grants: dict = {}
         self._credential_watch: asyncio.Task | None = None
         self._closed = False
 
@@ -844,7 +851,7 @@ class EgressGate:
             if not self.can_tunnel(owner, target, admission):
                 raise EgressDeniedError("connect_requires_inspection")
             url = _url("https://" + target)
-            rule, rules = self._request_rules(owner, admission, url, None, None)
+            rule, rules = await self._rules_or_ask(owner, admission, url, None, None)
             deadline = asyncio.get_running_loop().time() + rule.request_timeout_seconds
             limits = (
                 min(rule.max_request_bytes, max_request_bytes),
@@ -1079,10 +1086,47 @@ class EgressGate:
             for config in configs
         )
 
-    def _request_rules(self, owner, admission, url, method, rule_id):
+    def set_denial_approver(self, owner: WorkspaceControl, approver):
+        """Let an interactive user allow an eligible denied request once or for the session."""
+        self._denial_approvers[owner] = approver
+
+        def remove() -> None:
+            if self._denial_approvers.get(owner) is approver:
+                del self._denial_approvers[owner]
+            self._session_grants.pop(owner, None)
+
+        return remove
+
+    def session_grants(self, owner: WorkspaceControl) -> tuple[NetworkRule, ...]:
+        return tuple(
+            rule
+            for epoch, phase, rule in self._session_grants.get(owner, ())
+            if (epoch, phase) == (owner.epoch, owner.phase)
+        )
+
+    def _request_rules(self, owner, admission, url, method, rule_id, extra=()):
+        policies = list(self._policies(owner, admission))
+        granted = (
+            *(
+                rule
+                for epoch, phase, rule in self._session_grants.get(owner, ())
+                if (epoch, phase) == (admission.epoch, admission.phase)
+            ),
+            *extra,
+        )
+        if granted:
+            # Grants widen only the owner's own layer; ancestor layers still decide.
+            own = policies[0]
+            policies[0] = replace(
+                own,
+                allowed_hosts=tuple(
+                    dict.fromkeys((*own.allowed_hosts, *(r.host for r in granted)))
+                ),
+                rules=(*own.rules, *granted),
+            )
         matches = tuple(
             _match_rule(policy, url, method, rule_id if index == 0 else None)
-            for index, policy in enumerate(self._policies(owner, admission))
+            for index, policy in enumerate(policies)
         )
         effective = replace(
             matches[0],
@@ -1098,6 +1142,62 @@ class EgressGate:
             },
         )
         return effective, matches
+
+    async def _rules_or_ask(self, owner, admission, url, method, rule_id):
+        try:
+            return self._request_rules(owner, admission, url, method, rule_id)
+        except EgressDeniedError as error:
+            approver = self._denial_approvers.get(owner)
+            if (
+                approver is None
+                or rule_id is not None
+                or owner.plan.config.network.on_denied != "ask"
+                or error.reason not in ASKABLE_DENIALS
+                or admission.phase not in {Phase.SETUP, Phase.RUN}
+            ):
+                raise
+            segments = [part for part in url.path.split("/") if part]
+            prefix = "/" + segments[0] if method is not None and segments else None
+            # A configured destination keeps its own networks, limits and query keys,
+            # so asking widens only method/path; a new host gets no private networks.
+            existing = next(
+                (
+                    item
+                    for item in self._policies(owner, admission)[0].rules
+                    if (item.host, item.scheme, item.port) == (url.host, url.scheme, url.port)
+                ),
+                NetworkRule("asked", url.host, scheme=url.scheme, port=url.port),
+            )
+            rule = replace(
+                existing,
+                id=f"asked-{url.host}-{len(self._session_grants.get(owner, ())) + 1}",
+                methods=(method,) if method is not None else ("GET", "HEAD"),
+                path_prefixes=(prefix,) if prefix else None,
+                exact_paths=None,
+            )
+            try:
+                # Never ask for what an ancestor (or a deny list) still forbids.
+                self._request_rules(owner, admission, url, method, None, extra=(rule,))
+            except EgressDeniedError:
+                raise error from None
+            choice = await approver(
+                url=f"{url.scheme}://{url.host}:{url.port}",
+                methods=rule.methods,
+                path_prefix=prefix,
+                phase=admission.phase.value,
+                reason=error.reason,
+            )
+            owner.recheck(admission)
+            if choice not in {"once", "session"}:
+                raise error from None
+            if choice == "session":
+                self._session_grants.setdefault(owner, []).append(
+                    (admission.epoch, admission.phase, rule)
+                )
+            await owner.record_live_network_update("on_denied_" + choice)
+            return self._request_rules(
+                owner, admission, url, method, None, extra=(rule,) if choice == "once" else ()
+            )
 
     async def _addresses(
         self, url: _URL, layers: tuple[tuple[NetworkRule, ...], ...], policies=()
@@ -1133,7 +1233,8 @@ class EgressGate:
                     permitted = True
                     break
             if not permitted:
-                raise EgressDeniedError("address_not_allowed")
+                # Only non-global addresses can fail: public ones always pass.
+                raise EgressDeniedError("private_ip_blocked")
         return tuple(dict.fromkeys(result))
 
     def _replace_markers(
@@ -1448,7 +1549,7 @@ class EgressGate:
             ):
                 raise EgressDeniedError("websocket_tls_context_required")
             policy = self._policy(owner, admission)
-            rule, rules = self._request_rules(
+            rule, rules = await self._rules_or_ask(
                 owner, admission, url, request.method, request.rule_id
             )
             if websocket is not None:

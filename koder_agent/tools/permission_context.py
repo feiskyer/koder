@@ -575,6 +575,51 @@ async def _ask_once_only(approver: Approver, tool_name: str, arguments: dict, de
     return await approver(tool_name, arguments, decision)
 
 
+async def approve_sandbox_network(
+    arguments: dict, reason: str, *, context: ToolPermissionContext | None = None
+) -> str | None:
+    """Ask whether a denied sandbox request may proceed once or for this session.
+
+    Returns ``"once"``, ``"session"`` or ``None``. Nothing is persisted: an
+    "always" answer is treated as this session only.
+    """
+    from koder_agent.harness.permissions.results import PermissionEvaluationResult
+
+    ctx = context or _tool_permission_ctx.get()
+    if ctx is None or ctx.approver is None:
+        return None
+    decision = PermissionEvaluationResult.approval_required(
+        tool_name="sandbox_network", reason=reason
+    )
+    from koder_agent.harness.permissions.interactive_approver import InteractiveApprover
+
+    scope = f"{','.join(arguments.get('methods', ()))} {arguments.get('url', '')}" + (
+        arguments.get("path_prefix", "") if arguments.get("path_prefix", "").startswith("/") else ""
+    )
+    approver = ctx.approver
+    try:
+        if isinstance(approver, RoutingApprover) and isinstance(
+            approver._parent, InteractiveApprover
+        ):
+            verdict = await approver._parent(
+                "sandbox_network",
+                arguments,
+                decision,
+                requester=approver.requester,
+                session_scope=scope,
+            )
+        elif isinstance(approver, InteractiveApprover):
+            verdict = await approver("sandbox_network", arguments, decision, session_scope=scope)
+        else:
+            verdict = await approver("sandbox_network", arguments, decision)
+    except Exception:
+        logger.debug("Sandbox network approver raised", exc_info=True)
+        return None
+    if verdict in _ALLOW_SESSION_RESULTS | _ALLOW_ALWAYS_RESULTS:
+        return "session"
+    return "once" if verdict in _ALLOW_ONCE_RESULTS else None
+
+
 async def approve_sandbox_degradation(
     tool_name: str,
     arguments: dict,

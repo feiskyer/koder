@@ -188,6 +188,8 @@ class WorkspaceControl:
         self.ready_mcp: set[str] = set()
         self.credential_revisions: tuple[tuple[str, int], ...] = ()
         self._run_committed = False
+        # Counts live network allowances adopted without rebuilding compute.
+        self.policy_revision = 0
         self._content_update_active = False
         self._content_update_identity = None
         self.maintenance: MaintenanceRecord | None = None
@@ -1176,7 +1178,13 @@ class WorkspaceControl:
         self._require_phase(phase, epoch)
         if phase == Phase.RUN:
             self._run_committed = True
+        self.policy_revision += 1
         await self._record("network_policy_live_update", "success", reason="allowance")
+
+    async def record_live_network_update(self, reason: str) -> None:
+        """Audit a network grant adopted without a plan change (network.onDenied ask)."""
+        self.policy_revision += 1
+        await self._record("network_policy_live_update", "success", reason=reason)
 
     async def clear_lock(self, reason: str) -> None:
         if (

@@ -90,7 +90,9 @@ async def test_allowance_applies_atomically_and_closes_old_streams(tmp_path):
         )
         plan, rule = allowance_plan(owner, request)
         assert plan.config.credentials == owner.plan.config.credentials
+        assert owner.policy_revision == 0
         await owner.apply_network_allowance(plan)
+        assert owner.policy_revision == 1
         assert revoked == [True] and owner.phase == Phase.RUN and owner.model_allowed
         with pytest.raises(Exception):
             owner.recheck(admission)

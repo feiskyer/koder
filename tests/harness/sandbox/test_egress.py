@@ -387,7 +387,7 @@ async def test_private_dns_requires_exact_trusted_network_and_all_answers_are_ch
         tmp_path, network={"mode": "restricted", "allowedHosts": ["api.test"]}
     ) as owner:
         gate = EgressGate(MemoryVault(), ssl_context=tls_contexts[1], resolver=mixed)
-        with pytest.raises(EgressDeniedError, match="address_not_allowed"):
+        with pytest.raises(EgressDeniedError, match="private_ip_blocked"):
             await gate.send(owner, RequestIntent("GET", "https://api.test/"))
         await gate.aclose()
 

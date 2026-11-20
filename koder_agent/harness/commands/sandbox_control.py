@@ -944,8 +944,8 @@ async def network_allow(sandbox, args, *, cwd, resolve_policy) -> str:
     methods = ",".join(rule.methods or ())
     paths = ", ".join(rule.path_prefixes) if rule.path_prefixes else "any path"
     return (
-        f"Allowed {methods} {request.origin} ({paths}) for {request.phase} as {rule.id}. "
-        "Existing proxied connections were closed. "
+        f"Allowed {methods} {request.origin} ({paths}) for {request.phase} as {rule.id} "
+        f"(policy revision {control.policy_revision}). Existing proxied connections were closed. "
         + (f"Saved to {saved}." if saved else "Session only; use --save-project to persist.")
     )
 
@@ -960,9 +960,17 @@ async def inspector_command(sandbox, args) -> str:
     action = args[0] if args else "status"
     if action == "start":
         if sandbox.inspector is None:
-            sandbox.inspector = EgressInspectorServer(control.egress_events)
+
+            async def allow(origin, methods, pathPrefix, phase):  # noqa: N803
+                options = [origin, "--methods", methods or "GET,HEAD", "--phase", phase or "run"]
+                if pathPrefix:
+                    options += ["--path-prefix", pathPrefix]
+                # Session only: the page never writes project settings or credentials.
+                return await network_allow(sandbox, options, cwd=None, resolve_policy=None)
+
+            sandbox.inspector = EgressInspectorServer(control.egress_events, allow=allow)
         url = await sandbox.inspector.start()
-        return f"Sandbox inspector (read-only, loopback only): {url}"
+        return f"Sandbox inspector (loopback only; edits public session rules): {url}"
     if action == "stop":
         if sandbox.inspector is not None:
             await sandbox.inspector.aclose()

@@ -195,6 +195,7 @@ def _managed_prompt(
     session: bool = False,
     *,
     requester: ApprovalRequester | None = None,
+    persistent: bool = True,
 ):
     """The next renderer's structured request (presentation only).
 
@@ -227,6 +228,7 @@ def _managed_prompt(
         session=session,
         requester=requester.display if requester is not None else "",
         foreground_agent=requester is not None and not requester.background,
+        persistent=persistent,
     )
 
 
@@ -272,6 +274,7 @@ class InteractiveApprover:
         requester: ApprovalRequester | None = None,
         name_only: bool = False,
         once_only: bool = False,
+        session_scope: str | None = None,
     ) -> str:
         from .rule_sources import current_permission_session_id
 
@@ -298,6 +301,11 @@ class InteractiveApprover:
             except Exception:
                 persistent_scope = None
         session_offered = bool(persistent_scope) and has_session
+        # The scope a session answer covers; equals the persistent one unless the
+        # caller holds a session-only grant (never saved, so no "always" choice).
+        session_display = persistent_scope
+        if session_scope and not once_only and not name_only:
+            session_display, persistent_scope, session_offered = session_scope, None, True
         arg_summary = _summarize_arguments(tool_name, arguments)
         # tool_name comes from our own registry, but arguments/reason may echo
         # untrusted, prompt-injected content — sanitize control chars so they
@@ -309,7 +317,7 @@ class InteractiveApprover:
             lines.append(f"  reason: {_sanitize(reason)}")
         if session_offered:
             lines.append(
-                f"  [s] scope: {_sanitize(tool_name)}({_sanitize(persistent_scope)})"
+                f"  [s] scope: {_sanitize(tool_name)}({_sanitize(session_display)})"
                 " until this session ends; never saved"
             )
         if persistent_scope:
@@ -375,7 +383,7 @@ class InteractiveApprover:
                     *(
                         [
                             f"Session allow scope: {_sanitize(tool_name)}"
-                            f"({_sanitize(persistent_scope)})"
+                            f"({_sanitize(session_display)})"
                             "\nThis rule lasts until this session ends or Koder exits;"
                             " it is never saved."
                         ]
@@ -397,9 +405,10 @@ class InteractiveApprover:
                     tool_name,
                     arguments,
                     reason,
-                    persistent_scope,
+                    session_display,
                     session_offered,
                     requester=requester,
+                    persistent=persistent_scope is not None,
                 )
             except Exception:
                 # Presentation must never block the request: keep the plain

@@ -13665,7 +13665,7 @@
         {
           "send": "/sandbox inspector start",
           "expect_all": [
-            "Sandbox inspector (read-only, loopback only): http://127.0.0.1:"
+            "Sandbox inspector (loopback only; edits public session rules): http://127.0.0.1:"
           ],
           "timeout": 30,
           "capture": "visible"
@@ -13708,6 +13708,138 @@
             [
               "pypi.org",
               "live-"
+            ]
+          ]
+        },
+        {
+          "file_glob_contains": [
+            "$HOME/.koder/sandboxes/*/state.json",
+            [
+              "\"status\": \"closed\""
+            ]
+          ]
+        }
+      ]
+    },
+    "sandbox-network-ask": {
+      "validation_level": "acceptance",
+      "cli_args": [
+        "--session",
+        "sandbox-network-ask"
+      ],
+      "purpose": "Deny a real proxied request by path inside an authenticated CONNECT, ask the interactive user before failing it under network.onDenied ask, admit it once on approval, and verify the HTTP/2 response.",
+      "acceptance_criteria": [
+        "the denied in-tunnel request pauses for an approval prompt that names the precise reason and destination",
+        "approving once admits the same request at the gate, and the grant is audited as network_policy_live_update",
+        "the grant is session-only: project settings are unchanged and close releases the workspace"
+      ],
+      "acceptance_artifacts": [
+        "approval prompt capture",
+        "correlated HTTP/2 result",
+        "unchanged settings and owned resource cleanup"
+      ],
+      "env": {
+        "KODER_MODEL": "openai/koder-fixture",
+        "KODER_CONTEXT_WINDOW": "128000",
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-observability-fixture"
+      },
+      "fake_openai": {
+        "port": 0,
+        "response": "http2 auxiliary request",
+        "log_file": "$HOME/ask-provider.log",
+        "ready_file": "$HOME/ask-provider.ready",
+        "scenario": "sandbox_http2_tool",
+        "stream_delay": 0.01,
+        "stream_lines": 1
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/.koder/settings.local.json",
+          "content": "{\"sandbox\": {\"enabled\": true, \"version\": 1, \"backend\": \"docker\", \"executionMode\": \"workspace\", \"network\": {\"mode\": \"restricted\", \"transport\": \"proxy\", \"tlsInspection\": \"all\", \"allowedHosts\": [\"localhost\"], \"rules\": [{\"id\": \"fixture\", \"host\": \"localhost\", \"port\": 1, \"allowedNetworks\": [\"127.0.0.1/32\", \"::1/128\"], \"requestTimeoutSeconds\": 10, \"methods\": [\"GET\"], \"pathPrefixes\": [\"/other\"], \"queryKeys\": []}], \"onDenied\": \"ask\"}, \"memory\": false, \"skills\": {\"inherit\": false}, \"limits\": {\"workspaceTtlSeconds\": 1800}, \"clientOptions\": {\"image\": \"koder-sandbox-control:git-acceptance-20261103\"}}}\n"
+        },
+        {
+          "path": "$REPO/http2_client.py",
+          "content": "import json\nimport os\nimport subprocess\nimport sys\n\nresult = subprocess.run(\n    [\"curl\", \"--http2\", \"--silent\", \"--show-error\", \"--max-time\", \"10\",\n     \"--cacert\", os.environ[\"SSL_CERT_FILE\"], \"--noproxy\", \"\", \"--write-out\",\n     \"\\n%{http_code}\\n%{http_version}\", \"https://localhost:1/allowed\"],\n    text=True, capture_output=True, timeout=15,\n)\nbody, status, version = result.stdout.rsplit(\"\\n\", 2)\nprint(json.dumps({\"status\": int(status), \"body\": body, \"version\": version}))\nif result.returncode:\n    sys.stderr.write(result.stderr)\nraise SystemExit(result.returncode)\n"
+        }
+      ],
+      "turns": [
+        {
+          "send": "Run the configured HTTP/2 client. KODER_HTTP2_REQUEST KODER_WAIT_FOR_APPROVAL",
+          "expect_all": [
+            "initialize persistent sandbox",
+            "sandbox degradation approval required"
+          ],
+          "timeout": 45,
+          "capture": "visible"
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "python3 http2_client.py",
+            "Allow this command?"
+          ],
+          "timeout": 45,
+          "capture": "visible"
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "rule_mismatch",
+            "localhost:1",
+            "Yes, for this session"
+          ],
+          "timeout": 45,
+          "capture": "visible"
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "Allowed once: sandbox_network"
+          ],
+          "timeout": 45,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox audit",
+          "expect_all": [
+            "network_policy_live_update",
+            "on_denied_once"
+          ],
+          "timeout": 30,
+          "capture": "visible"
+        },
+        {
+          "send": "/sandbox close",
+          "expect_all": [
+            "Sandbox closed; recovery state:"
+          ],
+          "timeout": 40,
+          "capture": "visible"
+        }
+      ],
+      "post_assertions": [
+        {
+          "file_contains": [
+            "$HOME/ask-provider.log",
+            [
+              "call_http2_request",
+              "python3 http2_client.py"
+            ]
+          ]
+        },
+        {
+          "file_not_contains": [
+            "$REPO/.koder/settings.local.json",
+            [
+              "pypi.org",
+              "asked-"
             ]
           ]
         },

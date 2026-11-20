@@ -188,7 +188,7 @@ class ApprovalPreview:
 
 
 def _approval_choices(
-    tool_name: str, rule: str | None, session: bool = False
+    tool_name: str, rule: str | None, session: bool = False, persistent: bool = True
 ) -> tuple[Choice, ...]:
     choices = [Choice("Yes, once", "y", key="y", verdict=ALLOW)]
     if rule and session:
@@ -201,7 +201,7 @@ def _approval_choices(
                 verdict=SESSION,
             )
         )
-    if rule:
+    if rule and persistent:
         choices.append(
             Choice(f"Yes, always for `{tool_name}({rule})`", "a", key="a", verdict=ALWAYS)
         )
@@ -254,12 +254,13 @@ class ApprovalPrompt(OptionPrompt):
         question: str = "",
         requester: str = "",
         foreground_agent: bool = False,
+        persistent: bool = True,
     ) -> ApprovalPrompt:
         foreground_agent = bool(requester) and foreground_agent
         prompt = super().__new__(
             cls,
             text,
-            choices=_approval_choices(tool_name, rule, session),
+            choices=_approval_choices(tool_name, rule, session, persistent),
             question=question or _QUESTIONS.get(tool_name, "Allow this action?"),
             hint=APPROVAL_AGENT_HINT if foreground_agent else APPROVAL_HINT,
         )
@@ -270,6 +271,8 @@ class ApprovalPrompt(OptionPrompt):
         prompt.preview = preview or ApprovalPreview()
         prompt.rule = rule or None
         prompt.session = bool(rule and session)
+        # A session-only scope (e.g. a sandbox network grant) is never saved.
+        prompt.persistent = persistent
         prompt.requester = requester
         prompt.foreground_agent = foreground_agent
         return prompt
@@ -300,6 +303,7 @@ def approval_prompt(
     session: bool = False,
     requester: str = "",
     foreground_agent: bool = False,
+    persistent: bool = True,
 ) -> ApprovalPrompt:
     """Build a request whose plain text is a readable fallback of the block."""
     preview = preview or ApprovalPreview()
@@ -311,7 +315,7 @@ def approval_prompt(
     if reason:
         lines.append(f"Reason: {_plain(reason, 140)}")
     lines.append(_QUESTIONS.get(tool_name, "Allow this action?"))
-    for index, choice in enumerate(_approval_choices(tool_name, rule, session), 1):
+    for index, choice in enumerate(_approval_choices(tool_name, rule, session, persistent), 1):
         lines.append(f"{index}. {_plain(choice.label, 400)} ({choice.shortcut})")
     foreground_agent = bool(requester) and foreground_agent
     lines.append(APPROVAL_AGENT_HINT if foreground_agent else APPROVAL_HINT)
@@ -325,6 +329,7 @@ def approval_prompt(
         session=session,
         requester=requester,
         foreground_agent=foreground_agent,
+        persistent=persistent,
     )
 
 
@@ -573,7 +578,7 @@ def decision_record(prompt: ApprovalPrompt, answer: str) -> Text:
     if verdict == SESSION and prompt.rule and prompt.session:
         record.append("✔ ", theme.rich_style("success"))
         subject = f"Allowed for this session{who}: {prompt.tool_name}({prompt.rule})"
-    elif verdict == ALWAYS and prompt.rule:
+    elif verdict == ALWAYS and prompt.rule and getattr(prompt, "persistent", True):
         record.append("✔ ", theme.rich_style("success"))
         subject = f"Always allowed{who}: {prompt.tool_name}({prompt.rule})"
     elif verdict == ALLOW:

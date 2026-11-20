@@ -39,6 +39,7 @@ from .backend_control import (
     BackendExecutionIdentity,
     validate_bounded_read_limits,
 )
+from .command_environment import forced_proxy_trust_environment
 from .control import ExecutionPlan, Phase, StopResult
 from .enforcement import PolicyEnforcement, sandbox_policy_digest
 from .process_domain import join_source, process_domain_path, run_process_domain
@@ -55,7 +56,8 @@ _CONTROL_ENV = {
 
 
 def native_network_policy(plan, stage, *, phase="run"):
-    if plan.network_path == "HostToolsOnly" or stage.mode == "disabled":
+    # A relayed forced proxy needs no native egress at all.
+    if plan.network_path in {"HostToolsOnly", "ForcedProxy"} or stage.mode == "disabled":
         return {"outbound_cidr_allowlist": [], "outbound_domain_allowlist": []}
     stage = intersect_native_hosts(plan, phase)
     if stage.mode == "disabled":
@@ -86,11 +88,16 @@ def prepare_modal_plan(policy, config, prepared_plan=None):
         raise BackendControlError(
             "Modal controlled workspaces do not expose ports or gateway routes"
         )
-    if config.network.transport == "proxy":
-        raise BackendControlError("Modal has no configured route to Koder ForcedProxy")
-    if any(binding.kind == "sandbox_env" for binding in config.credentials):
+    if config.network.transport == "proxy" and config.network.proxy_route is not None:
+        raise BackendControlError(
+            "Modal has no direct route to Koder ForcedProxy; omit proxyRoute to use the stdio relay"
+        )
+    from .backend_control import relay_requested
+
+    relay = relay_requested(policy, config)
+    if not relay and any(binding.kind == "sandbox_env" for binding in config.credentials):
         raise BackendControlError("Modal native networking cannot inject phase credentials")
-    if any(
+    if not relay and any(
         step.kind == "command" and step.network == "proxy"
         for step in (
             *config.bootstrap,
@@ -106,7 +113,9 @@ def prepare_modal_plan(policy, config, prepared_plan=None):
     if config.limits.resources.pids is not None:
         raise BackendControlError("Modal has no native configurable PID limit")
     path = (
-        "HostToolsOnly"
+        "ForcedProxy"
+        if relay
+        else "HostToolsOnly"
         if config.network.transport == "host_tools"
         or config.network.transport == "auto"
         and config.network.setup.mode == config.network.run.mode == "disabled"
@@ -114,7 +123,9 @@ def prepare_modal_plan(policy, config, prepared_plan=None):
     )
     if prepared_plan is not None:
         path = prepared_plan.network_path
-    if path not in {"HostToolsOnly", "NativeRestricted"}:
+    if path not in {"HostToolsOnly", "NativeRestricted", "ForcedProxy"} or (
+        path == "ForcedProxy" and not relay
+    ):
         raise BackendControlError("Modal cannot implement the constrained network path")
     plan = (
         replace(prepared_plan, config=config, network_path=path)
@@ -235,6 +246,8 @@ class _ControlledModalClient(ModalSandboxClient):
         sandbox = await adapter.allocate()
         try:
             await adapter.prepare_process_domain()
+            if adapter.forced_proxy:
+                await adapter._install_proxy_ca()
             state = _ControlledState(
                 session_id=uuid.uuid4(),
                 manifest=manifest,
@@ -286,7 +299,12 @@ class _ControlledModalClient(ModalSandboxClient):
 
 
 class ModalBackendControl:
-    client_environment = {}
+    @property
+    def client_environment(self):
+        if not self.forced_proxy:
+            return {}
+        return forced_proxy_trust_environment(self.proxy_ca_path, curl_home=self.proxy_curl_home)
+
     execution_identity = BackendExecutionIdentity(WORKLOAD_USER, "root")
 
     def __init__(self, plan):
@@ -302,6 +320,43 @@ class ModalBackendControl:
         self._update_lock = asyncio.Lock()
         self._remove_revoker = self._revoke_task = None
         self._stopping = False
+        # Only the stdio relay reaches Koder's proxy; the native policy stays closed.
+        self.forced_proxy = self.proxy_relay = plan.network_path == "ForcedProxy"
+        self._proxy_ca = None
+        self.proxy_ca_path = "/usr/local/share/koder-proxy/ca.pem"
+        self.proxy_curl_home = "/usr/local/share/koder-proxy"
+
+    async def select_proxy_relay(self, client, options) -> bool:
+        return self.proxy_relay
+
+    async def proxy_host(self, client=None) -> str:
+        return "127.0.0.1"
+
+    def configure_proxy(self, ip, port, public_ca=None) -> None:
+        if not self.proxy_relay or ip != "127.0.0.1" or not 0 < int(port) < 65536:
+            raise BackendControlError("Modal relays only to a host loopback proxy")
+        if public_ca is None:
+            raise BackendControlError("ForcedProxy requires the current Koder proxy public CA")
+        certificate = Path(public_ca).read_bytes()[:65537]
+        if len(certificate) > 65536 or b"PRIVATE KEY" in certificate:
+            raise BackendControlError("proxy CA must be a bounded public certificate")
+        self._proxy_ca = certificate
+
+    async def _install_proxy_ca(self):
+        import base64
+
+        code = (
+            "import base64,os\n"
+            f"d={self.proxy_curl_home!r};os.makedirs(d,mode=0o755,exist_ok=True)\n"
+            "def put(path,data):\n"
+            " try:os.unlink(path)\n"
+            " except FileNotFoundError:pass\n"
+            " fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o444)\n"
+            " os.write(fd,data);os.close(fd)\n"
+            f"put({self.proxy_ca_path!r},base64.b64decode({base64.b64encode(self._proxy_ca).decode()!r}))\n"
+            f"put(d+'/.curlrc',{('cacert = ' + self.proxy_ca_path + chr(10)).encode()!r})\n"
+        )
+        await self._root_command(code)
 
     @staticmethod
     def name_for(owner):

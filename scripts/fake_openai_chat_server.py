@@ -2191,7 +2191,11 @@ class _Handler(BaseHTTPRequestHandler):
             "websocket_plain": " all",
         }.get(kind, "")
         command = f"python3 {kind}_client.py" + suffix
-        call = cls._function_tool_call(f"call_{kind}_request", "exec_command", {"cmd": command})
+        arguments = {"cmd": command}
+        if "KODER_WAIT_FOR_APPROVAL" in _ux_user_text(body.get("messages")):
+            # Keep the command attached while an interactive network approval is pending.
+            arguments["yield_time_ms"] = 30000
+        call = cls._function_tool_call(f"call_{kind}_request", "exec_command", arguments)
         if not cls._has_tool(body, "exec_command"):
             raise ValueError(f"{kind} workspace is missing exec_command")
         if not any(item.get("role") == "tool" for item in body.get("messages", [])):

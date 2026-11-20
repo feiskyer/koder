@@ -246,6 +246,7 @@ class ManagedSandbox:
         self.phase_access = None
         self.proxy = None
         self._relay = None
+        self._remove_denial_approver = None
         self.inspector = None
         self._command_activities = {}
         self._command_watchers = set()
@@ -1073,6 +1074,7 @@ class ManagedSandbox:
                     "127.0.0.1", endpoint.port, public_ca=self.proxy.ca_certificate
                 )
                 self._relay = ProxyRelayService(self)
+        self._register_denial_approver()
         if (
             self.execution_plan is not None
             and self.execution_plan.network_path == "ForcedProxy"
@@ -3193,6 +3195,41 @@ class ManagedSandbox:
         endpoint = await session.resolve_exposed_port(port)
         return endpoint.url_for(scheme)
 
+    def _register_denial_approver(self) -> None:
+        """Wire network.onDenied "ask" to this session's interactive approver."""
+        if (
+            self.control is None
+            or self.execution_plan is None
+            or self.execution_plan.config.network.on_denied != "ask"
+            or self._remove_denial_approver is not None
+        ):
+            return
+        from koder_agent.tools.permission_context import (
+            approve_sandbox_network,
+            get_tool_permission_context,
+        )
+
+        context = get_tool_permission_context()
+        if context is None or context.approver is None:
+            return
+
+        async def approver(*, url, methods, path_prefix, phase, reason):
+            arguments = {
+                "url": url,
+                "methods": list(methods),
+                "path_prefix": path_prefix or "(any path)",
+                "phase": phase,
+            }
+            message = (
+                f"Sandbox {phase} request denied ({reason}): allow "
+                f"{','.join(methods)} {url}{path_prefix or ''} once or for this session?"
+            )
+            return await approve_sandbox_network(arguments, message, context=context)
+
+        self._remove_denial_approver = self.control_runtime.egress.set_denial_approver(
+            self.control, approver
+        )
+
     async def aclose(self):
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close_resources())
@@ -3336,6 +3373,9 @@ class ManagedSandbox:
             raise SandboxSessionError("sandbox MCP cleanup remains unconfirmed")
 
     async def _close_resources(self):
+        remove, self._remove_denial_approver = self._remove_denial_approver, None
+        if remove is not None:
+            remove()
         emergency_stopped = (
             self.control is not None
             and self.control.stop_result is not None

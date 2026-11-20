@@ -113,9 +113,33 @@ class RelayProxyBackend(Protocol):
     async def select_proxy_relay(self, client: BaseSandboxClient, options: Any) -> bool: ...
 
 
-RELAY_BACKENDS = frozenset({"docker", "apple-container", "quicksand"})
-# Backends whose forced-proxy SETUP route is verified end to end, so Git can fetch.
-GIT_BACKENDS = RELAY_BACKENDS
+RELAY_BACKENDS = frozenset(
+    {"docker", "apple-container", "quicksand", "e2b", "modal", "daytona", "blaxel"}
+)
+
+
+def relay_requested(policy, config) -> bool:
+    """Whether a cloud plan reaches Koder's proxy through the stdio relay.
+
+    Cloud compute cannot reach this machine, so without a ``proxyRoute`` a
+    forced proxy (explicit, or implied by proxied SETUP work) is relayed.
+    """
+    from .git_materialization import declared_git_sources
+
+    network = config.network
+    if network.transport in {"proxy_relay", "proxy"}:
+        return network.transport == "proxy_relay" or network.proxy_route is None
+    if network.transport != "auto":
+        return False
+    steps = (
+        *config.bootstrap,
+        *(step for package in config.capabilities for step in package.setup),
+    )
+    return (
+        bool(tuple(declared_git_sources(policy.raw)))
+        or any(step.kind == "command" and step.network == "proxy" for step in steps)
+        or any(binding.kind == "sandbox_env" for binding in config.credentials)
+    )
 
 
 @runtime_checkable
@@ -287,11 +311,6 @@ def prepare_backend_plan(
     git_sources = tuple(declared_git_sources(policy.raw))
     for source in git_sources:
         git_url(source)
-    if git_sources and backend not in GIT_BACKENDS:
-        raise BackendControlError(
-            "Git sources require a verified ForcedProxy SETUP (docker, apple-container or "
-            "quicksand); online Git is unsupported on " + backend
-        )
     if config.network.transport == "proxy_relay" and backend not in RELAY_BACKENDS:
         raise BackendControlError(f"{backend} has no verified stdio proxy relay")
     if git_sources and config.network.transport not in {"auto", "proxy", "proxy_relay"}:
@@ -302,6 +321,16 @@ def prepare_backend_plan(
         raise BackendControlError("Git sources require an enabled SETUP network policy")
     if prepared_plan is not None and prepared_plan.backend != backend:
         raise BackendControlError("constrained plan belongs to a different backend")
+    plan, adapter = _prepare_backend(policy, config, prepared_plan, backend, git_sources)
+    if git_sources and plan.network_path != "ForcedProxy":
+        raise BackendControlError(
+            "Git sources require a verified ForcedProxy SETUP; "
+            f"{backend} resolved {plan.network_path}"
+        )
+    return plan, adapter
+
+
+def _prepare_backend(policy, config, prepared_plan, backend, git_sources):
     if backend == "unix-local":
         from .macos_control import prepare_unix_local_plan
 
@@ -399,15 +428,17 @@ def _prepare_e2b(policy, config, prepared_plan):
         *config.bootstrap,
         *(step for package in config.capabilities for step in package.setup),
     )
-    path = "ForcedProxy" if config.network.transport == "proxy" else "HostToolsOnly"
+    path = (
+        "ForcedProxy"
+        if config.network.proxy_route is not None or relay_requested(policy, config)
+        else "HostToolsOnly"
+    )
     if prepared_plan is not None:
         path = prepared_plan.network_path
     if config.network.transport == "native" or path not in {"HostToolsOnly", "ForcedProxy"}:
         raise BackendControlError(
-            "E2B version 1 requires HostToolsOnly or an explicit ForcedProxy route"
+            "E2B version 1 requires HostToolsOnly or a forced proxy (proxyRoute or stdio relay)"
         )
-    if path == "ForcedProxy" and config.network.proxy_route is None:
-        raise BackendControlError("E2B ForcedProxy requires network.proxyRoute")
     if path == "HostToolsOnly" and (
         any(step.kind == "command" and step.network == "proxy" for step in steps)
         or any(binding.kind == "sandbox_env" for binding in config.credentials)

@@ -40,6 +40,7 @@ from .backend_control import (
     BackendExecutionIdentity,
     validate_bounded_read_limits,
 )
+from .command_environment import forced_proxy_trust_environment
 from .config import FORCED_PROXY_ENVIRONMENT
 from .control import ExecutionPlan, Phase, StopResult
 from .enforcement import PolicyEnforcement, sandbox_policy_digest
@@ -58,7 +59,7 @@ _CONTROL_ROOT = "/root/koder-control"
 
 def native_network_policy(plan, stage, *, phase="run"):
     """An empty Blaxel allowlist permits traffic; '*' in the denylist closes it."""
-    if plan.network_path not in {"HostToolsOnly", "NativeRestricted"}:
+    if plan.network_path not in {"HostToolsOnly", "NativeRestricted", "ForcedProxy"}:
         raise BackendControlError("Blaxel network path is unsupported")
     if plan.network_path == "NativeRestricted" and stage.mode != "disabled":
         stage = intersect_native_hosts(plan, phase)
@@ -67,7 +68,8 @@ def native_network_policy(plan, stage, *, phase="run"):
             "Blaxel native policy cannot enforce Koder request budgets and HTTP rule contracts"
         )
     closed = (
-        plan.network_path == "HostToolsOnly"
+        # A relayed forced proxy needs no native egress at all.
+        plan.network_path in {"HostToolsOnly", "ForcedProxy"}
         or stage.mode == "disabled"
         or stage.mode == "restricted"
         and not stage.allowed_hosts
@@ -100,11 +102,16 @@ def prepare_blaxel_plan(policy, config, prepared_plan=None):
         raise BackendControlError("Blaxel version 1 requires its owned koder-workload identity")
     if policy.raw.get("exposedPorts") or config.network.gateway_rules:
         raise BackendControlError("Blaxel controlled workspaces do not expose ports or gateways")
-    if config.network.transport == "proxy":
-        raise BackendControlError("Blaxel has no configured guest route to Koder ForcedProxy")
-    if any(binding.kind == "sandbox_env" for binding in config.credentials):
+    if config.network.transport == "proxy" and config.network.proxy_route is not None:
+        raise BackendControlError(
+            "Blaxel has no direct route to Koder ForcedProxy; omit proxyRoute to use the stdio relay"
+        )
+    from .backend_control import relay_requested
+
+    relay = relay_requested(policy, config)
+    if not relay and any(binding.kind == "sandbox_env" for binding in config.credentials):
         raise BackendControlError("Blaxel native policy cannot inject Koder phase credentials")
-    if any(
+    if not relay and any(
         step.kind == "command" and step.network == "proxy"
         for step in (
             *config.bootstrap,
@@ -113,7 +120,9 @@ def prepare_blaxel_plan(policy, config, prepared_plan=None):
     ):
         raise BackendControlError("Blaxel cannot run a command requiring Koder ForcedProxy")
     path = (
-        "HostToolsOnly"
+        "ForcedProxy"
+        if relay
+        else "HostToolsOnly"
         if config.network.transport == "host_tools"
         or config.network.transport == "auto"
         and config.network.setup.mode == config.network.run.mode == "disabled"
@@ -121,6 +130,8 @@ def prepare_blaxel_plan(policy, config, prepared_plan=None):
     )
     if prepared_plan is not None:
         path = prepared_plan.network_path
+    if path == "ForcedProxy" and not relay:
+        raise BackendControlError("Blaxel reaches Koder ForcedProxy only through the stdio relay")
     plan = (
         replace(prepared_plan, config=config, network_path=path)
         if prepared_plan is not None
@@ -290,6 +301,8 @@ class _ControlledBlaxelClient(BlaxelSandboxClient):
         native = await adapter.allocate()
         try:
             await adapter.prepare_process_domain()
+            if adapter.forced_proxy:
+                await adapter._install_proxy_ca()
             state = _ControlledState(
                 session_id=uuid.uuid4(),
                 manifest=manifest,
@@ -345,7 +358,12 @@ class _ControlledBlaxelClient(BlaxelSandboxClient):
 
 
 class BlaxelBackendControl:
-    client_environment = {}
+    @property
+    def client_environment(self):
+        if not self.forced_proxy:
+            return {}
+        return forced_proxy_trust_environment(self.proxy_ca_path, curl_home=self.proxy_curl_home)
+
     execution_identity = BackendExecutionIdentity(WORKLOAD_USER, "root")
 
     def __init__(self, plan):
@@ -362,6 +380,43 @@ class BlaxelBackendControl:
         self._lease_wake = asyncio.Event()
         self._update_lock = asyncio.Lock()
         self._stopping = False
+        # Only the stdio relay reaches Koder's proxy; the native policy stays closed.
+        self.forced_proxy = self.proxy_relay = plan.network_path == "ForcedProxy"
+        self._proxy_ca = None
+        self.proxy_ca_path = "/usr/local/share/koder-proxy/ca.pem"
+        self.proxy_curl_home = "/usr/local/share/koder-proxy"
+
+    async def select_proxy_relay(self, client, options) -> bool:
+        return self.proxy_relay
+
+    async def proxy_host(self, client=None) -> str:
+        return "127.0.0.1"
+
+    def configure_proxy(self, ip, port, public_ca=None) -> None:
+        if not self.proxy_relay or ip != "127.0.0.1" or not 0 < int(port) < 65536:
+            raise BackendControlError("Blaxel relays only to a host loopback proxy")
+        if public_ca is None:
+            raise BackendControlError("ForcedProxy requires the current Koder proxy public CA")
+        certificate = Path(public_ca).read_bytes()[:65537]
+        if len(certificate) > 65536 or b"PRIVATE KEY" in certificate:
+            raise BackendControlError("proxy CA must be a bounded public certificate")
+        self._proxy_ca = certificate
+
+    async def _install_proxy_ca(self):
+        import base64
+
+        code = (
+            "import base64,os\n"
+            f"d={self.proxy_curl_home!r};os.makedirs(d,mode=0o755,exist_ok=True)\n"
+            "def put(path,data):\n"
+            " try:os.unlink(path)\n"
+            " except FileNotFoundError:pass\n"
+            " fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o444)\n"
+            " os.write(fd,data);os.close(fd)\n"
+            f"put({self.proxy_ca_path!r},base64.b64decode({base64.b64encode(self._proxy_ca).decode()!r}))\n"
+            f"put(d+'/.curlrc',{('cacert = ' + self.proxy_ca_path + chr(10)).encode()!r})\n"
+        )
+        await self._root_command(code)
         self.launcher_path = _CONTROL_ROOT + "/launch.py"
 
     @staticmethod

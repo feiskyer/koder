@@ -461,3 +461,16 @@ async def test_real_guest_rejects_missing_eof_or_invalid_frames(input_bytes):
         if child.returncode is None:
             child.kill()
             await child.wait()
+
+
+@pytest.mark.asyncio
+async def test_daytona_stdio_carries_relayed_https(build, tmp_path):
+    from tests.harness.sandbox.test_cloud_relay_integration import fetch_through, relayed_client
+
+    process, _provider, _epoch = build()
+    (tmp_path / "relay").mkdir()
+    async with relayed_client(tmp_path / "relay", process) as route:
+        code, stdout, stderr = await fetch_through(route)
+        assert code == 0, stderr
+        assert stdout.strip(), "the upstream answered through the Daytona stdio relay"
+        assert route.failures == []

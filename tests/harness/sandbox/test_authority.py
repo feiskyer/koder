@@ -282,7 +282,7 @@ async def test_dns_address_must_satisfy_each_ancestor_cidr(tmp_path, tls_context
             return ("127.0.0.2",)
 
         gate = EgressGate(MemoryVault(), ssl_context=tls_contexts[1], resolver=broad_address)
-        with pytest.raises(EgressDeniedError, match="address_not_allowed"):
+        with pytest.raises(EgressDeniedError, match="private_ip_blocked"):
             await gate.send(child, RequestIntent("GET", "https://api.test/"))
         await gate.aclose()
 

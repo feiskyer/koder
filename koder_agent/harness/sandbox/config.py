@@ -124,6 +124,9 @@ class NetworkConfig:
     gateway_rules: tuple[str, ...] = ()
     proxy_route: ProxyRoute | None = None
     redact_compressed_echoes: bool = True
+    # "ask" lets an interactive user allow an eligible denied request once or for
+    # the session; ancestor layers still apply and nothing is written to settings.
+    on_denied: Literal["deny", "ask"] = "deny"
 
 
 @dataclass(frozen=True)
@@ -232,6 +235,8 @@ def config_digest_data(config: SandboxConfigV1) -> dict[str, Any]:
         data["network"].pop("proxy_route")
     if config.network.redact_compressed_echoes:
         data["network"].pop("redact_compressed_echoes")
+    if config.network.on_denied == "deny":
+        data["network"].pop("on_denied")
     for phase in ("setup", "run"):
         if data["network"][phase]["subnets"] is None:
             data["network"][phase].pop("subnets")
@@ -394,6 +399,7 @@ def normalize_sandbox_source(
                 "gatewayRules",
                 "proxyRoute",
                 "redactCompressedEchoes",
+                "onDenied",
                 "subnets",
             },
             "sandbox.network",
@@ -597,6 +603,7 @@ def _network(raw: Any) -> NetworkConfig:
             "gatewayRules",
             "proxyRoute",
             "redactCompressedEchoes",
+            "onDenied",
         },
         label,
     )
@@ -656,6 +663,7 @@ def _network(raw: Any) -> NetworkConfig:
         redact_compressed_echoes=_boolean(
             data.get("redactCompressedEchoes", True), f"{label}.redactCompressedEchoes"
         ),
+        on_denied=_choice(data.get("onDenied", "deny"), ("deny", "ask"), f"{label}.onDenied"),
     )
     if network.proxy_route is not None and network.transport != "proxy":
         raise ValueError(f"{label}.proxyRoute requires explicit transport: proxy")

@@ -468,6 +468,8 @@ class E2BBackendControl:
         self.launcher_path = "/root/koder-control/launch.py"
         self.template = E2B_V1_TEMPLATE
         self.forced_proxy = plan.network_path == "ForcedProxy"
+        # The stdio relay needs no native network allowance at all.
+        self.proxy_relay = self.forced_proxy and plan.config.network.proxy_route is None
         self.proxy_endpoint = None
         self._proxy_ca = None
         self._transport_verified = False
@@ -480,7 +482,12 @@ class E2BBackendControl:
             return {}
         return forced_proxy_trust_environment(self.proxy_ca_path, curl_home=self.proxy_curl_home)
 
+    async def select_proxy_relay(self, client, options) -> bool:
+        return self.proxy_relay
+
     async def proxy_host(self, client=None):
+        if self.proxy_relay:
+            return "127.0.0.1"
         route = self.plan.config.network.proxy_route
         if route is None:
             raise BackendControlError("E2B ForcedProxy requires network.proxyRoute")
@@ -489,7 +496,10 @@ class E2BBackendControl:
     def configure_proxy(self, ip, port, public_ca=None):
         address = ipaddress.IPv4Address(ip)
         route = self.plan.config.network.proxy_route
-        if (
+        if self.proxy_relay:
+            if self.allocation_started or str(address) != "127.0.0.1" or not 0 < int(port) < 65536:
+                raise BackendControlError("the E2B stdio relay reaches only a host loopback proxy")
+        elif (
             not self.forced_proxy
             or self.allocation_started
             or route is None
@@ -519,7 +529,9 @@ class E2BBackendControl:
     @property
     def native_network(self):
         network = {"deny_out": ["0.0.0.0/0"]}
-        if self.forced_proxy:
+        if self.proxy_relay:
+            network.update(dns_servers=[])
+        elif self.forced_proxy:
             if self.proxy_endpoint is None:
                 raise BackendControlError(
                     "E2B ForcedProxy requires its TLS proxy endpoint before creation"
@@ -741,7 +753,13 @@ class E2BBackendControl:
                         "iptables/ip6tables exact workload UID rules",
                         "TLS public CA and guest 407 challenge",
                     )
-                    if self.forced_proxy
+                    if self.forced_proxy and not self.proxy_relay
+                    else (
+                        "allow_internet_access=false",
+                        "deny_out=0.0.0.0/0",
+                        "stdio relay to one host loopback proxy",
+                    )
+                    if self.proxy_relay
                     else ("allow_internet_access=false", "deny_out=0.0.0.0/0")
                 ),
             ),
@@ -944,6 +962,11 @@ class E2BBackendControl:
         await self._proxy_report(code, expected)
 
     async def prepare_proxy(self):
+        if self.proxy_relay:
+            # No interface reaches the host; only the public CA and curl trust are needed.
+            await self._proxy_material("install")
+            self._transport_verified = True
+            return
         await self._proxy_firewall("install")
         await self._proxy_material("install")
         ip, port = self.proxy_endpoint

@@ -159,6 +159,11 @@ _PAGE = """<!doctype html>
 <meta name="koder-inspector-token" content="{token}">
 <title>Koder sandbox egress</title><link rel="stylesheet" href="/app.css"></head>
 <body><h1>Sandbox egress decisions</h1>
+<form id="allow"><fieldset><legend>Allow a public HTTP(S) destination (this session only)</legend>
+<input id="origin" placeholder="https://pypi.org" required> <input id="methods" value="GET,HEAD">
+<input id="prefix" placeholder="/path-prefix (optional)"> <select id="phase"><option>run</option>
+<option>setup</option></select> <button>Allow</button> <output id="result"></output>
+</fieldset></form>
 <label><input type="checkbox" id="denied"> denied only</label>
 <table><thead><tr><th>Time</th><th>Phase</th><th>Decision</th><th>Method</th>
 <th>Destination</th><th>Path</th><th>Detail</th><th>Rule</th></tr></thead>
@@ -180,6 +185,14 @@ async function refresh(){
   body.appendChild(row);}
 }
 denied.addEventListener('change',refresh);refresh();setInterval(refresh,2000);
+document.getElementById('allow').addEventListener('submit',async event=>{
+ event.preventDefault();const value=id=>document.getElementById(id).value.trim();
+ const response=await fetch('/api/allow',{method:'POST',cache:'no-store',
+  headers:{'X-Koder-Inspector-Token':token,'Content-Type':'application/json'},
+  body:JSON.stringify({origin:value('origin'),methods:value('methods'),
+   pathPrefix:value('prefix'),phase:value('phase')})});
+ document.getElementById('result').textContent=(await response.json()).message;refresh();
+});
 """
 _STYLE = "body{font:13px system-ui;margin:16px}td,th{padding:2px 8px;text-align:left}"
 _HEADERS = [
@@ -197,17 +210,23 @@ _HEADERS = [
 
 
 class EgressInspectorServer:
-    """A read-only, loopback-only page over one workspace's decision ring.
+    """A loopback-only page over one workspace's decision ring.
+
+    Monitoring is read-only; the optional ``allow`` callback adds only public,
+    session-scoped network rules through the same authority-bounded path as
+    ``/sandbox network allow`` (POST also needs a same-origin ``Origin``).
 
     Nothing listens until started. Every request needs a loopback Host with the
     exact port (DNS rebinding); API calls also need the per-instance 256-bit token,
     a same-origin Origin when sent and ``Sec-Fetch-Site: same-origin`` when sent.
     """
 
-    def __init__(self, ring: EgressEventRing):
+    def __init__(self, ring: EgressEventRing, allow=None):
         import secrets
 
         self.ring = ring
+        # Adds a public, session-only network rule; never credentials or settings.
+        self.allow = allow
         self.token = secrets.token_urlsafe(32)
         self.port: int | None = None
         self._server: asyncio.base_events.Server | None = None
@@ -228,10 +247,12 @@ class EgressInspectorServer:
             server.close()
             await server.wait_closed()
 
-    def _allowed(self, headers: dict, api: bool) -> bool:
+    def _allowed(self, headers: dict, api: bool, *, write: bool = False) -> bool:
         import hmac
 
         port = str(self.port)
+        if write and headers.get("origin") is None:
+            return False
         if headers.get("host") not in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}:
             return False
         origin = headers.get("origin")
@@ -268,11 +289,37 @@ class EgressInspectorServer:
             return 200, b"application/json", payload
         return 404, b"text/plain; charset=utf-8", b"not found\n"
 
+    async def _allow(self, headers: dict, body: bytes) -> tuple[int, bytes, bytes]:
+        import json
+
+        def answer(status, message):
+            return status, b"application/json", json.dumps({"message": message}).encode()
+
+        if not self._allowed(headers, True, write=True):
+            return 403, b"text/plain; charset=utf-8", b"forbidden\n"
+        if self.allow is None:
+            return answer(404, "policy editing is unavailable")
+        if headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            return answer(415, "expected application/json")
+        try:
+            value = json.loads(body)
+            fields = {
+                name: value.get(name, "") for name in ("origin", "methods", "pathPrefix", "phase")
+            }
+            if not isinstance(value, dict) or set(value) - set(fields):
+                raise ValueError("unexpected fields")
+            if not all(isinstance(item, str) and len(item) <= 512 for item in fields.values()):
+                raise ValueError("fields must be short strings")
+            return answer(200, await self.allow(**fields))
+        except (ValueError, PermissionError, AttributeError) as error:
+            return answer(400, f"Network allowance refused: {error}")
+
     async def _serve(self, reader, writer) -> None:
         import h11
 
         protocol = h11.Connection(h11.SERVER, max_incomplete_event_size=16384)
         try:
+            request, body = None, bytearray()
             async with asyncio.timeout(10):
                 while True:
                     event = protocol.next_event()
@@ -282,21 +329,33 @@ class EgressInspectorServer:
                         if not data:
                             return
                         continue
-                    if not isinstance(event, h11.Request):
+                    if isinstance(event, h11.Request):
+                        request = event
+                    elif isinstance(event, h11.Data):
+                        body += event.data
+                        if len(body) > 4096:
+                            return
+                    elif isinstance(event, h11.EndOfMessage) and request is not None:
+                        break
+                    else:
                         return
-                    break
-            method = event.method.decode("ascii", "replace")
-            target = event.target.decode("ascii", "replace")
+            method = request.method.decode("ascii", "replace")
+            target = request.target.decode("ascii", "replace")
             path, _, query = target.partition("?")
             headers = {
                 name.decode("latin-1").lower(): value.decode("latin-1")
-                for name, value in event.headers
+                for name, value in request.headers
             }
-            status, content_type, body = (
-                self._respond(path, query, headers)
-                if method == "GET"
-                else (405, b"text/plain; charset=utf-8", b"method not allowed\n")
-            )
+            if method == "GET":
+                status, content_type, body = self._respond(path, query, headers)
+            elif method == "POST" and path == "/api/allow":
+                status, content_type, body = await self._allow(headers, bytes(body))
+            else:
+                status, content_type, body = (
+                    405,
+                    b"text/plain; charset=utf-8",
+                    b"method not allowed\n",
+                )
             response = h11.Response(
                 status_code=status,
                 headers=[

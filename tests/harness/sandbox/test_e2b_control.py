@@ -34,7 +34,6 @@ def configured(**values):
         {"clientOptions": {"auto_resume": True}},
         {"clientOptions": {"on_timeout": "pause"}},
         {"clientOptions": {"workspace_persistence": "snapshot"}},
-        {"network": {"transport": "proxy"}},
         {"runAs": "root"},
         {"clientOptions": {"sandbox_type": "e2b_code_interpreter"}},
     ],

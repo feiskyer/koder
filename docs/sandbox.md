@@ -227,12 +227,24 @@ change are refused. Adoption advances the workspace epoch, so existing proxied
 connections close before new requests use the rule. The rule lasts for the
 session unless `--save-project` writes it to `.koder/settings.local.json`; the
 save is re-resolved and undone if it would change any other effective network
-policy. `/sandbox inspector start` opens a read-only page of the same decisions
-on a random `127.0.0.1` port; nothing listens until it is started, and
+policy. With `network.onDenied: "ask"` (default `"deny"`), an interactive
+session asks before failing a request denied as `host_not_allowed`,
+`rule_mismatch` or `rule_required`; the prompt shows the exact
+`scheme://host:port`, methods and path prefix. "Once" admits that request;
+"session" admits matching requests until the next phase or epoch change. A
+grant widens only this workspace's own layer: ancestor policies and deny lists
+are checked before anyone is asked, nothing is written to settings, and each
+grant is audited as `network_policy_live_update`. Without an interactive
+approver the request is denied.
+`/sandbox inspector start` opens a page of the same decisions on a
+random `127.0.0.1` port, with a form that adds public, session-only rules
+through the same checks as `/sandbox network allow` (no credentials, no
+`--save-project`); nothing listens until it is started, and
 `/sandbox inspector stop` or closing the workspace ends it. Requests need a
 loopback `Host` with that exact port; API calls also need the page's per-instance
 256-bit token in `X-Koder-Inspector-Token`, and a cross-origin `Origin` or
-non-same-origin `Sec-Fetch-Site` is refused. Responses carry a restrictive
+non-same-origin `Sec-Fetch-Site` is refused; rule edits also need a same-origin
+`Origin` and JSON with only the form's fields. Responses carry a restrictive
 Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and `no-store`; the
 page loads no external resources and exposes no secret.
 `/sandbox audit` shows this workspace's metadata-only audit events. `/sandbox lock` revokes workspace network admission;
@@ -442,6 +454,14 @@ locking, or a Vault revocation cuts its streams. Guests need `python3`; Python
 proxy URL. Without `proxyRoute`, `transport: "proxy"` or `"auto"` on Docker
 also uses the relay unless OrbStack runs an image with the Koder control-image
 label, which keeps the direct TLS route. Gateway routes still require the direct
+route. Cloud compute cannot reach this machine, so E2B, Modal, Daytona and
+Blaxel relay automatically whenever a forced proxy is requested or implied
+(`proxy_relay`, `proxy` without `proxyRoute`, `sandbox_env` credentials,
+proxied SETUP steps or Git sources); their native egress stays closed, and only
+the public CA is installed (validated with the provider stand-ins, not live
+accounts). E2B still uses a direct route when `proxyRoute` is set. Cloudflare's
+compute is Internet-off with a socketpair-only seccomp filter, so it cannot host
+the guest relay and stays HostToolsOnly.
 route. `/sandbox network` reports `ForcedProxy (stdio-relay)` or
 `ForcedProxy (direct-tls)`.
 
@@ -1070,8 +1090,9 @@ Each library folder contains `SKILL.md`. Inherited Koder flat Markdown skills
 also work. For example, a Git source can use
 `{"type":"git_repo","repo":"owner/library","ref":"main","subpath":"skills"}`.
 Git requires the backend image to include Git and permit the remote connection.
-For version 1, declarative Git sources use a verified ForcedProxy SETUP on
-`docker`, `apple-container` or `quicksand` (direct or stdio-relayed) and an
+For version 1, declarative Git sources need a plan that resolves to a verified
+ForcedProxy SETUP, direct or stdio-relayed (for example `docker`,
+`apple-container`, `quicksand`, `unix-local` or a relayed cloud backend), and an
 explicitly enabled SETUP network policy. The repository's HTTPS host must allow
 the Git GET/POST requests. The image needs `/usr/bin/git`: rebuild the control
 image from `scripts/sandbox-control-image`, or use any image that includes it

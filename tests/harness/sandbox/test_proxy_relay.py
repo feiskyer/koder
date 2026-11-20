@@ -362,3 +362,101 @@ async def test_gate_revocation_ends_relayed_proxy_streams(tmp_path):
             finally:
                 await proxy.aclose()
                 await gate.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["seal", "vault-lock"])
+async def test_phase_seal_and_vault_lock_end_relayed_streams(cut, tmp_path):
+    from koder_agent.harness.sandbox.audit import EventLog
+    from koder_agent.harness.sandbox.command_environment import build_forced_proxy_environment
+    from koder_agent.harness.sandbox.config import parse_sandbox_config
+    from koder_agent.harness.sandbox.conformance.tls_fixture import SyntheticUpstreamFixture
+    from koder_agent.harness.sandbox.control import (
+        ExecutionPlan,
+        StopResult,
+        WorkspaceControl,
+        WorkspaceIdentity,
+    )
+    from koder_agent.harness.sandbox.egress import EgressGate
+    from koder_agent.harness.sandbox.proxy import ProxyServer
+    from tests.harness.sandbox.conformance.targets import network_settings
+    from tests.harness.sandbox.test_egress import MemoryVault, noop
+
+    async with SyntheticUpstreamFixture(tmp_path / "upstream") as upstream:
+        network = network_settings(upstream)
+        network.pop("transport")
+        network["setup"] = {key: value for key, value in network.items() if key != "setup"}
+        bindings = []
+        if cut == "vault-lock":
+            bindings.append(
+                {
+                    "id": "api-work",
+                    "kind": "host_auth",
+                    "source": {"secretRef": "vault://api/work"},
+                    "allowedHosts": [upstream.host],
+                    "phases": ["run"],
+                }
+            )
+        config = parse_sandbox_config(
+            {
+                "version": 1,
+                "enabled": True,
+                "network": network,
+                "credentials": {"bindings": bindings},
+            }
+        )
+        audit = EventLog(tmp_path / "audit.sqlite")
+        owner = WorkspaceControl(
+            WorkspaceIdentity("runtime", "session", "main", "generation"),
+            ExecutionPlan("test", "policy", config, "ForcedProxy"),
+            audit=audit,
+            persist=noop,
+            terminate=lambda: asyncio.sleep(0, result=StopResult("confirmed-deleted", "test")),
+        )
+        await owner.begin_start()
+        await owner.enter_setup()
+        if cut == "vault-lock":
+            await owner.seal_setup(cleanup_processes=noop, apply_run_policy=noop)
+        vault = MemoryVault()
+        gate = EgressGate(vault, upstream_ca_bundle=upstream.ca_bundle)
+        proxy = ProxyServer(gate)
+        try:
+            port = int((await proxy.start()).rsplit(":", 1)[1])
+            async with relay_to(port, tmp_path) as relay:
+                access = await gate.prepare_phase_access(owner)
+                credentials = quote(access.username, safe="") + ":" + quote(access.password)
+                environment = {
+                    "PATH": os.environ.get("PATH", ""),
+                    **build_forced_proxy_environment(
+                        f"http://{credentials}@127.0.0.1:{relay.guest_port}",
+                        str(proxy.ca_certificate),
+                    ),
+                }
+                client = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import sys,urllib.request\n"
+                    "r=urllib.request.urlopen(sys.argv[1],timeout=30)\n"
+                    "print(r.read(10).decode(),flush=True)\n"
+                    "while r.read(5):pass\n",
+                    upstream.url("/slow-stream"),
+                    env=environment,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                async with asyncio.timeout(20):
+                    assert (await client.stdout.readline()).strip() == b"data: tick"
+                if cut == "seal":
+                    await owner.seal_setup(cleanup_processes=noop, apply_run_policy=noop)
+                else:
+                    vault.revoke()
+                async with asyncio.timeout(5):
+                    await upstream.streams[0].closed.wait()
+                    await client.wait()
+                assert relay.failure is None
+        finally:
+            await proxy.aclose()
+            await gate.aclose()
+            await owner.emergency_stop()
+            await audit.aclose()

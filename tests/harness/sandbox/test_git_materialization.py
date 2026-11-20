@@ -38,8 +38,11 @@ def test_git_plan_selects_forced_proxy_and_rejects_unsupported_paths_before_crea
     for backend in ("docker", "apple-container", "quicksand"):
         plan, _ = prepare_backend_plan(policy, SimpleNamespace(backend=backend))
         assert plan.network_path == "ForcedProxy", backend
-    with pytest.raises(BackendControlError, match="online Git is unsupported on e2b"):
-        prepare_backend_plan(policy, SimpleNamespace(backend="e2b"))
+    # Cloud compute fetches Git through the stdio relay when no proxyRoute is set.
+    plan, adapter = prepare_backend_plan(policy, SimpleNamespace(backend="e2b"))
+    assert plan.network_path == "ForcedProxy" and adapter.proxy_relay
+    with pytest.raises(BackendControlError, match="Git sources require a verified ForcedProxy"):
+        prepare_backend_plan(policy, SimpleNamespace(backend="vercel"))
     raw["network"]["transport"] = "host_tools"
     with pytest.raises(BackendControlError, match="HostToolsOnly cannot fetch Git"):
         prepare_backend_plan(SandboxPolicy.from_config(raw), SimpleNamespace(backend="docker"))

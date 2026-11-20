@@ -230,3 +230,61 @@ async def test_inspector_listens_only_when_started_and_enforces_browser_boundari
     assert await inspector_command(sandbox, ["stop"]) == "Sandbox inspector stopped."
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", port)
+
+
+async def raw_post(port, path, headers, body: bytes):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    headers = {**headers, "Content-Length": str(len(body))}
+    lines = [f"POST {path} HTTP/1.1", *(f"{name}: {value}" for name, value in headers.items())]
+    writer.write(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
+    await writer.drain()
+    response = await asyncio.wait_for(reader.read(), 5)
+    writer.close()
+    head, _, payload = response.partition(b"\r\n\r\n")
+    return int(head.split()[1]), payload
+
+
+@pytest.mark.asyncio
+async def test_policy_edits_need_token_same_origin_json_and_known_fields():
+    from koder_agent.harness.sandbox.egress_inspector import EgressInspectorServer
+
+    calls = []
+
+    async def allow(**fields):
+        calls.append(fields)
+        return "Allowed"
+
+    server = EgressInspectorServer(EgressEventRing(), allow=allow)
+    await server.start()
+    try:
+        port = server.port
+        host = f"127.0.0.1:{port}"
+        good = {
+            "Host": host,
+            "Origin": f"http://{host}",
+            "Sec-Fetch-Site": "same-origin",
+            "X-Koder-Inspector-Token": server.token,
+            "Content-Type": "application/json",
+        }
+        body = json.dumps({"origin": "https://pypi.org", "methods": "GET", "phase": "run"}).encode()
+        status, payload = await raw_post(port, "/api/allow", good, body)
+        assert status == 200 and json.loads(payload)["message"] == "Allowed"
+        assert calls == [
+            {"origin": "https://pypi.org", "methods": "GET", "pathPrefix": "", "phase": "run"}
+        ]
+        without_origin = {key: value for key, value in good.items() if key != "Origin"}
+        for headers in (
+            without_origin,
+            {**good, "Origin": "http://evil.example"},
+            {**good, "Sec-Fetch-Site": "cross-site"},
+            {**good, "X-Koder-Inspector-Token": "wrong"},
+        ):
+            assert (await raw_post(port, "/api/allow", headers, body))[0] == 403, headers
+        assert (await raw_post(port, "/api/allow", {**good, "Content-Type": "text/plain"}, body))[
+            0
+        ] == 415
+        extra = json.dumps({"origin": "https://x.test", "credential": "vault://x"}).encode()
+        assert (await raw_post(port, "/api/allow", good, extra))[0] == 400
+        assert len(calls) == 1
+    finally:
+        await server.aclose()
