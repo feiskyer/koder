@@ -5,7 +5,9 @@ import { cost, tokens } from "../core/format";
 import { usePrefs } from "../core/prefs";
 import { store, useSession, useStore } from "../core/store";
 import type { Status, UserBlock } from "../core/types";
-import { t } from "../i18n";
+import { errorText, http } from "../core/http";
+import { defineMessages, t } from "../i18n";
+import { toast } from "../ui/form";
 import { BlockView, DelegationView, DetailContext, Explored } from "./blocks";
 import { Composer, QueueStrip } from "./Composer";
 import { RequestCard } from "./RequestCard";
@@ -17,6 +19,21 @@ import { TurnRail, turnAnchor } from "./session/TurnRail";
 import { foldTurn, groupTurns, type Shown } from "./session/turns";
 import { WorkFold } from "./session/WorkFold";
 import "../styles/session.css";
+
+const m = defineMessages(
+  {
+    heldTerminal: "This session is open in a terminal (pid {pid}). You can read it here; to write, close it there first.",
+    heldOther: "This session is being driven by another Koder process (pid {pid}). You can read it here; to write, close it there first.",
+    again: "Check again",
+    copy: "Continue in a copy",
+  },
+  {
+    heldTerminal: "此会话正在终端中打开（进程 {pid}）。这里可以阅读；要在这里继续，请先在那边关闭它。",
+    heldOther: "此会话正由另一个 Koder 进程驱动（进程 {pid}）。这里可以阅读；要在这里继续，请先在那边关闭它。",
+    again: "重新检查",
+    copy: "在副本中继续",
+  },
+);
 
 interface Props {
   id: string;
@@ -291,6 +308,30 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
           {request && (
             <RequestCard session={id} request={request} waiting={snapshot.requests.length - 1} />
           )}
+          {view.held && !view.live && (
+            <div className="held" role="status">
+              <p>{m(view.held.kind === "terminal" ? "heldTerminal" : "heldOther", { pid: view.held.pid })}</p>
+              <span>
+                <button className="btn btn-primary" onClick={() => store.reload(id)}>
+                  {m("again")}
+                </button>
+                <button
+                  className="btn btn-primary"
+                  onClick={() =>
+                    void http
+                      .post<{ id: string }>(`/api/library/${encodeURIComponent(id)}/fork`, {})
+                      .then(async (copy) => {
+                        await store.refreshIndex();
+                        onOpen(copy.id);
+                      })
+                      .catch((error) => toast(errorText(error), "error"))
+                  }
+                >
+                  {m("copy")}
+                </button>
+              </span>
+            </div>
+          )}
           <Composer
             session={id}
             running={running}
@@ -304,7 +345,7 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
             status={status}
             modes={snapshot.ready?.modes ?? []}
             onShortcuts={onShortcuts}
-            disabled={request?.prompt.type === "text"}
+            disabled={request?.prompt.type === "text" || Boolean(view.held && !view.live)}
           />
         </div>
       </div>
