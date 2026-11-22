@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 import pytest
+import pytest_asyncio
 
 _XDG_DIRS = {
     "XDG_CONFIG_HOME": ".config",
@@ -86,3 +87,35 @@ class StubPrompt:
 @pytest.fixture
 def stub_prompt():
     return StubPrompt()
+
+
+API_TOKEN = "test-token"
+
+
+@pytest_asyncio.fixture
+async def api(tmp_path, _isolated_user_home):
+    """A signed-in gateway client with an empty project and an empty ``~/.koder``."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from koder_agent.config import reset_config_manager
+    from koder_agent.web.server import create_app
+    from koder_agent.web.supervisor import Supervisor
+
+    reset_config_manager()  # The singleton remembers the previous test's home.
+    project = tmp_path / "project"
+    project.mkdir()
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "index.html").write_text("<!doctype html><title>Koder</title>")
+    app = create_app(
+        Supervisor(log_dir=tmp_path / "logs"),
+        token=API_TOKEN,
+        cwd=str(project),
+        static_dir=static,
+    )
+    headers = {"Authorization": f"Bearer {API_TOKEN}"}
+    async with TestClient(TestServer(app), headers=headers) as client:
+        client.project = project
+        client.home = _isolated_user_home
+        yield client
+    reset_config_manager()

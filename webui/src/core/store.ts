@@ -3,7 +3,17 @@
 
 import { useSyncExternalStore } from "react";
 import { api } from "./api";
+import { http } from "./http";
 import type { Block, SessionItem, Snapshot } from "./types";
+
+/** What the person did with a session, apart from talking in it. */
+export interface LibraryFlags {
+  pinned?: boolean;
+  archived?: boolean;
+  archived_at?: string | null;
+  /** When it was last opened; later activity makes it unread. */
+  read_at?: string | null;
+}
 
 export interface SessionView {
   id: string;
@@ -62,6 +72,7 @@ class Store {
   private arrivals = new Map<string, string>();
   index: SessionItem[] = [];
   indexLoaded = false;
+  library: Record<string, LibraryFlags> = {};
   connected = false;
   version = 0;
   onRedirect: ((from: string, to: string) => void) | null = null;
@@ -143,12 +154,43 @@ class Store {
 
   async refreshIndex() {
     try {
-      const { sessions } = await api.sessions();
+      const [{ sessions }] = await Promise.all([api.sessions(), this.refreshLibrary()]);
       this.index = sessions;
       this.indexLoaded = true;
       this.emit();
     } catch (error) {
       console.error(error);
+    }
+  }
+
+  async refreshLibrary() {
+    try {
+      const { sessions } = await http.get<{ sessions: Record<string, LibraryFlags> }>("/api/library");
+      this.library = sessions ?? {};
+      this.emit();
+    } catch {
+      // The flags are an extra: the list still works without them.
+    }
+  }
+
+  /** Change a session's flags here at once and on the gateway. */
+  async flag(id: string, change: { pinned?: boolean; archived?: boolean; read?: true }) {
+    const now = new Date().toISOString();
+    const { read, ...kept } = change;
+    this.library = {
+      ...this.library,
+      [id]: {
+        ...this.library[id],
+        ...kept,
+        ...(read ? { read_at: now } : {}),
+        ...(change.archived ? { archived_at: now } : {}),
+      },
+    };
+    this.emit();
+    try {
+      await http.patch(`/api/library/${encodeURIComponent(id)}`, change);
+    } catch {
+      await this.refreshLibrary();
     }
   }
 

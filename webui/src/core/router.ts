@@ -13,7 +13,11 @@ export function navigate(path: string, replace = false) {
 
 export const sessionPath = (id: string) => `/s/${encodeURIComponent(id)}`;
 
-export type Route = { page: "start" } | { page: "settings" } | { page: "session"; id: string };
+export type Route =
+  | { page: "start" }
+  | { page: "settings"; section?: string }
+  | { page: "automations" }
+  | { page: "session"; id: string };
 
 export function useRoute(): Route {
   const path = useSyncExternalStore(
@@ -23,7 +27,9 @@ export function useRoute(): Route {
     },
     () => location.pathname,
   );
-  if (path === "/settings") return { page: "settings" };
+  const settings = /^\/settings(?:\/([a-z-]+))?$/.exec(path);
+  if (settings) return { page: "settings", section: settings[1] };
+  if (path === "/automations") return { page: "automations" };
   const match = /^\/s\/(.+)$/.exec(path);
   return match ? { page: "session", id: decodeURIComponent(match[1]) } : { page: "start" };
 }

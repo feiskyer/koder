@@ -1,4 +1,5 @@
-import { memo, useMemo, type MouseEvent } from "react";
+import { memo, useEffect, useMemo, useRef, type MouseEvent } from "react";
+import { enhance } from "../core/enhance";
 import { renderMarkdown } from "../core/markdown";
 import { t } from "../i18n";
 
@@ -16,10 +17,16 @@ function copyCode(event: MouseEvent<HTMLDivElement>) {
   });
 }
 
-export const Markdown = memo(function Markdown({ source }: { source: string }) {
+/** Model prose. `live` marks text still being written. */
+export const Markdown = memo(function Markdown({ source, live = false }: { source: string; live?: boolean }) {
   const blocks = useMemo(() => renderMarkdown(source), [source]);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (root.current) enhance(root.current, live);
+  });
   return (
     <div
+      ref={root}
       className="md"
       onClick={copyCode}
       style={{ "--copy": `"${t("block.copy")}"`, "--copied": `"${t("block.copied")}"` } as never}

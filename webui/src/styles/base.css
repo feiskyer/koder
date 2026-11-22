@@ -142,3 +142,35 @@ kbd {
     scroll-behavior: auto !important;
   }
 }
+
+/* Interface preferences ---------------------------------------------------- */
+
+html[data-size="small"] {
+  font-size: 15px;
+}
+
+html[data-size="large"] {
+  font-size: 17.5px;
+}
+
+html[data-width="narrow"] {
+  --measure: 62ch;
+}
+
+html[data-width="wide"] {
+  --measure: 96ch;
+}
+
+html[data-density="compact"] {
+  --space-3: 10px;
+  --space-4: 13px;
+  --space-5: 19px;
+  --space-6: 26px;
+  --space-7: 38px;
+}
+
+html[data-wrap="on"] pre,
+html[data-wrap="on"] pre code {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}

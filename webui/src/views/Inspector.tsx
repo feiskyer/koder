@@ -8,13 +8,8 @@ import { t, type MessageKey } from "../i18n";
 import { TailPath } from "../ui/Inline";
 import { DiffView } from "./blocks";
 
-export type InspectorTab = "plan" | "changes" | "agents" | "files";
-const TABS: InspectorTab[] = ["plan", "changes", "agents", "files"];
-
 interface Props {
   id: string;
-  tab: InspectorTab;
-  onTab: (tab: InspectorTab) => void;
   status: Status;
   cwd: string | null;
   home?: string;
@@ -23,7 +18,7 @@ interface Props {
   idle: boolean;
 }
 
-function PlanTab({ status, cwd, home }: Pick<Props, "status" | "cwd" | "home">) {
+export function PlanTab({ status, cwd, home }: Pick<Props, "status" | "cwd" | "home">) {
   const todos = status.todos ?? [];
   const done = todos.filter((todo) => todo.status === "completed").length;
   const context = status.context;
@@ -118,7 +113,7 @@ function PlanTab({ status, cwd, home }: Pick<Props, "status" | "cwd" | "home">) 
   );
 }
 
-function ChangesTab({ id, idle }: { id: string; idle: boolean }) {
+export function ChangesTab({ id, idle }: { id: string; idle: boolean }) {
   const [changes, setChanges] = useState<Changes | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [diff, setDiff] = useState<FileDiff[] | null>(null);
@@ -205,7 +200,7 @@ function ChangesTab({ id, idle }: { id: string; idle: boolean }) {
   );
 }
 
-function AgentsTab({ blocks }: { blocks: Block[] }) {
+export function AgentsTab({ blocks }: { blocks: Block[] }) {
   const rows = useMemo(() => {
     const found: AgentRow[] = [];
     for (let index = blocks.length - 1; index >= 0; index -= 1) {
@@ -241,7 +236,7 @@ function AgentsTab({ blocks }: { blocks: Block[] }) {
   );
 }
 
-function FilesTab({ blocks, cwd }: { blocks: Block[]; cwd: string | null }) {
+export function FilesTab({ blocks, cwd }: { blocks: Block[]; cwd: string | null }) {
   const { edited, read } = useMemo(() => {
     const editedPaths = new Map<string, number>();
     const readPaths = new Map<string, number>();
@@ -283,25 +278,5 @@ function FilesTab({ blocks, cwd }: { blocks: Block[]; cwd: string | null }) {
       {group("inspector.edited", edited)}
       {group("inspector.read", read)}
     </>
-  );
-}
-
-export function Inspector({ id, tab, onTab, status, cwd, home, blocks, idle }: Props) {
-  return (
-    <aside className="inspector" aria-label={t("inspector.toggle")}>
-      <div className="tabs" role="tablist">
-        {TABS.map((name) => (
-          <button key={name} role="tab" aria-selected={tab === name} onClick={() => onTab(name)}>
-            {t(`inspector.${name}` as MessageKey)}
-          </button>
-        ))}
-      </div>
-      <div role="tabpanel">
-        {tab === "plan" && <PlanTab status={status} cwd={cwd} home={home} />}
-        {tab === "changes" && <ChangesTab id={id} idle={idle} />}
-        {tab === "agents" && <AgentsTab blocks={blocks} />}
-        {tab === "files" && <FilesTab blocks={blocks} cwd={cwd} />}
-      </div>
-    </aside>
   );
 }
