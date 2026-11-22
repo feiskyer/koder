@@ -103,7 +103,9 @@ async def runtime_tree(runtime_binding, tmp_path, monkeypatch):
                 workspace=compute,
                 prepared=runtime.prepared,
                 read_state=history.file_read_state,
-                checkpoints=WorkspaceCheckpointStore(name, root=tmp_path / (name + "-checkpoints")),
+                checkpoints=WorkspaceCheckpointStore(
+                    "remote", root=runtime.data_root / "checkpoints"
+                ),
                 authorize=runtime._authorize,
                 authorize_export=runtime._host_authorize,
                 cwd="",

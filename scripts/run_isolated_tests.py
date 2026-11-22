@@ -89,6 +89,8 @@ def _isolated_environment(workspace: Path, bootstrap: Path) -> dict[str, str]:
         OPENAI_AGENTS_DISABLE_TRACING="1",
         LITELLM_LOCAL_MODEL_COST_MAP="True",
         OTEL_SDK_DISABLED="true",
+        NO_PROXY="*",
+        no_proxy="*",
     )
     return environment
 
@@ -258,6 +260,10 @@ def install_child_guards(configurations, bootstrap: str, runtime: dict[str, str]
                 environment.setdefault("USERPROFILE", environment["HOME"])
                 for key in ("TMPDIR", "TEMP", "TMP"):
                     environment.setdefault(key, os.environ.get(key) or str(workspace / "tmp"))
+                # Prevent urllib/requests/httpx from reading OS system proxies
+                # (e.g. a local loopback proxy on macOS) unless a test sets NO_PROXY.
+                environment.setdefault("NO_PROXY", "*")
+                environment.setdefault("no_proxy", "*")
                 paths = [
                     state["bootstrap"],
                     str(PROJECT_ROOT),
