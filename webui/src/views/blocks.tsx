@@ -2,8 +2,9 @@
 // machine's text is set in mono, everything a person wrote is set in sans.
 
 import { Check, ChevronRight, Copy } from "lucide-react";
-import { memo, useEffect, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useEffect, useState, type ReactNode } from "react";
 import { cost, duration, tokens } from "../core/format";
+import type { Detail } from "../core/prefs";
 import { highlight, languageOf } from "../core/markdown";
 import {
   FILE_EDIT,
@@ -35,6 +36,9 @@ import { Seal } from "../ui/Seal";
 
 const PREVIEW_LINES = 14;
 
+/** How much of the agent's work is open by default (the reader's preference). */
+export const DetailContext = createContext<Detail>("normal");
+
 function Elapsed({ started }: { started: number }) {
   const [, tick] = useState(0);
   useEffect(() => {
@@ -65,7 +69,7 @@ function Meta({ block, waiting }: { block: ToolBlock; waiting?: boolean }) {
 /** Long machine output folds to its first lines until asked for. */
 function Listing({ text, tone }: { text: string; tone?: "error" }) {
   const lines = text.replace(/\n+$/, "").split("\n");
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(useContext(DetailContext) === "verbose");
   const folded = !open && lines.length > PREVIEW_LINES + 2;
   const shown = folded ? lines.slice(0, PREVIEW_LINES) : lines;
   return (
@@ -119,7 +123,7 @@ function Plate({
   waiting?: boolean;
   defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(useContext(DetailContext) === "verbose" || defaultOpen);
   const has = Boolean(children);
   return (
     <section className="plate" data-status={block.status}>
@@ -417,9 +421,14 @@ function Agents({ block, parent, cwd }: { block: AgentsBlock; parent?: ToolBlock
   );
 }
 
-function User({ block }: { block: UserBlock }) {
+function User({ block, actions }: { block: UserBlock; actions?: ReactNode }) {
   return (
-    <div className="user" data-steer={block.steer || undefined}>
+    <div
+      className="user"
+      data-steer={block.steer || undefined}
+      data-command={/^[/!]/.test(block.text.trim()) || undefined}
+    >
+      {actions}
       <p>{block.text}</p>
       {(block.steer || block.images > 0) && (
         <span className="user-meta">
@@ -433,7 +442,8 @@ function User({ block }: { block: UserBlock }) {
 }
 
 function Reasoning({ block }: { block: ProseBlock }) {
-  const [open, setOpen] = useState(false);
+  const detail = useContext(DetailContext);
+  const [open, setOpen] = useState(detail === "thinking" || detail === "verbose");
   return (
     <section className="reasoning" data-live={block.phase === "live" || undefined}>
       <button onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -445,7 +455,7 @@ function Reasoning({ block }: { block: ProseBlock }) {
   );
 }
 
-function CopyButton({ text }: { text: string }) {
+export function CopyButton({ text }: { text: string }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -549,17 +559,24 @@ interface BlockProps {
   waiting?: boolean;
   /** A plan that a later block supersedes. */
   compact?: boolean;
+  /** What the reader can do with this message, shown on hover. */
+  actions?: ReactNode;
 }
 
-export const BlockView = memo(function BlockView({ block, cwd, waiting, compact }: BlockProps) {
+export const BlockView = memo(function BlockView({ block, cwd, waiting, compact, actions }: BlockProps) {
   switch (block.kind) {
     case "user":
-      return <User block={block} />;
+      return <User block={block} actions={actions} />;
     case "assistant":
       return (
         <div className="assistant" data-live={block.phase === "live" || undefined}>
-          <Markdown source={block.text} />
-          {block.phase === "complete" && <CopyButton text={block.text} />}
+          <Markdown source={block.text} live={block.phase === "live"} />
+          {block.phase === "complete" && (
+            <div className="message-actions">
+              <CopyButton text={block.text} />
+              {actions}
+            </div>
+          )}
         </div>
       );
     case "reasoning":

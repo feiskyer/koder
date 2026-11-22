@@ -22,7 +22,9 @@ renderer.code = ({ text, lang }: Tokens.Code) => {
     body = escapeHtml(text);
   }
   const label = language ? `<span class="code-lang">${escapeHtml(language)}</span>` : "";
-  return `<figure class="code">${label}<button class="code-copy" type="button" data-copy></button><pre><code>${body}</code></pre></figure>`;
+  // A diagram is drawn from its source once the answer is complete.
+  const diagram = language === "mermaid" ? " data-diagram" : "";
+  return `<figure class="code"${diagram}>${label}<button class="code-copy" type="button" data-copy></button><pre><code>${body}</code></pre></figure>`;
 };
 
 renderer.link = ({ href, text }: Tokens.Link) =>
@@ -36,7 +38,40 @@ renderer.table = function (token: Tokens.Table) {
   return `<div class="table-scroll"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
 };
 
-marked.use({ gfm: true, breaks: false, renderer });
+// Mathematics is left as its source here and typeset after the block is in
+// the page, so the typesetter loads only for answers that contain any.
+const mathBlock = {
+  name: "mathBlock",
+  level: "block" as const,
+  start: (source: string) => source.match(/\$\$|\\\[/)?.index,
+  tokenizer(source: string) {
+    const match =
+      /^\$\$([\s\S]+?)\$\$(?:\n|$)/.exec(source) ?? /^\\\[([\s\S]+?)\\\](?:\n|$)/.exec(source);
+    return match ? { type: "mathBlock", raw: match[0], text: match[1].trim() } : undefined;
+  },
+  renderer: (token: { text: string }) =>
+    `<div class="math" data-tex="${escapeHtml(token.text)}" data-display="1">${escapeHtml(token.text)}</div>`,
+};
+
+const mathInline = {
+  name: "mathInline",
+  level: "inline" as const,
+  start(source: string) {
+    const at = source.search(/\$|\\\(/);
+    return at < 0 ? undefined : at;
+  },
+  tokenizer(source: string) {
+    // `$x$` only when the dollars hug the formula, so prices and shell
+    // variables in prose are left alone.
+    const match =
+      /^\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\d\w])/.exec(source) ?? /^\\\(([\s\S]+?)\\\)/.exec(source);
+    return match ? { type: "mathInline", raw: match[0], text: match[1] } : undefined;
+  },
+  renderer: (token: { text: string }) =>
+    `<span class="math" data-tex="${escapeHtml(token.text)}">${escapeHtml(token.text)}</span>`,
+};
+
+marked.use({ gfm: true, breaks: false, renderer, extensions: [mathBlock, mathInline] });
 
 const cache = new Map<string, string>();
 const CACHE_LIMIT = 2000;
@@ -45,7 +80,7 @@ function renderBlock(raw: string): string {
   const cached = cache.get(raw);
   if (cached !== undefined) return cached;
   const html = DOMPurify.sanitize(marked.parse(raw, { async: false }) as string, {
-    ADD_ATTR: ["target", "data-copy"],
+    ADD_ATTR: ["target", "data-copy", "data-diagram", "data-tex", "data-display"],
   });
   if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
   cache.set(raw, html);

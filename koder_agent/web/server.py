@@ -31,6 +31,9 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 
 from . import store
+from .api import register_all
+from .http import SETTINGS, SUPERVISOR, ApiError, json_response, read_json
+from .http import directory as _directory
 from .supervisor import LiveSession, SessionError, SessionOptions, Supervisor
 
 logger = logging.getLogger(__name__)
@@ -41,7 +44,7 @@ MAX_BODY = 48 * 1024 * 1024
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-_CLIENT_ROUTE = re.compile(r"/(s/[^/\\]+|settings)?")
+_CLIENT_ROUTE = re.compile(r"/(s/[^/\\]+|settings(/[a-z-]+)?|automations)?")
 # A missing file of these types is a 404; any other unknown path is a client route.
 _FILE_SUFFIXES = {
     ".js",
@@ -58,40 +61,6 @@ _FILE_SUFFIXES = {
     ".webmanifest",
     ".py",
 }
-
-SUPERVISOR: web.AppKey[Supervisor] = web.AppKey("supervisor", Supervisor)
-SETTINGS: web.AppKey[dict] = web.AppKey("settings", dict)
-
-
-class ApiError(web.HTTPException):
-    """An error the client shows as written."""
-
-    def __init__(self, status: int, message: str) -> None:
-        self.status_code = status
-        super().__init__(
-            text=json.dumps({"error": message}, ensure_ascii=False),
-            content_type="application/json",
-        )
-
-
-def json_response(payload: Any, *, status: int = 200) -> web.Response:
-    return web.json_response(
-        payload,
-        status=status,
-        dumps=lambda value: json.dumps(value, ensure_ascii=False, default=str),
-    )
-
-
-async def read_json(request: web.Request) -> dict[str, Any]:
-    if not request.can_read_body:
-        return {}
-    try:
-        payload = await request.json()
-    except (ValueError, UnicodeDecodeError) as error:
-        raise ApiError(400, "The request body is not valid JSON.") from error
-    if not isinstance(payload, dict):
-        raise ApiError(400, "The request body must be a JSON object.")
-    return payload
 
 
 # -- request trust ---------------------------------------------------------------
@@ -144,15 +113,6 @@ async def trust_middleware(request: web.Request, handler):
 
 
 # -- sessions ---------------------------------------------------------------------
-
-
-def _directory(value: Any, *, fallback: str) -> str:
-    path = Path(os.path.expanduser(str(value or fallback)))
-    if not path.is_absolute():
-        raise ValueError("The project directory must be an absolute path.")
-    if not path.is_dir():
-        raise NotADirectoryError(f"Not a directory: {path}")
-    return str(path.resolve())
 
 
 # Parsed session options that would make the worker something other than one
@@ -385,13 +345,52 @@ def _save_images(session_id: str, images: list[Any]) -> list[str]:
     return paths
 
 
+MAX_ATTACHED_FILES = 10
+MAX_ATTACHED_FILE_BYTES = 20 * 1024 * 1024
+
+
+def _save_files(session_id: str, files: list[Any]) -> list[str]:
+    """Keep attached files beside the session's images and return their paths.
+
+    The model reads them with its file tools, so a file is stored under its
+    own name (reduced to safe characters) inside a folder of its own.
+    """
+    if not files:
+        return []
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in session_id)
+    folder = Path.home() / ".koder" / "web" / "uploads" / safe
+    paths = []
+    for entry in files[:MAX_ATTACHED_FILES]:
+        if not isinstance(entry, dict):
+            raise ValueError("Each file needs a name and base64 data.")
+        name = Path(str(entry.get("name") or "file")).name
+        name = "".join(c if c.isalnum() or c in "-_. " else "_" for c in name).strip(" .")[:120]
+        try:
+            data = base64.b64decode(str(entry.get("data") or ""), validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("File data is not valid base64.") from error
+        if len(data) > MAX_ATTACHED_FILE_BYTES:
+            raise ValueError(f"{name or 'The file'} is larger than 20 MB.")
+        target = folder / uuid.uuid4().hex[:12] / (name or "file")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        paths.append(str(target))
+    return paths
+
+
 async def submit(request: web.Request) -> web.Response:
     body = await read_json(request)
     text = str(body.get("text") or "")
     if not text.strip():
         raise ApiError(400, "Nothing to send.")
     session = await _ensure(request)
-    images = await asyncio.to_thread(_save_images, session.session_id, body.get("images") or [])
+    try:
+        images = await asyncio.to_thread(_save_images, session.session_id, body.get("images") or [])
+        files = await asyncio.to_thread(_save_files, session.session_id, body.get("files") or [])
+    except ValueError as error:
+        raise ApiError(400, str(error)) from error
+    if files:
+        text += "\n\nAttached files:\n" + "\n".join(f"- {path}" for path in files)
     session.send({"type": "submit", "text": text, "images": images})
     return json_response({"ok": True})
 
@@ -878,6 +877,7 @@ def create_app(
         ("stop", stop_session),
     ):
         routes.add_post(f"/api/sessions/{{id}}/{name}", handler)
+    register_all(app)
     routes.add_get("/", index)
     routes.add_get("/{path:.*}", static_file)
 

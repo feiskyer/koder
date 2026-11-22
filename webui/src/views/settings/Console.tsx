@@ -1,15 +1,12 @@
-import { Menu, Play, Square } from "lucide-react";
-import { useRef, useState } from "react";
-import { ApiError, runCli } from "../core/api";
-import { setTheme, useTheme, type Theme } from "../core/theme";
-import { setLang, t, useLang, type Lang, type MessageKey } from "../i18n";
-import { Ansi } from "../ui/Ansi";
+// Run a `koder` management command and read what it prints. Every command
+// has a page of its own; this is for the ones a page does not cover.
 
-const THEMES: Theme[] = ["system", "light", "dark"];
-const LANGS: [Lang, string][] = [
-  ["en", "English"],
-  ["zh", "简体中文"],
-];
+import { Play, Square } from "lucide-react";
+import { useRef, useState } from "react";
+import { ApiError, runCli } from "../../core/api";
+import { t, type MessageKey } from "../../i18n";
+import { Ansi } from "../../ui/Ansi";
+import { Page } from "../../ui/form";
 
 // The management commands, as their owners in the CLI name them.
 const PRESETS: [MessageKey, string[]][] = [
@@ -29,7 +26,7 @@ interface Run {
   error?: string;
 }
 
-function Console({ cwd }: { cwd?: string }) {
+export function Console({ cwd }: { cwd?: string }) {
   const [line, setLine] = useState("");
   const [runs, setRuns] = useState<Run[]>([]);
   const [busy, setBusy] = useState(false);
@@ -68,9 +65,7 @@ function Console({ cwd }: { cwd?: string }) {
   };
 
   return (
-    <section className="settings-section">
-      <h2>{t("cli.title")}</h2>
-      <p className="quiet">{t("cli.about")}</p>
+    <Page title={t("cli.title")} lead={t("cli.about")}>
       <form
         className="cli-line"
         onSubmit={(event) => {
@@ -141,51 +136,6 @@ function Console({ cwd }: { cwd?: string }) {
           )}
         </article>
       ))}
-    </section>
-  );
-}
-
-export function Settings({ version, cwd, onNav }: { version?: string; cwd?: string; onNav: () => void }) {
-  const theme = useTheme();
-  const lang = useLang();
-  return (
-    <main className="main settings-page">
-      <header className="topbar">
-        <button className="icon-btn nav-toggle" onClick={onNav} aria-label={t("app.name")}>
-          <Menu size={17} strokeWidth={1.75} />
-        </button>
-        <h1>{t("settings.title")}</h1>
-        <span className="spacer" />
-        {version && <span className="mono crumb">{t("settings.version", { version })}</span>}
-      </header>
-      <div className="transcript">
-        <div className="column">
-          <section className="settings-section">
-            <h2>{t("settings.appearance")}</h2>
-            <div className="setting">
-              <span>{t("settings.theme")}</span>
-              <div className="segmented" role="radiogroup" aria-label={t("settings.theme")}>
-                {THEMES.map((value) => (
-                  <button key={value} role="radio" aria-checked={theme === value} onClick={() => setTheme(value)}>
-                    {t(`settings.theme.${value}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="setting">
-              <span>{t("settings.language")}</span>
-              <div className="segmented" role="radiogroup" aria-label={t("settings.language")}>
-                {LANGS.map(([value, label]) => (
-                  <button key={value} role="radio" aria-checked={lang === value} onClick={() => setLang(value)}>
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </section>
-          <Console cwd={cwd} />
-        </div>
-      </div>
-    </main>
+    </Page>
   );
 }

@@ -1,31 +1,7 @@
+import { ApiError, call } from "./http";
 import type { Bootstrap, Completion, SessionItem, Snapshot } from "./types";
 
-export class ApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
-
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(path, {
-    method,
-    credentials: "same-origin",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  let payload: any = null;
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
-  }
-  if (!response.ok) {
-    throw new ApiError(response.status, payload?.error ?? response.statusText);
-  }
-  return payload as T;
-}
+export { ApiError };
 
 const session = (id: string, action = "") =>
   `/api/sessions/${encodeURIComponent(id)}${action ? `/${action}` : ""}`;
@@ -110,8 +86,8 @@ export const api = {
   rename: (id: string, title: string) => call("PATCH", session(id), { title }),
   remove: (id: string) => call("DELETE", session(id)),
   warm: (id: string) => call("POST", session(id, "warm"), {}),
-  submit: (id: string, text: string, images: ImageUpload[] = []) =>
-    call("POST", session(id, "submit"), { text, images }),
+  submit: (id: string, text: string, images: ImageUpload[] = [], files: ImageUpload[] = []) =>
+    call("POST", session(id, "submit"), { text, images, files }),
   interrupt: (id: string, send = false) => call("POST", session(id, "interrupt"), { send }),
   respond: (id: string, request: string, value: string) =>
     call("POST", session(id, "respond"), { id: request, value }),
