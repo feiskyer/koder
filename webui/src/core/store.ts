@@ -4,7 +4,7 @@
 import { useSyncExternalStore } from "react";
 import { api } from "./api";
 import { http } from "./http";
-import type { Block, SessionItem, Snapshot } from "./types";
+import type { Block, Holder, SessionItem, Snapshot } from "./types";
 
 /** What the person did with a session, apart from talking in it. */
 export interface LibraryFlags {
@@ -26,6 +26,8 @@ export interface SessionView {
   snapshot: Snapshot;
   notice: string;
   prefill: { text: string; nonce: number } | null;
+  /** Who else is driving the session; it is read-only here while they do. */
+  held: Holder | null;
 }
 
 const EMPTY: Snapshot = {
@@ -55,6 +57,7 @@ function blank(id: string): SessionView {
     snapshot: EMPTY,
     notice: "",
     prefill: null,
+    held: null,
   };
 }
 
@@ -152,6 +155,13 @@ class Store {
     }
   }
 
+  /** Read a session again from the gateway (its stored state may have moved on). */
+  reload(id: string) {
+    this.unwatch(id);
+    this.patch(id, { loaded: false, live: false });
+    this.watch(id);
+  }
+
   async refreshIndex() {
     try {
       const [{ sessions }] = await Promise.all([api.sessions(), this.refreshLibrary()]);
@@ -241,6 +251,7 @@ class Store {
         seq: event.seq,
         blocks: event.snapshot.blocks,
         snapshot: event.snapshot,
+        held: event.held ?? null,
       });
       this.arrive(id);
       this.emit();

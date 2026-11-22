@@ -242,6 +242,13 @@ export interface SessionItem {
   live: boolean;
   state: SessionState;
   activity?: string | null;
+  /** Another process (a terminal, another gateway) is driving this session. */
+  held?: Holder | null;
+}
+
+export interface Holder {
+  kind: "terminal" | "web" | "headless" | string;
+  pid: number;
 }
 
 export interface Completion {

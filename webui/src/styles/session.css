@@ -644,3 +644,43 @@
   align-items: stretch;
   justify-content: stretch;
 }
+
+/* A session someone else is driving ------------------------------------------ */
+
+.held {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 10px 12px;
+  border: 1px solid var(--gold-rule);
+  border-radius: var(--radius-2);
+  background: var(--gold-wash);
+  font-size: var(--text-md);
+}
+
+.held p {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+.held > span {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .held {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* Driven elsewhere: a square, as a terminal cursor is. */
+.mark-held {
+  border-color: var(--gold-fill);
+  border-radius: 0;
+  background: var(--gold-fill);
+}

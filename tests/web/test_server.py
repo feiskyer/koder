@@ -286,3 +286,38 @@ async def test_a_stored_session_can_be_renamed_and_is_listed_under_its_title(cli
 
     item = next(entry for entry in listing["sessions"] if entry["id"] == "terminal-made")
     assert (item["title"], item["state"], item["live"]) == ("Quarterly cleanup", "stored", False)
+
+
+@pytest.mark.asyncio
+async def test_a_session_a_terminal_is_driving_is_read_only_here(client):
+    import subprocess
+    import sys
+
+    from koder_agent.harness import session_presence
+
+    await client.patch("/api/sessions/terminal-made", headers=AUTH, json={"title": "In a terminal"})
+    terminal = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        path = session_presence._path("terminal-made")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": terminal.pid, "kind": "terminal", "started_at": 1.0}))
+
+        listing = await (await client.get("/api/sessions", headers=AUTH)).json()
+        item = next(entry for entry in listing["sessions"] if entry["id"] == "terminal-made")
+        snapshot = await (await client.get("/api/sessions/terminal-made", headers=AUTH)).json()
+        refused = await client.post(
+            "/api/sessions/terminal-made/submit", headers=AUTH, json={"text": "hello"}
+        )
+
+        assert item["held"] == {"kind": "terminal", "pid": terminal.pid}
+        assert snapshot["held"] == {"kind": "terminal", "pid": terminal.pid}
+        assert refused.status == 409
+        assert f"pid {terminal.pid}" in (await refused.json())["error"]
+        assert client.app[SUPERVISOR].live("terminal-made") is None
+    finally:
+        terminal.kill()
+        terminal.wait()
+
+    # Once the terminal is gone the claim is stale and the session reads as free.
+    snapshot = await (await client.get("/api/sessions/terminal-made", headers=AUTH)).json()
+    assert snapshot["held"] is None
