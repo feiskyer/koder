@@ -7,9 +7,9 @@ interface SealProps {
   title?: string;
 }
 
-const GLYPH: Record<string, string> = {
+export const GLYPH: Record<string, string> = {
   // K, cut into the seal.
-  mark: "M11 8.5v15M21.5 8.5l-8 7.5 8.5 7.5",
+  mark: "M7.3 6.5h3.5v19H7.3zM12 16l8.6-9.5h4.7l-8.6 9.5 8.6 9.5h-4.7z",
   allow: "M9.5 16.5l4.5 4.5 8.5-10",
   session: "M9 12h14M9 20h14M16 8v16",
   always: "M9.5 10.5h13v11h-13zM9.5 16h13",
@@ -18,6 +18,7 @@ const GLYPH: Record<string, string> = {
 
 export function Seal({ size = 20, variant = "mark", title }: SealProps) {
   const empty = variant === "empty";
+  const mark = variant === "mark";
   return (
     <svg
       className={`seal seal-${variant}`}
@@ -33,7 +34,7 @@ export function Seal({ size = 20, variant = "mark", title }: SealProps) {
         y="2.5"
         width="27"
         height="27"
-        rx="3"
+        rx="2"
         fill={empty ? "none" : "var(--seal-fill, var(--cinnabar))"}
         stroke={empty ? "var(--cinnabar)" : "none"}
         strokeWidth={empty ? 1.5 : 0}
@@ -42,9 +43,9 @@ export function Seal({ size = 20, variant = "mark", title }: SealProps) {
       {!empty && (
         <path
           d={GLYPH[variant]}
-          fill="none"
-          stroke="var(--on-cinnabar)"
-          strokeWidth={variant === "mark" ? 3.2 : 2.6}
+          fill={mark ? "var(--on-cinnabar)" : "none"}
+          stroke={mark ? "none" : "var(--on-cinnabar)"}
+          strokeWidth={2.6}
           strokeLinecap="square"
           strokeLinejoin="miter"
         />

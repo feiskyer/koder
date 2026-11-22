@@ -130,10 +130,11 @@ one thing the interface marks in colour.
 
 The world is seal, ink and paper. A near-neutral paper ground, soft-black ink for
 text and hairlines, square corners, one cinnabar red. The brand mark is a small
-square seal with a K cut into it. A pending decision shows an empty dashed seal
-frame; answering presses the seal, and the decision stays in the transcript under
-its mark. Ochre gold marks work in progress and time. There is no green, blue or
-violet anywhere, including diffs and syntax colour.
+square seal with a K cut into it, the K made of a cursor bar and a chevron. A
+pending decision shows an empty dashed seal frame; answering presses the seal,
+and the decision stays in the transcript under its mark. Ochre gold marks work
+in progress and time. There is no green, blue or violet anywhere, including
+diffs and syntax colour.
 
 The source of truth for every value is `webui/src/styles/tokens.css`. The light
 theme is called Paper and the dark theme Lacquer; both come from the same token
@@ -286,12 +287,23 @@ ruled paper box. A session that needs a decision shows the empty seal frame and
 
 ### The seal
 
-- **Mark**: cinnabar square, K cut out. Brand, favicon.
+- **Mark**: cinnabar square, K cut out. The K is two terminal glyphs, a cursor
+  bar and a chevron, with a cut between them. Brand, favicon.
+- **Logotype**: the mark as the initial, then `oder` in Commit Mono Bold, in
+  ink. The name is also the command, so it is set in mono. Sidebar, README.
 - **Empty frame**: dashed cinnabar square. A decision is pending.
 - **Impressions**: allow (check), this session, always, deny (cross, in ink).
   One line in the transcript records each decision under its impression.
 - **Press**: answering scales the seal in over 170ms. It is the interface's one
   authored motion; everything else is a 120 to 180ms state change.
+
+The seal is drawn on a 27-unit square with a corner radius of 2. The K is 19
+high: a bar 3.5 wide, a cut of 1.2, then a chevron whose arms rise at about 48
+degrees and end 4.7 wide, cut level with the bar. It sits 0.3 right of centre,
+where it looks centred. In the client the mark is `webui/src/ui/Seal.tsx`, the
+logotype `webui/src/ui/Logo.tsx` and the favicon `webui/public/seal.svg`. The
+files for use anywhere else are in `docs/assets/`: `koder-mark.svg`, and
+`koder-logo.svg` for a light ground with `koder-logo-dark.svg` for a dark one.
 
 ### The request card
 
