@@ -27,6 +27,7 @@ from koder_agent.harness.config.schema import RuntimeConfig
 from koder_agent.harness.permissions.modes import PermissionMode
 from koder_agent.harness.permissions.service import PermissionService
 from koder_agent.mcp import MCPServerSet
+from koder_agent.mcp.file_bridge_call import MCPToolBinding
 from koder_agent.tools.task import TaskModel, _task_delegate_impl
 from koder_agent.tools.tool_search import (
     _get_deferred_tools,
@@ -105,6 +106,8 @@ def assembled_factory(tmp_path, monkeypatch):
         )
     ]
     mcp = [tool("mcp__probe__delete")]
+    # The real builder binds every MCP tool to the server that owns it.
+    mcp[0]._koder_mcp_binding = MCPToolBinding(SimpleNamespace(name="probe"), "delete")
     monkeypatch.setattr(factory, "get_config", lambda: RuntimeConfig())
     monkeypatch.setattr(
         factory, "load_mcp_servers", AsyncMock(side_effect=lambda **_: MCPServerSet())

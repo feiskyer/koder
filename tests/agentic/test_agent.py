@@ -254,6 +254,7 @@ def test_get_response_retries(monkeypatch):
 class _DummySettings:
     max_tokens = 20
     reasoning = None
+    extra_args = None
 
     def to_json_dict(self):
         return {}
