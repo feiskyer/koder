@@ -711,7 +711,8 @@ async def maintenance_command(sandbox, args):
                             result += "\nOptional MCP consumers paused: " + ", ".join(
                                 record["mcp_pending"]
                             )
-            for child in sandbox._active_authority_tree()[1:]:
+            active_tree = getattr(sandbox, "_active_authority_tree", None)
+            for child in active_tree()[1:] if callable(active_tree) else ():
                 if "policy_changed" in child.control.lock_reasons:
                     result += (
                         f"\nChild {child.node_id} remains locked; reload its changed settings."

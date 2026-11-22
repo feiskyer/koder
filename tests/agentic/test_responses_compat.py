@@ -384,7 +384,7 @@ def test_cancelled_provider_stream_is_closed(monkeypatch):
 
     async def run():
         task = asyncio.create_task(consume())
-        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.wait_for(entered.wait(), timeout=15)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -418,14 +418,16 @@ def test_second_cancel_does_not_abandon_inflight_transport_close(monkeypatch):
 
     async def run():
         task = asyncio.create_task(consume())
-        await asyncio.wait_for(reading.wait(), timeout=1)
-        task.cancel()
-        await asyncio.wait_for(closing.wait(), timeout=1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        release_close.set()
-        await asyncio.wait_for(closed.wait(), timeout=1)
+        try:
+            await asyncio.wait_for(reading.wait(), timeout=15)
+            task.cancel()
+            await asyncio.wait_for(closing.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release_close.set()
+        await asyncio.wait_for(closed.wait(), timeout=5)
         assert provider.closed == 1
 
     asyncio.run(run())

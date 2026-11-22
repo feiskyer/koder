@@ -83,6 +83,7 @@ class Provider:
     def __init__(self, plan):
         self.plan = plan
         self.requests: list[dict] = []
+        self.tool_request_times: list[float] = []
         provider = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -95,6 +96,8 @@ class Provider:
                 length = int(self.headers.get("content-length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 provider.requests.append(body)
+                if body.get("tools"):
+                    provider.tool_request_times.append(time.monotonic())
                 step = provider.plan(body)
                 if "status" in step:
                     payload = json.dumps(
@@ -252,8 +255,17 @@ class Terminal:
         os.write(self.master, data)
 
     def submit(self, text: str):
-        # Type, then Enter separately so the composer never sees a paste.
+        # Type, wait for the composer to process the keystrokes, then Enter
+        # separately so the composer never sees a paste even under CPU load.
+        with self._lock:
+            before = len(self.raw)
         self.send(text)
+        deadline = time.monotonic() + STEP_SECONDS
+        while time.monotonic() < deadline:
+            with self._lock:
+                if len(self.raw) > before:
+                    break
+            time.sleep(0.02)
         time.sleep(0.3)
         self.send(b"\r")
 
@@ -351,6 +363,8 @@ def environment(tmp_path: Path, provider: Provider, **overrides) -> dict:
         "KODER_API_KEY": "synthetic-fatal-matrix-key",
         "KODER_BASE_URL": provider.url,
         "KODER_NO_UPDATE_CHECK": "1",
+        "NO_PROXY": "*",
+        "no_proxy": "*",
     }
     env.update(overrides)
     return env
@@ -392,10 +406,15 @@ def launched(tmp_path: Path, provider: Provider, *, prelude="", **overrides):
 
 
 def ready(terminal: Terminal):
+    # Wait past StartupTerminal.adopt() ("Loading tools…") until both the
+    # startup header and the post-_ensure_agent_initialized startup-issue line
+    # have flushed to the PTY and bracketed paste input is active.
     return terminal.wait_for(
-        lambda text: ("koder-fixture" in text or "Koder" in text) and terminal.input_ready(),
+        lambda text: (
+            "/help for commands" in text and "startup issue" in text and terminal.input_ready()
+        ),
         STARTUP_SECONDS,
-        "first frame with active terminal input reader",
+        "ready interactive prompt after tool initialization",
     )
 
 
@@ -432,6 +451,7 @@ def test_provider_fatal_error_prints_concise_error_and_recovers(tmp_path):
         ready(terminal)
         terminal.submit("first turn hits a fatal provider error")
         terminal.wait_text("synthetic fatal provider rejection")
+        terminal.wait_idle()
         mark = len(terminal.text())
         terminal.submit("the session continues after the failed turn")
         terminal.wait_text("RECOVERED_AFTER_PROVIDER_FATAL", after=mark)
@@ -488,16 +508,36 @@ def test_hook_failure_or_hang_is_bounded_and_keeps_the_draft(tmp_path, hook, exp
         launched(tmp_path, provider) as terminal,
     ):
         ready(terminal)
-        started = time.monotonic()
         terminal.submit("read the workspace notes")
+        # Wait until turn 1 reaches the provider/tool step before typing the
+        # draft so a slow start never mixes the draft into turn 1.
+        terminal.wait_for(
+            lambda _text: len(provider.tool_request_times) >= 1,
+            STEP_SECONDS,
+            "turn 1 provider request",
+        )
         # A draft typed while the hook runs belongs to the user, not the turn.
-        time.sleep(0.5)
+        with terminal._lock:
+            before_draft = len(terminal.raw)
         terminal.send("draft-kept-中文")
         terminal.wait_text("HOOK_TOOL_RESULT[")
         terminal.wait_text(expected)
-        assert time.monotonic() - started < 20, "hook timeout did not bound the turn"
+        assert len(provider.tool_request_times) >= 2
+        hook_elapsed = provider.tool_request_times[1] - provider.tool_request_times[0]
+        assert hook_elapsed < 20, f"hook timeout did not bound the turn ({hook_elapsed:.2f}s)"
+        # Settle turn 1 back to IDLE and confirm the composer processed the
+        # draft before pressing Enter separately (never coalesced as a paste).
+        terminal.wait_idle()
+        deadline = time.monotonic() + STEP_SECONDS
+        while time.monotonic() < deadline:
+            with terminal._lock:
+                if len(terminal.raw) > before_draft:
+                    break
+            time.sleep(0.02)
+        time.sleep(0.3)
+        mark = len(terminal.text())
         terminal.send(b"\r")
-        terminal.wait_text("HOOK_NEXT_INPUT[draft-kept-中文]")
+        terminal.wait_text("HOOK_NEXT_INPUT[draft-kept-中文]", after=mark)
         exit_cleanly(terminal)
     assert (tmp_path / "repo" / "hook-ran.marker").exists(), "hook never ran"
 
@@ -787,12 +827,14 @@ def test_headless_hanging_hook_is_bounded(tmp_path, output_format):
         tmp_path, {"hooks": {"PreToolUse": [{"matcher": "read_file", "hooks": [HANGING_HOOK]}]}}
     )
     with Provider(read_tool_then_report("HOOK")) as provider:
-        code, stdout, stderr, elapsed = run_headless(
+        code, stdout, stderr, _elapsed = run_headless(
             tmp_path, provider, output_format, "read the notes"
         )
     assert code == 0, (stdout, stderr)
     assert "HOOK_TOOL_RESULT[Hook timed out" in headless_result(output_format, stdout)
-    assert elapsed < 30, "hook timeout did not bound the headless run"
+    assert len(provider.tool_request_times) >= 2
+    hook_elapsed = provider.tool_request_times[1] - provider.tool_request_times[0]
+    assert hook_elapsed < 20, f"hook timeout did not bound the headless run ({hook_elapsed:.2f}s)"
     assert (tmp_path / "repo" / "hook-ran.marker").exists()
 
 
@@ -811,6 +853,7 @@ def test_no_color_interactive_provider_fatal_recovers_and_eof_exits(tmp_path):
         ready(terminal)
         terminal.submit("first turn hits a fatal provider error")
         terminal.wait_text("synthetic fatal provider rejection")
+        terminal.wait_idle()
         mark = len(terminal.text())
         terminal.submit("the session continues after the failed turn")
         terminal.wait_text("RECOVERED_AFTER_PROVIDER_FATAL", after=mark)
@@ -898,20 +941,24 @@ def test_no_color_interactive_eof_at_approval_does_not_approve(tmp_path):
         launched(tmp_path, provider, NO_COLOR="1") as terminal,
     ):
         ready(terminal)
+        submit_mark = len(terminal.text())
         terminal.submit("run the unapproved tool")
-        terminal.wait_text("touch approved.marker")
+        terminal.wait_text("touch approved.marker", after=submit_mark)
         terminal.wait_for(
-            lambda text: "Allow" in text or "allow" in text, STEP_SECONDS, "approval prompt"
+            lambda text: (
+                "Allow this command?" in text[submit_mark:] and "Yes, once" in text[submit_mark:]
+            ),
+            STEP_SECONDS,
+            "approval prompt",
         )
-        time.sleep(0.5)
+        # Wait past OPTION_ARM_SECONDS (0.4s) with margin.
+        time.sleep(0.6)
         mark = len(terminal.text())
         # EOF on an open approval is a refusal, never an approval.
         terminal.send(b"\x04")
         terminal.wait_text("Denied: run_shell touch approved.marker", after=mark)
-        terminal.wait_idle(timeout=60)
-        terminal.submit("/exit")
-        assert terminal.wait_exit() == 0
-        terminal.assert_restored()
+        terminal.wait_text("APPROVAL_TOOL_RESULT[", after=mark)
+        exit_cleanly(terminal)
     assert not (tmp_path / "repo" / "approved.marker").exists(), "EOF approved the tool"
 
 

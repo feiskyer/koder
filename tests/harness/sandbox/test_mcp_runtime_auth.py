@@ -54,7 +54,7 @@ class NoProcessCompute:
         self.emergency_result = None
         self.closed = False
         self.seals = 0
-        self.state_available = False
+        self.state_available = True
 
     def serialize_state(self):
         return {"manifest": {"entries": {}}, "snapshot": {"id": "no-process-test-double"}}
@@ -149,7 +149,7 @@ async def runtime_binding(binding, tmp_path, monkeypatch):
             workspace=compute,
             prepared=runtime.prepared,
             read_state=history.file_read_state,
-            checkpoints=WorkspaceCheckpointStore("mcp-runtime", root=tmp_path / "checkpoints"),
+            checkpoints=WorkspaceCheckpointStore("remote", root=runtime.data_root / "checkpoints"),
             authorize=runtime._authorize,
             authorize_export=runtime._host_authorize,
             cwd="",

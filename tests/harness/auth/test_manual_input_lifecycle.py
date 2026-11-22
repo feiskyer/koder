@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import prompt_toolkit
 import pytest
@@ -11,6 +11,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from koder_agent.auth.token_storage import TokenStorage
 from koder_agent.harness.auth import commands
 from koder_agent.harness.auth.commands import _handle_manual_code_flow
 
@@ -163,7 +164,9 @@ async def test_repeated_cancellation_waits_for_prompt_cleanup(prompt_io, monkeyp
 
 @pytest.mark.parametrize("outcome", ["empty", "eof", "timeout", "cancel"])
 @pytest.mark.asyncio
-async def test_failed_manual_input_never_starts_token_exchange(prompt_io, monkeypatch, outcome):
+async def test_failed_manual_input_never_starts_token_exchange(
+    prompt_io, monkeypatch, tmp_path, outcome
+):
     exchange = AsyncMock(side_effect=AssertionError("Token exchange must not run"))
     provider = SimpleNamespace(
         get_authorization_url=lambda: (AUTH_URL, "synthetic-verifier"),
@@ -171,8 +174,11 @@ async def test_failed_manual_input_never_starts_token_exchange(prompt_io, monkey
     )
     monkeypatch.setattr(commands, "get_provider", lambda _provider: provider)
 
-    storage = Mock(side_effect=AssertionError("Token storage must not be accessed"))
-    monkeypatch.setattr(commands, "get_token_storage", storage)
+    # Login resolves the storage up front only to choose between the Vault and
+    # legacy routes; the route marker is the one thing a failed prompt may consult.
+    storage = Mock(spec=TokenStorage)
+    storage.vault_route_path.return_value = tmp_path / ".claude.vault.json"
+    monkeypatch.setattr(commands, "get_token_storage", lambda: storage)
     task = prompt_io.track(
         commands.handle_login("claude", timeout=0.1 if outcome == "timeout" else 10)
     )
@@ -190,5 +196,5 @@ async def test_failed_manual_input_never_starts_token_exchange(prompt_io, monkey
     else:
         assert await asyncio.wait_for(task, timeout=5) is False
     exchange.assert_not_awaited()
-    storage.assert_not_called()
+    assert storage.mock_calls == [call.vault_route_path("claude")]
     assert not prompt.app.is_running

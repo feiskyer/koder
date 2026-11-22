@@ -125,6 +125,7 @@ async def test_mcp_confirmation_during_closing_is_joined_after_child_stop(tmp_pa
         emergency_stop=AsyncMock(return_value=deleted),
         emergency_result=deleted,
         aclose=AsyncMock(),
+        state_available=True,
     )
     terminate = owner._terminate
 
@@ -203,6 +204,7 @@ async def test_child_finishing_after_parent_stop_timeout_persists_parent_confirm
         emergency_stop=AsyncMock(return_value=deleted),
         emergency_result=deleted,
         aclose=AsyncMock(),
+        state_available=True,
     )
     owner._stop_timeout = 0.5
     try:
@@ -247,7 +249,7 @@ async def test_real_mcp_owner_finishing_after_stop_timeout_retires_original_gene
         ]
     )
     servers.bind_sandbox(runtime)
-    workspace = SimpleNamespace(emergency_result=None, aclose=AsyncMock())
+    workspace = SimpleNamespace(emergency_result=None, aclose=AsyncMock(), state_available=True)
 
     async def stop_compute():
         if confirmation == "stop":

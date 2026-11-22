@@ -40,6 +40,7 @@ async def build_graph(
                     SimpleNamespace(name=name) for name in (*binding.runtime.allowed, "get_skill")
                 ],
                 data_root=binding.runtime.data_root / directory / digest(key)[:24],
+                node_id=key,
                 overrides={
                     "enabled": True,
                     "backend": "unix-local",

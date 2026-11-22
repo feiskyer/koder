@@ -17,13 +17,20 @@ from pathlib import Path
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
-from koder_agent.utils.async_tasks import await_owned_task, run_sync_owned
+from koder_agent.utils.async_tasks import run_sync_owned
 
 from .token_storage import OAuthVaultRequiredError
 
 _native_use = contextvars.ContextVar("copilot_native_use", default=None)
 _owned_loops = weakref.WeakSet()
 _unconfirmed = set()
+_cleanup_tasks: set[asyncio.Task] = set()
+
+
+def _cleanup_done(task: asyncio.Task) -> None:
+    _cleanup_tasks.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 def native_lease_directory(source) -> Path:
@@ -192,6 +199,9 @@ class _NativeStream:
         except StopAsyncIteration:
             await self.aclose()
             raise
+        except asyncio.CancelledError:
+            self._ensure_close_task(failed=True)
+            raise
         except BaseException:
             try:
                 await self._close(failed=True)
@@ -204,7 +214,7 @@ class _NativeStream:
             self.active_reads -= 1
             self._finish_owner()
 
-    async def _close(self, *, failed=False):
+    def _ensure_close_task(self, *, failed=False):
         self.failed |= failed
         self.closed = True
         if self.close_task is None:
@@ -229,7 +239,13 @@ class _NativeStream:
                     self._finish_owner()
 
             self.close_task = asyncio.create_task(finish())
-        await await_owned_task(self.close_task)
+            _cleanup_tasks.add(self.close_task)
+            self.close_task.add_done_callback(_cleanup_done)
+        return self.close_task
+
+    async def _close(self, *, failed=False):
+        task = self._ensure_close_task(failed=failed)
+        await asyncio.shield(task)
 
     async def aclose(self):
         await self._close()
