@@ -1,16 +1,61 @@
-import { ArrowUp, FileText, Paperclip, Pencil, Square, X } from "lucide-react";
+import { ArrowUp, BookTemplate, CornerDownLeft, FileText, Mic, Paperclip, Pencil, Square, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type ImageUpload } from "../core/api";
 import { useCommand } from "../core/commands";
 import { usePrefs } from "../core/prefs";
 import type { Command, Completion, QueueEntry, Status } from "../core/types";
-import { t } from "../i18n";
+import { defineMessages, t, useLang } from "../i18n";
+import { Menu } from "../ui/Menu";
+import { useDictation } from "./composer/useDictation";
 import { initialVim, vimKey } from "./composer/vim";
 import { ContextRing } from "./session/ContextRing";
 import { ModePicker, ModelPicker } from "./session/Pickers";
 
+const cm = defineMessages(
+  {
+    templates: "Prompt templates",
+    tplReview: "Review changes",
+    tplReviewBody: "Review the uncommitted changes in this repository. Focus on bugs, edge cases, and missing tests.",
+    tplTest: "Fix failing tests",
+    tplTestBody: "Run the relevant test suite, isolate the root cause of any failure, fix it, and re-run to verify.",
+    tplExplain: "Explain architecture",
+    tplExplainBody: "Walk me through the architecture, key files, and data flow of this component.",
+    tplRefactor: "Plan a refactor",
+    tplRefactorBody: "Propose a minimal, step-by-step refactoring plan before editing any files.",
+    steerNow: "Send now (interrupt)",
+    voiceStart: "Voice dictation",
+    voiceStop: "Stop recording ({sec}s)",
+    voiceWorking: "Transcribing…",
+    voiceDisabled: "Voice dictation is off (Settings › Voice)",
+  },
+  {
+    templates: "提示模板",
+    tplReview: "审查代码改动",
+    tplReviewBody: "审查当前仓库未提交的改动，重点关注潜在缺陷、边界情况与遗漏的测试。",
+    tplTest: "定位并修复测试失败",
+    tplTestBody: "运行相关测试套件，找出失败根因，修复代码并重新运行验证。",
+    tplExplain: "讲解架构与流程",
+    tplExplainBody: "梳理此模块的整体架构、核心文件与数据流。",
+    tplRefactor: "规划重构方案",
+    tplRefactorBody: "先给出分步、最小化的重构方案，确认后再修改文件。",
+    steerNow: "立即打断发送",
+    voiceStart: "语音听写",
+    voiceStop: "停止录音（{sec}s）",
+    voiceWorking: "正在转写…",
+    voiceDisabled: "语音听写未开启（设置 › 语音）",
+  },
+);
+
+const TEMPLATES = [
+  ["tplReview", "tplReviewBody"],
+  ["tplTest", "tplTestBody"],
+  ["tplExplain", "tplExplainBody"],
+  ["tplRefactor", "tplRefactorBody"],
+] as const;
+
 interface Props {
   session: string;
+  cwd?: string | null;
   running: boolean;
   queue: QueueEntry[];
   suggestion: string;
@@ -67,6 +112,7 @@ function readImage(file: File): Promise<Attachment> {
 
 export function Composer({
   session,
+  cwd,
   running,
   queue,
   suggestion,
@@ -78,6 +124,7 @@ export function Composer({
   onShortcuts,
   disabled,
 }: Props) {
+  useLang();
   const prefs = usePrefs();
   useCommand("focusComposer", () => area.current?.focus());
   const [text, setText] = useState("");
@@ -97,6 +144,15 @@ export function Composer({
   const picker = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
   const warmed = useRef(false);
+
+  const dictation = useDictation({
+    cwd,
+    onTranscript: (spoken) => {
+      if (!spoken.trim()) return;
+      setText((prev) => (prev.trim() ? `${prev.trimEnd()} ${spoken.trim()}` : spoken.trim()));
+      area.current?.focus();
+    },
+  });
 
   useEffect(() => {
     if (prefill) {
@@ -302,7 +358,7 @@ export function Composer({
           ))}
         </ul>
       )}
-      {error && <p className="inline-error">{error}</p>}
+      {(error || dictation.error) && <p className="inline-error">{error || dictation.error}</p>}
       <div
         className="composer-box"
         data-shell={text.startsWith("!") || undefined}
@@ -395,8 +451,53 @@ export function Composer({
               event.target.value = "";
             }}
           />
+          <button
+            className="icon-btn dictation-btn"
+            type="button"
+            disabled={disabled || (!dictation.available && dictation.state === "idle")}
+            data-recording={dictation.state === "recording" || undefined}
+            data-transcribing={dictation.state === "transcribing" || undefined}
+            aria-label={
+              dictation.state === "recording"
+                ? cm("voiceStop", { sec: dictation.elapsed })
+                : dictation.state === "transcribing"
+                  ? cm("voiceWorking")
+                  : cm("voiceStart")
+            }
+            title={
+              dictation.state === "recording"
+                ? cm("voiceStop", { sec: dictation.elapsed })
+                : dictation.state === "transcribing"
+                  ? cm("voiceWorking")
+                  : dictation.available
+                    ? cm("voiceStart")
+                    : dictation.reason || cm("voiceDisabled")
+            }
+            onClick={() => void dictation.toggle()}
+          >
+            <Mic size={15} strokeWidth={1.75} />
+          </button>
           <ModelPicker session={session} status={status} />
           <ModePicker session={session} status={status} modes={modes} />
+          <Menu
+            className="icon-btn"
+            label={cm("templates")}
+            groups={[
+              {
+                title: cm("templates"),
+                items: TEMPLATES.map(([titleKey, bodyKey]) => ({
+                  label: cm(titleKey),
+                  onSelect: () => {
+                    const snippet = cm(bodyKey);
+                    setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet));
+                    area.current?.focus();
+                  },
+                })),
+              },
+            ]}
+          >
+            <BookTemplate size={15} strokeWidth={1.75} />
+          </Menu>
           {status.context && (
             <ContextRing
               context={status.context}
@@ -447,6 +548,7 @@ interface QueueProps {
 }
 
 export function QueueStrip({ session, queue, running, onEdit }: QueueProps) {
+  useLang();
   if (!queue.length) return null;
   const held = queue.some((entry) => entry.held);
   const label = held && !running ? "queue.held" : "queue.steer";
@@ -454,6 +556,11 @@ export function QueueStrip({ session, queue, running, onEdit }: QueueProps) {
     <div className="queue">
       <header>
         <span>{t(label, { count: queue.length })}</span>
+        {running && (
+          <button className="link" onClick={() => void api.interrupt(session, true)}>
+            {cm("steerNow")}
+          </button>
+        )}
         {held && !running && (
           <button className="link" onClick={() => void api.queue(session, "send")}>
             {t("queue.sendNow")}
@@ -464,6 +571,16 @@ export function QueueStrip({ session, queue, running, onEdit }: QueueProps) {
         {queue.map((entry) => (
           <li key={entry.id}>
             <span>{entry.text}</span>
+            {running && (
+              <button
+                className="icon-btn"
+                aria-label={cm("steerNow")}
+                title={cm("steerNow")}
+                onClick={() => void api.interrupt(session, true)}
+              >
+                <CornerDownLeft size={12} strokeWidth={2} />
+              </button>
+            )}
             <button
               className="icon-btn"
               aria-label={t("queue.edit")}

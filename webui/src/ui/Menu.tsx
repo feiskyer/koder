@@ -75,6 +75,7 @@ export function Menu({ label, className = "", groups, children, dataMode }: Prop
         className={`menu-button ${className}`}
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-label={label}
         title={label}
         data-mode={dataMode}
         onClick={(event) => {

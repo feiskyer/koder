@@ -1,12 +1,47 @@
-import { RefreshCw } from "lucide-react";
+import { ChevronRight, Pause, Play, RefreshCw, Square, Terminal as TerminalIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type Changes } from "../core/api";
 import { cost, modelName, shortPath, tokens } from "../core/format";
 import { FILE_EDIT, parseDiff, target, type FileDiff } from "../core/tools";
-import type { AgentRow, Block, Status } from "../core/types";
-import { t, type MessageKey } from "../i18n";
+import type { AgentRow, Block, Status, ToolBlock } from "../core/types";
+import { defineMessages, t, useLang, type MessageKey } from "../i18n";
 import { TailPath } from "../ui/Inline";
-import { DiffView } from "./blocks";
+import { CopyButton, DiffView } from "./blocks";
+
+const m = defineMessages(
+  {
+    goalPause: "Pause",
+    goalResume: "Resume",
+    goalStop: "Clear",
+    goalBudget: "Budget",
+    agentTools: "{count} tools",
+    agentAnswer: "Result",
+    agentDetail: "Detail",
+    agentNone: "No sub-agents or background tasks in this session.",
+    bgTasks: "Background tasks & team",
+    bgCheck: "Check tasks",
+    bgOutput: "Output",
+    bgRunning: "running",
+    bgDone: "completed",
+    bgFailed: "failed",
+  },
+  {
+    goalPause: "暂停",
+    goalResume: "继续",
+    goalStop: "清除",
+    goalBudget: "预算",
+    agentTools: "{count} 次工具调用",
+    agentAnswer: "结果",
+    agentDetail: "详情",
+    agentNone: "此会话尚未运行子代理或后台任务。",
+    bgTasks: "后台任务与团队",
+    bgCheck: "查看任务",
+    bgOutput: "输出",
+    bgRunning: "运行中",
+    bgDone: "已完成",
+    bgFailed: "已失败",
+  },
+);
 
 interface Props {
   id: string;
@@ -16,12 +51,20 @@ interface Props {
   blocks: Block[];
   /** Changes are read again whenever the session comes to rest. */
   idle: boolean;
+  onCommand?: (command: string) => void;
 }
 
-export function PlanTab({ status, cwd, home }: Pick<Props, "status" | "cwd" | "home">) {
+export function PlanTab({ status, cwd, home, onCommand }: Pick<Props, "status" | "cwd" | "home" | "onCommand">) {
+  useLang();
   const todos = status.todos ?? [];
   const done = todos.filter((todo) => todo.status === "completed").length;
   const context = status.context;
+  const goal = status.goal;
+  const paused = goal?.status === "paused";
+  const budgetPct =
+    goal?.token_budget && goal.token_budget > 0
+      ? Math.min(100, Math.round((goal.tokens_used / goal.token_budget) * 100))
+      : null;
   return (
     <>
       <section>
@@ -46,13 +89,41 @@ export function PlanTab({ status, cwd, home }: Pick<Props, "status" | "cwd" | "h
           </ol>
         )}
       </section>
-      {status.goal && (
-        <section>
+      {goal && (
+        <section className="goal-panel">
           <h2>
             {t("inspector.goal")}
-            <span className="mono">{status.goal.status}</span>
+            <span className="mono">{goal.status}</span>
           </h2>
-          <p>{status.goal.objective}</p>
+          <p>{goal.objective}</p>
+          {budgetPct !== null && goal.token_budget && (
+            <div className="goal-budget">
+              <div className="goal-budget-head mono num">
+                <span>{m("goalBudget")}</span>
+                <span>
+                  {tokens(goal.tokens_used)} / {tokens(goal.token_budget)} ({budgetPct}%)
+                </span>
+              </div>
+              <div className="goal-bar" aria-hidden>
+                <span style={{ width: `${budgetPct}%` }} />
+              </div>
+            </div>
+          )}
+          {onCommand && (
+            <div className="goal-actions">
+              <button
+                className="btn btn-quiet"
+                onClick={() => onCommand(paused ? "/goal resume" : "/goal pause")}
+              >
+                {paused ? <Play size={12} strokeWidth={1.75} /> : <Pause size={12} strokeWidth={1.75} />}
+                {m(paused ? "goalResume" : "goalPause")}
+              </button>
+              <button className="btn btn-quiet" onClick={() => onCommand("/goal cancel")}>
+                <Square size={11} strokeWidth={1.75} />
+                {m("goalStop")}
+              </button>
+            </div>
+          )}
         </section>
       )}
       <section>
@@ -200,39 +271,173 @@ export function ChangesTab({ id, idle }: { id: string; idle: boolean }) {
   );
 }
 
-export function AgentsTab({ blocks }: { blocks: Block[] }) {
-  const rows = useMemo(() => {
-    const found: AgentRow[] = [];
+const BG_TOOL_NAMES = new Set([
+  "task_output",
+  "task_stop",
+  "agent_output",
+  "agent_stop",
+  "team_create",
+  "team_send",
+  "team_status",
+  "team_delete",
+  "send_message",
+]);
+
+function isBackgroundTaskTool(block: Block): block is ToolBlock {
+  if (block.kind !== "tool") return false;
+  if (BG_TOOL_NAMES.has(block.name)) return true;
+  if ((block.name === "run_shell" || block.name === "shell" || block.name === "bash") && block.inputs?.run_in_background) {
+    return true;
+  }
+  return false;
+}
+
+export function AgentsTab({ blocks, onCommand }: { blocks: Block[]; onCommand?: (command: string) => void }) {
+  useLang();
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const { rows, bgTasks } = useMemo(() => {
+    const found: { key: string; agent: AgentRow; blockResult: string | null }[] = [];
+    const seen = new Set<string>();
+    const tasks: ToolBlock[] = [];
     for (let index = blocks.length - 1; index >= 0; index -= 1) {
       const block = blocks[index];
-      if (block.kind === "agents") found.push(...block.agents);
+      if (block.kind === "agents") {
+        for (const agent of block.agents) {
+          const key = `${block.id}:${agent.agent_id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          found.push({ key, agent, blockResult: block.result });
+        }
+      } else if (isBackgroundTaskTool(block)) {
+        tasks.push(block);
+      }
     }
-    return found;
+    return { rows: found, bgTasks: tasks };
   }, [blocks]);
+
   return (
-    <section>
-      <h2>
-        {t("inspector.agents")}
-        {rows.length > 0 && <span className="mono num">{rows.length}</span>}
-      </h2>
-      {rows.length === 0 ? (
-        <p className="quiet">{t("inspector.noAgents")}</p>
-      ) : (
-        <ul className="agent-list">
-          {rows.map((agent, index) => (
-            <li key={`${agent.agent_id}:${index}`} style={{ "--agent": `var(--agent-${(index % 5) + 1})` } as never}>
-              <span className="agent-dot" data-status={agent.status} aria-hidden />
-              <span className="agent-name">{agent.label}</span>
-              <span className="mono agent-state">
-                {t(`agents.status.${agent.status}` as MessageKey)}
-                {agent.current_tool ? ` · ${agent.current_tool}` : ""}
-              </span>
-              {agent.detail && <span className="quiet agent-detail">{agent.detail}</span>}
-            </li>
-          ))}
-        </ul>
+    <>
+      <section>
+        <h2>
+          {t("inspector.agents")}
+          {rows.length > 0 && <span className="mono num">{rows.length}</span>}
+        </h2>
+        {rows.length === 0 && bgTasks.length === 0 ? (
+          <p className="quiet">{m("agentNone")}</p>
+        ) : rows.length === 0 ? (
+          <p className="quiet">{t("inspector.noAgents")}</p>
+        ) : (
+          <ul className="agent-list agent-tree">
+            {rows.map(({ key, agent, blockResult }, index) => {
+              const isOpen = expanded === key;
+              const body = agent.answer || blockResult || "";
+              const expandable = Boolean(body || agent.detail);
+              return (
+                <li
+                  key={key}
+                  className="agent-node"
+                  style={{ "--agent": `var(--agent-${(index % 5) + 1})` } as never}
+                >
+                  <button
+                    type="button"
+                    className="agent-row-btn"
+                    aria-expanded={expandable ? isOpen : undefined}
+                    onClick={() => expandable && setExpanded(isOpen ? null : key)}
+                  >
+                    <ChevronRight
+                      size={12}
+                      strokeWidth={2}
+                      className="agent-chev"
+                      data-open={isOpen || undefined}
+                      style={{ opacity: expandable ? 1 : 0.25 }}
+                    />
+                    <span className="agent-dot" data-status={agent.status} aria-hidden />
+                    <span className="agent-name">{agent.label}</span>
+                    <span className="mono agent-state">
+                      {t(`agents.status.${agent.status}` as MessageKey)}
+                      {agent.current_tool ? ` · ${agent.current_tool}` : ""}
+                      {agent.tool_uses > 0 ? ` · ${m("agentTools", { count: agent.tool_uses })}` : ""}
+                    </span>
+                  </button>
+                  {agent.detail && !isOpen && <p className="quiet agent-detail">{agent.detail}</p>}
+                  {isOpen && (
+                    <div className="agent-transcript">
+                      <div className="agent-transcript-meta mono">
+                        <span>{agent.agent_id}</span>
+                        {body && <CopyButton text={body} />}
+                      </div>
+                      {agent.detail && <p className="quiet">{agent.detail}</p>}
+                      {body && <pre className="agent-answer">{body}</pre>}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+      {(bgTasks.length > 0 || onCommand) && (
+        <section>
+          <h2>
+            <span>{m("bgTasks")}</span>
+            <span className="mono num">
+              {bgTasks.length > 0 && bgTasks.length}
+              {onCommand && (
+                <button className="btn btn-quiet agent-check-btn" onClick={() => onCommand("/tasks")}>
+                  {m("bgCheck")}
+                </button>
+              )}
+            </span>
+          </h2>
+          {bgTasks.length > 0 && (
+            <ul className="bg-task-list">
+              {bgTasks.map((task) => {
+                const open = expanded === task.id;
+                const subject =
+                  String(
+                    task.inputs?.command ??
+                      task.inputs?.task_id ??
+                      task.inputs?.agent_id ??
+                      task.inputs?.name ??
+                      task.inputs?.to ??
+                      task.name,
+                  );
+                return (
+                  <li key={task.id} className="bg-task-item">
+                    <button
+                      type="button"
+                      className="agent-row-btn"
+                      aria-expanded={open}
+                      onClick={() => setExpanded(open ? null : task.id)}
+                    >
+                      <TerminalIcon size={12} strokeWidth={1.75} aria-hidden />
+                      <span className="mono bg-task-name">{task.name}</span>
+                      <span className="bg-task-sub mono">{subject}</span>
+                      <span className="mono agent-state" data-status={task.status}>
+                        {task.status === "running"
+                          ? m("bgRunning")
+                          : task.status === "failed"
+                            ? m("bgFailed")
+                            : m("bgDone")}
+                      </span>
+                    </button>
+                    {open && task.output && (
+                      <div className="agent-transcript">
+                        <div className="agent-transcript-meta mono">
+                          <span>{m("bgOutput")}</span>
+                          <CopyButton text={task.output} />
+                        </div>
+                        <pre className="agent-answer">{task.output}</pre>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
       )}
-    </section>
+    </>
   );
 }
 

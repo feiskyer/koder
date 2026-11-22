@@ -188,6 +188,7 @@ __marimo__/
 .tmp-team-members
 .tmp-team-service
 .koder/
+/tasks
 /.mcp.json
 agent-output/
 
