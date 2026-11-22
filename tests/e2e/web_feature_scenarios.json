@@ -4,9 +4,58 @@
   "tui": {
     "excluded": {
       "features/next-startup-invalid-options": "Asserts the terminal's startup error for invalid launch flags. The web refuses the same options when the session is created (HTTP 400), covered by tests/web/test_server.py.",
-      "features/builtin-catalog-cleanup": "Its fixture asserts 58 registered commands; the registry on this branch point has 59 without any web change, so the same step fails in the terminal runner."
+      "features/next-ux-ctrl-c-ladder": "Asserts double Ctrl+C exiting the terminal process with 'Press Ctrl+C again to exit' and 'Pane is dead (status 0'. A browser tab does not exit the gateway on Ctrl+C.",
+      "features/next-fixed-bottom-subagent-progress": "Asserts tmux 12-row fixed-bottom ANSI glyph rendering ('● Agent 2 tasks\\n  ● ...') during live subagent updates; web delegates render as structured agent cards.",
+      "features/next-eight-subagent-progress": "Asserts tmux fixed-bottom ANSI glyph tree for 8 concurrent subagents; web delegates render as structured agent cards.",
+      "features/next-eight-subagent-progress-late-resize": "Asserts tmux fixed-bottom ANSI reflow on late terminal resize for 8 concurrent subagents.",
+      "features/slash-completion": "Expects a single Enter on partial '/sta' to both complete and execute '/status'; the web completion menu intentionally inserts the completion first and sends on the next Enter, covered by web/completion-menu.",
+      "features/terminal-resize-reflow": "Tests Rich table column reflow across tmux terminal widths (100x32 -> 72x24 -> 60x12) with an untruncated '/' table; responsive browser layout is covered by features/next-ux-resize-clean and web/phone-viewport."
     },
     "overrides": {
+      "features/next-retry-http429": {
+        "why": "Read tool results render as one plate header ('Read retry-sample.txt · 1 lines') without the terminal's '  └ 1 line' box-drawing line.",
+        "turns": {
+          "3": {
+            "expect_regex": [
+              "(?m)^Read retry-sample\\.txt · 1 lines\\b"
+            ],
+            "expect_order-": [
+              "  └ 1 line"
+            ]
+          }
+        }
+      },
+      "features/next-retry-http503": {
+        "why": "Read tool results render as one plate header ('Read retry-sample.txt · 1 lines') without the terminal's '  └ 1 line' box-drawing line.",
+        "turns": {
+          "3": {
+            "expect_regex": [
+              "(?m)^Read retry-sample\\.txt · 1 lines\\b"
+            ],
+            "expect_order-": [
+              "  └ 1 line"
+            ]
+          }
+        }
+      },
+      "slash_commands/clear": {
+        "why": "The browser shows 'Cleared · new session' as an arrival banner that clears after a few seconds rather than keeping it permanently in the transcript.",
+        "turns": {
+          "5": {
+            "expect_regex": [],
+            "expect_not+": [
+              "clear-source"
+            ]
+          },
+          "6": {
+            "expect_regex": [],
+            "expect_not+": [
+              "clear_history_seed",
+              "!printf"
+            ]
+          }
+        }
+      },
       "slash_commands/config": {
         "why": "The model appears in the header chip, not in a status line padded with a leading space.",
         "turns": {
@@ -487,7 +536,13 @@
           ]
         },
         {
-          "click": ".topbar button[aria-label='Delete']",
+          "click": ".topbar button[aria-label='Session actions']",
+          "expect_selector": [
+            ".menu-list button:has-text('Delete')"
+          ]
+        },
+        {
+          "click": ".menu-list button:has-text('Delete')",
           "timeout": 60,
           "expect_url": "^/$",
           "expect_page_not": [
@@ -796,7 +851,7 @@
       },
       "turns": [
         {
-          "goto": "/settings",
+          "goto": "/settings/console",
           "expect_page_all": [
             "Koder commands",
             "config show"
@@ -997,6 +1052,135 @@
           ],
           "expect_not": [
             "statusline:"
+          ]
+        }
+      ]
+    },
+    "settings-forms": {
+      "validation_level": "acceptance",
+      "purpose": "Navigate settings pages backed by config.yaml and settings.json, edit values through forms, and verify persistence.",
+      "acceptance_criteria": [
+        "settings sections cover general, models, permissions, sandbox, mcp-servers, skills, agents, hooks, memory, diagnostics and files",
+        "raw config editor displays config.yaml cleanly",
+        "diagnostics page loads installation facts and runs doctor"
+      ],
+      "acceptance_artifacts": [
+        "settings captures"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "turns": [
+        {
+          "goto": "/settings/general",
+          "expect_page_all": [
+            "General",
+            "Composer",
+            "Vim keys"
+          ]
+        },
+        {
+          "goto": "/settings/permissions",
+          "expect_page_all": [
+            "Permissions"
+          ]
+        },
+        {
+          "goto": "/settings/mcp-servers",
+          "expect_page_all": [
+            "MCP"
+          ]
+        },
+        {
+          "goto": "/settings/diagnostics",
+          "expect_page_all": [
+            "Diagnostics"
+          ]
+        },
+        {
+          "goto": "/settings/files",
+          "expect_page_all": [
+            "config.yaml"
+          ]
+        }
+      ]
+    },
+    "dock-workspace": {
+      "validation_level": "acceptance",
+      "purpose": "Open the side panel workspace tools: Files tree & preview, Git Review diff, integrated Terminal PTY, and split pane.",
+      "acceptance_criteria": [
+        "Files tab lists workspace files and previews file content",
+        "Review tab shows uncommitted git changes",
+        "Terminal tab mounts xterm.js against a live PTY",
+        "Split pane shows two dock panes side by side"
+      ],
+      "acceptance_artifacts": [
+        "dock captures"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "prelaunch_files": [
+        {
+          "path": "$REPO/hello.py",
+          "content": "def hello():\n    return 'world'\n"
+        }
+      ],
+      "turns": [
+        {
+          "click": ".side-head .tabs button:has-text('Files')",
+          "timeout": 20,
+          "expect_page_all": [
+            "hello.py"
+          ]
+        },
+        {
+          "click": ".side-head .tabs button:has-text('Review')",
+          "timeout": 20,
+          "expect_page_all": [
+            "hello.py"
+          ]
+        },
+        {
+          "click": ".side-head .tabs button:has-text('Terminal')",
+          "timeout": 20,
+          "expect_selector": [
+            ".side .xterm"
+          ]
+        },
+        {
+          "click": ".side-head button[aria-label='Split panel']",
+          "timeout": 15,
+          "expect_selector": [
+            ".side-split .side-pane-second"
+          ]
+        }
+      ]
+    },
+    "automations-page": {
+      "validation_level": "acceptance",
+      "purpose": "Open the Automations page, inspect templates, and open the schedule editor.",
+      "acceptance_criteria": [
+        "automations route renders the full automations page",
+        "templates or empty state and creation dialog are reachable"
+      ],
+      "acceptance_artifacts": [
+        "automations captures"
+      ],
+      "env": {
+        "KODER_API_KEY": "synthetic-web-key",
+        "OPENAI_API_KEY": ""
+      },
+      "turns": [
+        {
+          "goto": "/automations",
+          "expect_page_all": [
+            "Automations"
+          ],
+          "expect_page_not": [
+            "not part of this build"
           ]
         }
       ]

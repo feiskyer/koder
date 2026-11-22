@@ -1,0 +1,499 @@
+/* Shared layout helpers for system and workspace settings pages.
+ * Uses only tokens from tokens.css (Seal: paper, ink, cinnabar, gold). */
+
+.sys-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  gap: var(--space-3) var(--space-4);
+  padding: var(--space-3) 0 var(--space-4);
+  border-bottom: 1px solid var(--rule);
+}
+
+.sys-stat {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sys-stat-label {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+
+.sys-stat-value {
+  overflow: hidden;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-stat-sub {
+  overflow: hidden;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Usage bar chart ---------------------------------------------------------- */
+
+.sys-chart {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.sys-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
+
+.sys-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+
+.sys-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sys-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-1);
+}
+
+.sys-swatch[data-kind="ink"] {
+  background: var(--ink);
+}
+
+.sys-swatch[data-kind="gold"] {
+  background: var(--gold-fill);
+}
+
+.sys-chart-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  min-height: 20px;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-chart-readout strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.sys-chart-frame {
+  position: relative;
+  display: grid;
+  gap: 6px;
+}
+
+.sys-chart-scale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 152px;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule-strong);
+}
+
+.sys-bars[data-density="wide"] {
+  gap: 8px;
+}
+
+.sys-bars[data-density="dense"] {
+  gap: 1px;
+}
+
+.sys-bar-col {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: stretch;
+  min-width: 0;
+  height: 100%;
+  padding: 0 1px;
+  border-radius: var(--radius-1) var(--radius-1) 0 0;
+  transition: background var(--fast);
+}
+
+.sys-bars[data-density="dense"] .sys-bar-col {
+  padding: 0;
+}
+
+.sys-bar-col:hover,
+.sys-bar-col:focus-visible,
+.sys-bar-col[data-active="true"] {
+  background: var(--paper-2);
+}
+
+.sys-bar-stack {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  width: 100%;
+  max-width: 28px;
+  margin: 0 auto;
+  overflow: hidden;
+  border-radius: var(--radius-1) var(--radius-1) 0 0;
+}
+
+.sys-bar-seg {
+  width: 100%;
+  min-height: 0;
+}
+
+.sys-bar-seg[data-series="out"] {
+  background: var(--gold-fill);
+}
+
+.sys-bar-seg[data-series="in"] {
+  background: var(--ink);
+}
+
+.sys-bar-seg[data-series="cost"] {
+  background: var(--gold-fill);
+}
+
+.sys-bar-col[data-empty="true"] .sys-bar-stack {
+  height: 1px;
+  background: var(--rule);
+}
+
+.sys-chart-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tables ------------------------------------------------------------------- */
+
+.sys-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.sys-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-md);
+}
+
+.sys-table th,
+.sys-table td {
+  padding: 10px var(--space-2);
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  vertical-align: baseline;
+}
+
+.sys-table th:first-child,
+.sys-table td:first-child {
+  padding-left: 0;
+}
+
+.sys-table th:last-child,
+.sys-table td:last-child {
+  padding-right: 0;
+}
+
+.sys-table th {
+  border-bottom-color: var(--rule-strong);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sys-table .sys-num {
+  font-family: var(--font-mono);
+  font-size: var(--mono-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.sys-table .sys-model-cell {
+  max-width: 280px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--mono-md);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Key-value fact list ------------------------------------------------------ */
+
+.sys-facts {
+  display: grid;
+}
+
+.sys-fact {
+  display: grid;
+  grid-template-columns: minmax(120px, 200px) minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-1) var(--space-4);
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.sys-fact-key {
+  color: var(--ink-2);
+  font-size: var(--text-md);
+}
+
+.sys-fact-val {
+  min-width: 0;
+  color: var(--ink);
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.sys-fact-val.mono {
+  font-family: var(--font-mono);
+  font-size: var(--mono-md);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Embedded status / flow panels -------------------------------------------- */
+
+.sys-panel {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-2);
+  background: var(--paper-2);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.sys-panel[data-tone="live"] {
+  border-color: var(--gold-rule);
+  background: var(--gold-wash);
+}
+
+.sys-panel[data-tone="warn"] {
+  border-color: var(--cinnabar-rule);
+  background: var(--cinnabar-wash);
+}
+
+.sys-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.sys-panel-title {
+  color: var(--ink);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.sys-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.sys-device-code {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
+  padding: 6px 12px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-2);
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  letter-spacing: 0.12em;
+}
+
+.sys-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: 5px 6px 5px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-2);
+  background: var(--paper);
+}
+
+.sys-cmd-row code {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--mono-sm);
+  white-space: nowrap;
+}
+
+.sys-note-bar {
+  padding: var(--space-2) 0;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+/* Preformatted plates & editors -------------------------------------------- */
+
+.sys-pre {
+  max-height: 360px;
+  padding: var(--space-3);
+  overflow: auto;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-2);
+  background: var(--paper-2);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--mono-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sys-editor {
+  min-height: 320px;
+  height: 48vh;
+  font-family: var(--font-mono);
+  font-size: var(--mono-md);
+  line-height: 1.6;
+}
+
+.sys-editor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-dialog-footer-split {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.sys-dialog-footer-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.sys-stretch {
+  width: 100%;
+  justify-self: stretch;
+}
+
+.sys-btn-link {
+  text-decoration: none;
+}
+
+.sys-link-title {
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-weight: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-link-title:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--rule-strong);
+  text-underline-offset: 0.2em;
+}
+
+.sys-filter-bar {
+  padding: var(--space-3) 0 var(--space-1);
+}
+
+/* Narrow / mobile (390px) adjustments -------------------------------------- */
+
+@media (max-width: 560px) {
+  .sys-page .page-head,
+  .sys-page .group-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .sys-item {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .sys-item .item-actions {
+    flex-wrap: wrap;
+    padding-top: 6px;
+  }
+
+  .sys-fact {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .sys-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sys-dialog-footer-split {
+    flex-wrap: wrap;
+  }
+}

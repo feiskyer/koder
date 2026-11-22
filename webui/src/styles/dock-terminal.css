@@ -1,0 +1,202 @@
+/* Integrated POSIX terminal dock backed by xterm.js and /api/terminals.
+   Tokens from tokens.css only — paper, ink, hairlines, gold and cinnabar. */
+
+.dock-term {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--paper-2);
+}
+
+.dock-term-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 36px;
+  padding: 4px var(--space-2);
+  border-bottom: 1px solid var(--rule);
+  background: var(--paper-2);
+}
+
+.dock-term-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.dock-term-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: 170px;
+  height: 26px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-2);
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  transition: border-color var(--fast), background var(--fast), color var(--fast);
+}
+
+.dock-term-tab:hover {
+  background: var(--paper-3);
+  color: var(--ink);
+}
+
+.dock-term-tab[data-active="true"] {
+  border-color: var(--rule-strong);
+  background: var(--paper);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.dock-term-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+}
+
+.dock-term-tab-title {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--mono-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dock-term-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gold-fill);
+}
+
+.dock-term-dot[data-state="exited"] {
+  background: transparent;
+  border: 1.5px solid var(--ink-3);
+}
+
+.dock-term-dot[data-state="failed"] {
+  background: var(--cinnabar);
+}
+
+.dock-term-rename {
+  width: 100px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid var(--ink);
+  border-radius: var(--radius-1);
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--mono-sm);
+}
+
+.dock-term-close {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-1);
+  color: var(--ink-3);
+}
+
+.dock-term-close:hover {
+  background: var(--paper-3);
+  color: var(--ink);
+}
+
+.dock-term-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.dock-term-actions .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+
+.dock-term-actions .btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+}
+
+.dock-term-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 5px var(--space-3);
+  border-bottom: 1px solid var(--rule);
+  background: var(--paper);
+  color: var(--ink-2);
+  font-size: var(--text-xs);
+}
+
+.dock-term-banner[data-tone="warn"] {
+  border-bottom-color: var(--cinnabar-rule);
+  background: var(--cinnabar-wash);
+  color: var(--cinnabar-ink);
+}
+
+.dock-term-banner[data-tone="live"] {
+  border-bottom-color: var(--gold-rule);
+  background: var(--gold-wash);
+  color: var(--gold);
+}
+
+.dock-term-banner .btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+}
+
+.dock-term-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  padding: 6px 8px;
+  overflow: hidden;
+  background: var(--paper-2);
+}
+
+.dock-term-host {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.dock-term-host .xterm {
+  height: 100%;
+}
+
+.dock-term-host .xterm-viewport {
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-strong) transparent;
+}
+
+.dock-term-empty {
+  padding: var(--space-4);
+}
+
+.dock-term-empty .empty {
+  border-bottom: 0;
+  padding: var(--space-2) 0;
+}

@@ -1,10 +1,12 @@
 // The settings pages that are plain forms over `config.yaml` and the
 // interface preferences. Pages with their own data live in their own files.
 
+import { useState } from "react";
+import { http } from "../../core/http";
 import { setPrefs, usePrefs } from "../../core/prefs";
 import { setTheme, useTheme, type Theme } from "../../core/theme";
 import { defineMessages, setLang, useLang, type Lang } from "../../i18n";
-import { Page, Row, Section, Segmented, Toggle } from "../../ui/form";
+import { Badge, Button, Page, Row, Section, Segmented, Toggle, toast, useResource } from "../../ui/form";
 import { ConfigRows, unplacedKeys, useConfig } from "./config";
 
 const m = defineMessages(
@@ -66,6 +68,12 @@ const m = defineMessages(
     other: "Other keys",
     otherLead: "Keys in config.yaml that have no page of their own yet.",
     otherNone: "Every key has a page.",
+    testModel: "Test connection",
+    testing: "Testing…",
+    testOk: "Connected ({ms} ms).",
+    voiceStatus: "Dictation status",
+    voiceReady: "Ready",
+    voiceUnavailable: "Unavailable",
   },
   {
     general: "通用",
@@ -125,6 +133,12 @@ const m = defineMessages(
     other: "其他键",
     otherLead: "config.yaml 中尚无专门页面的键。",
     otherNone: "每个键都已有页面。",
+    testModel: "测试连接",
+    testing: "正在测试…",
+    testOk: "连接正常（{ms} ms）。",
+    voiceStatus: "听写状态",
+    voiceReady: "可用",
+    voiceUnavailable: "不可用",
   },
 );
 
@@ -202,8 +216,35 @@ export function General() {
 
 export function Models() {
   useLang();
+  const [testing, setTesting] = useState(false);
+  const testConnection = async () => {
+    setTesting(true);
+    try {
+      const result = await http.post<{ ok: boolean; latency_ms?: number; error?: string }>(
+        "/api/diagnostics/model-test",
+        {},
+      );
+      if (result.ok) {
+        toast(m("testOk", { ms: Math.round(result.latency_ms ?? 0) }));
+      } else {
+        toast(result.error || "Connection failed.", "error");
+      }
+    } catch (error) {
+      toast((error as Error).message, "error");
+    } finally {
+      setTesting(false);
+    }
+  };
   return (
-    <Page title={m("models")} lead={m("modelsLead")}>
+    <Page
+      title={m("models")}
+      lead={m("modelsLead")}
+      actions={
+        <Button onClick={() => void testConnection()} disabled={testing}>
+          {m(testing ? "testing" : "testModel")}
+        </Button>
+      }
+    >
       <Section title={m("main")}>
         <ConfigRows paths={MODEL_MAIN} />
       </Section>
@@ -223,10 +264,34 @@ export function Models() {
   );
 }
 
+interface VoiceStatus {
+  enabled: boolean;
+  provider: string | null;
+  model: string | null;
+  available: boolean;
+  reason: string | null;
+}
+
 export function Voice() {
   useLang();
+  const { data } = useConfig();
+  const statusKey = JSON.stringify(data.values.voice ?? {});
+  const voice = useResource(() => http.get<VoiceStatus>("/api/voice"), statusKey);
   return (
     <Page title={m("voice")} lead={m("voiceLead")}>
+      {voice.data && (
+        <Section>
+          <Row
+            label={m("voiceStatus")}
+            hint={voice.data.reason ?? undefined}
+            code={voice.data.provider && voice.data.model ? `${voice.data.provider} / ${voice.data.model}` : undefined}
+          >
+            <Badge tone={voice.data.available ? "live" : "off"}>
+              {m(voice.data.available ? "voiceReady" : "voiceUnavailable")}
+            </Badge>
+          </Row>
+        </Section>
+      )}
       <Section>
         <ConfigRows paths={VOICE} />
       </Section>

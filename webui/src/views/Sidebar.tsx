@@ -3,6 +3,7 @@ import {
   CalendarClock,
   ChevronRight,
   Ellipsis,
+  PanelLeftClose,
   Pin,
   Plus,
   Search,
@@ -31,7 +32,12 @@ const m = defineMessages(
     unpin: "Unpin",
     duplicate: "Duplicate",
     archive: "Archive",
+    unarchive: "Restore",
     archived: "Archived. Restore it from Settings › Archived sessions.",
+    restored: "Session restored.",
+    copyId: "Copy session id",
+    copied: "Copied.",
+    markRead: "Mark as read",
     unread: "New activity",
     held: "Open in a terminal",
     sort: "Order of sessions",
@@ -39,6 +45,12 @@ const m = defineMessages(
     sortCreated: "Newest first",
     sortTitle: "By name",
     byProject: "Group by project",
+    filter: "Filter",
+    filterActive: "Active sessions",
+    filterAttention: "Needs attention",
+    filterAll: "All (including archived)",
+    filterArchived: "Archived only",
+    collapseNav: "Collapse sidebar",
     searchAll: "Search in conversations",
     automations: "Automations",
     newHere: "New session in {project}",
@@ -50,7 +62,12 @@ const m = defineMessages(
     unpin: "取消置顶",
     duplicate: "创建副本",
     archive: "归档",
+    unarchive: "取消归档",
     archived: "已归档。可在“设置 › 已归档会话”中恢复。",
+    restored: "已恢复会话。",
+    copyId: "复制会话 id",
+    copied: "已复制。",
+    markRead: "标为已读",
     unread: "有新动态",
     held: "正在终端中打开",
     sort: "会话排序",
@@ -58,6 +75,12 @@ const m = defineMessages(
     sortCreated: "最新创建",
     sortTitle: "按名称",
     byProject: "按项目分组",
+    filter: "筛选会话",
+    filterActive: "隐藏已归档",
+    filterAttention: "待处理 / 未读",
+    filterAll: "全部对话（含归档）",
+    filterArchived: "仅显示已归档",
+    collapseNav: "收起侧边栏",
     searchAll: "在对话内容中搜索",
     automations: "自动化",
     newHere: "在 {project} 中新建会话",
@@ -68,6 +91,7 @@ const m = defineMessages(
 interface Props {
   current: string | null;
   home?: string;
+  onCollapse?: () => void;
   onNew: (project?: string) => void;
   onOpen: (id: string) => void;
   onSettings: () => void;
@@ -133,6 +157,7 @@ function storedFolds(): string[] {
 export function Sidebar({
   current,
   home,
+  onCollapse,
   onNew,
   onOpen,
   onSettings,
@@ -146,6 +171,7 @@ export function Sidebar({
   const library = useStore((s) => s.library);
   const loaded = useStore((s) => s.indexLoaded);
   const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<"active" | "attention" | "all" | "archived">("active");
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
   const [folded, setFolded] = useState<string[]>(storedFolds);
   const [searching, setSearching] = useState(false);
@@ -192,10 +218,32 @@ export function Sidebar({
       onOpen(copy.id);
     });
 
-  const { pinned, groups, empty } = useMemo(() => {
+  const unarchive = (item: SessionItem) =>
+    attempt(async () => {
+      await store.flag(item.id, { archived: false });
+      toast(m("restored"));
+    });
+
+  const { pinned, groups, empty, attentionCount } = useMemo(() => {
     const needle = query.trim().toLowerCase();
+    const attention = sessions.filter(
+      (item) =>
+        !library[item.id]?.archived &&
+        (item.state === "needs_input" || item.state === "running" || isUnread(item, library[item.id], current)),
+    ).length;
     const shown = sessions
-      .filter((item) => !library[item.id]?.archived)
+      .filter((item) => {
+        const isArchived = Boolean(library[item.id]?.archived);
+        if (filter === "active") return !isArchived;
+        if (filter === "archived") return isArchived;
+        if (filter === "attention") {
+          return (
+            !isArchived &&
+            (item.state === "needs_input" || item.state === "running" || isUnread(item, library[item.id], current))
+          );
+        }
+        return true;
+      })
       .filter(
         (item) =>
           !needle ||
@@ -211,8 +259,8 @@ export function Sidebar({
       const key = prefs.sessionGroups ? (item.cwd ?? "") : "*";
       byProject.set(key, [...(byProject.get(key) ?? []), item]);
     }
-    return { pinned: top, groups: [...byProject.entries()], empty: shown.length === 0 };
-  }, [sessions, library, query, prefs.sessionSort, prefs.sessionGroups]);
+    return { pinned: top, groups: [...byProject.entries()], empty: shown.length === 0, attentionCount: attention };
+  }, [sessions, library, query, filter, current, prefs.sessionSort, prefs.sessionGroups]);
 
   const row = (item: SessionItem) => {
     const label = stateLabel(item);
@@ -256,6 +304,13 @@ export function Sidebar({
                   onSelect: () => void store.flag(item.id, { pinned: !flags?.pinned }),
                 },
                 { label: m("duplicate"), onSelect: () => void duplicate(item.id) },
+                {
+                  label: m("copyId"),
+                  onSelect: () => void navigator.clipboard?.writeText(item.id).then(() => toast(m("copied"))),
+                },
+                ...(isUnread(item, flags, current)
+                  ? [{ label: m("markRead"), onSelect: () => void store.flag(item.id, { read: true }) }]
+                  : []),
               ],
             },
             {
@@ -263,7 +318,9 @@ export function Sidebar({
                 ...(item.live
                   ? [{ label: t("session.stop"), onSelect: () => void api.stop(item.id).then(() => store.refreshIndex()) }]
                   : []),
-                { label: m("archive"), onSelect: () => void archive(item) },
+                flags?.archived
+                  ? { label: m("unarchive"), onSelect: () => void unarchive(item) }
+                  : { label: m("archive"), onSelect: () => void archive(item) },
                 { label: t("session.delete"), danger: true, onSelect: () => void remove(item.id) },
               ],
             },
@@ -279,6 +336,16 @@ export function Sidebar({
     <nav className="sidebar" aria-label={t("app.name")}>
       <div className="brand">
         <Logo title={t("app.name")} />
+        {onCollapse && (
+          <button
+            className="icon-btn sidebar-collapse"
+            onClick={onCollapse}
+            aria-label={m("collapseNav")}
+            title={m("collapseNav")}
+          >
+            <PanelLeftClose size={15} strokeWidth={1.75} />
+          </button>
+        )}
       </div>
       <button className="btn btn-primary new-session" onClick={() => onNew()}>
         <Plus size={15} strokeWidth={1.75} />
@@ -315,6 +382,19 @@ export function Sidebar({
                 checked: prefs.sessionSort === sort,
                 onSelect: () => setPrefs({ sessionSort: sort }),
               })),
+            },
+            {
+              title: m("filter"),
+              items: [
+                { label: m("filterActive"), checked: filter === "active", onSelect: () => setFilter("active") },
+                {
+                  label: attentionCount ? `${m("filterAttention")} (${attentionCount})` : m("filterAttention"),
+                  checked: filter === "attention",
+                  onSelect: () => setFilter("attention"),
+                },
+                { label: m("filterAll"), checked: filter === "all", onSelect: () => setFilter("all") },
+                { label: m("filterArchived"), checked: filter === "archived", onSelect: () => setFilter("archived") },
+              ],
             },
             {
               items: [

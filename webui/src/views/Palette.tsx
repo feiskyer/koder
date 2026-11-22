@@ -1,9 +1,47 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { runCommand } from "../core/commands";
 import { baseName } from "../core/format";
+import { setPrefs, type Detail } from "../core/prefs";
 import { navigate, sessionPath } from "../core/router";
+import { chordFor, printChord, type CommandId } from "../core/shortcuts";
 import { store, useStore } from "../core/store";
 import { setTheme } from "../core/theme";
-import { setLang, t } from "../i18n";
+import { defineMessages, setLang, t } from "../i18n";
+import { SECTIONS, settingsPath } from "./settings";
+
+const m = defineMessages(
+  {
+    automations: "Automations",
+    searchSessions: "Search in conversations",
+    find: "Find in this session",
+    togglePanel: "Show or hide the side panel",
+    toggleSidebar: "Show or hide the session list",
+    focusComposer: "Go to the message box",
+    settingsGroup: "Settings",
+    detail: "Work shown",
+    compact: "Compact",
+    normal: "Normal",
+    thinking: "Thinking",
+    verbose: "Verbose",
+  },
+  {
+    automations: "自动化",
+    searchSessions: "在对话内容中搜索",
+    find: "在此会话中查找",
+    togglePanel: "显示或隐藏侧面板",
+    toggleSidebar: "显示或隐藏会话列表",
+    focusComposer: "跳到输入框",
+    settingsGroup: "设置",
+    detail: "显示的工作量",
+    compact: "精简",
+    normal: "常规",
+    thinking: "思考",
+    verbose: "详尽",
+  },
+);
+
+const DETAILS: Detail[] = ["compact", "normal", "thinking", "verbose"];
+const key = (id: CommandId) => printChord(chordFor(id));
 
 interface Entry {
   key: string;
@@ -30,10 +68,30 @@ export function Palette({ current, onClose, onShortcuts }: Props) {
   useEffect(() => dialog.current?.showModal(), []);
 
   const entries = useMemo(() => {
+    const actions = t("palette.actions");
+    // A command runs once the palette has closed and given the focus back.
+    const later = (id: CommandId) => () => window.setTimeout(() => runCommand(id), 0);
     const all: Entry[] = [
-      { key: "a:new", group: t("palette.actions"), label: t("nav.new"), hint: "", run: () => navigate("/") },
-      { key: "a:settings", group: t("palette.actions"), label: t("nav.settings"), hint: "⌘,", run: () => navigate("/settings") },
-      { key: "a:keys", group: t("palette.actions"), label: t("shortcuts.title"), hint: "?", run: onShortcuts },
+      { key: "a:new", group: actions, label: t("nav.new"), hint: key("newSession"), run: () => navigate("/") },
+      { key: "a:search", group: actions, label: m("searchSessions"), hint: key("searchSessions"), run: later("searchSessions") },
+      ...(current
+        ? [
+            { key: "a:find", group: actions, label: m("find"), hint: key("find"), run: later("find") },
+            { key: "a:panel", group: actions, label: m("togglePanel"), hint: key("togglePanel"), run: later("togglePanel") },
+            { key: "a:composer", group: actions, label: m("focusComposer"), hint: key("focusComposer"), run: later("focusComposer") },
+          ]
+        : []),
+      { key: "a:sidebar", group: actions, label: m("toggleSidebar"), hint: key("toggleSidebar"), run: later("toggleSidebar") },
+      { key: "a:automations", group: actions, label: m("automations"), hint: "", run: () => navigate("/automations") },
+      { key: "a:settings", group: actions, label: t("nav.settings"), hint: key("settings"), run: () => navigate("/settings") },
+      { key: "a:keys", group: actions, label: t("shortcuts.title"), hint: key("shortcuts"), run: onShortcuts },
+      ...DETAILS.map((detail) => ({
+        key: `a:detail:${detail}`,
+        group: actions,
+        label: `${m("detail")}: ${m(detail)}`,
+        hint: "",
+        run: () => setPrefs({ detail }),
+      })),
       ...(["system", "light", "dark"] as const).map((theme) => ({
         key: `a:theme:${theme}`,
         group: t("palette.actions"),
@@ -56,6 +114,15 @@ export function Palette({ current, onClose, onShortcuts }: Props) {
         });
       }
     }
+    for (const section of SECTIONS) {
+      all.push({
+        key: `g:${section.id}`,
+        group: m("settingsGroup"),
+        label: `${m("settingsGroup")}: ${section.label()}`,
+        hint: "",
+        run: () => navigate(settingsPath(section.id)),
+      });
+    }
     for (const item of sessions) {
       all.push({
         key: `s:${item.id}`,
@@ -66,7 +133,7 @@ export function Palette({ current, onClose, onShortcuts }: Props) {
       });
     }
     const needle = query.trim().toLowerCase();
-    if (!needle) return all.slice(0, 60);
+    if (!needle) return all.filter((entry) => !entry.key.startsWith("g:")).slice(0, 80);
     // A name that starts with the query comes before one that contains it,
     // and both before a match in the description only.
     const rank = (entry: Entry) => {

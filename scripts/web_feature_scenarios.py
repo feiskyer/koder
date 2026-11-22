@@ -67,6 +67,7 @@ PORTABLE_TURN_KEYS = {
     "expect_tail_window",
     "expect_session_dead",
     "join_wrapped_rows",
+    "resize",
     # Web-only steps (used by scenarios in the web manifest).
     "click",
     "reload",
@@ -93,6 +94,7 @@ PORTABLE_SCENARIO_KEYS = {
     "fake_openai",
     "cli_args",
     "prelaunch_files",
+    "remain_on_exit",
     "viewport",
     "locale",
 }
@@ -104,6 +106,7 @@ KEY_NAMES = {
     "Tab": "Tab",
     "Up": "ArrowUp",
     "Down": "ArrowDown",
+    "C-u": "C-u",
 }
 # Fixtures that verify terminal process ownership or need a second terminal.
 SPECIAL_FIXTURES = (
@@ -148,15 +151,20 @@ CAPTURE_JS = """
     copy.remove();
     return result;
   };
+  // Blocks are grouped into turns; the transcript is read block by block.
   const blocks = [...document.querySelectorAll(".transcript .column > *")]
+    .flatMap((node) => (node.classList.contains("turn") ? [...node.children] : [node]))
     .filter((block) => !block.classList.contains("activity"));
-  const dock = [...document.querySelectorAll(".dock .request, .dock .queue, .dock .toast, .dock .inline-error")]
+  const dock = [...document.querySelectorAll(".dock .request, .dock .queue, .dock .toast, .dock .inline-error, .composer .completions")]
     .map(text);
   // The title is the model's summary of the conversation, not product output.
   const chrome = [
-    ".topbar .chip", ".topbar .crumb", ".composer .hint", ".statusbar", ".inspector", ".transcript .activity",
+    ".composer .chip", ".composer .ring", ".topbar .crumb", ".composer .hint", ".statusbar", ".inspector",
+    ".transcript .activity",
   ]
     .flatMap((selector) => [...document.querySelectorAll(selector)].map(text));
+  const modeChip = document.querySelector(".composer .chip[data-mode]");
+  if (modeChip && modeChip.dataset.mode) chrome.push(`${modeChip.dataset.mode} mode`);
   const main = document.querySelector(".main.session");
   return {
     blocks: blocks.map(text),
@@ -449,7 +457,11 @@ class Assertions:
         elif not holds(semantic):
             # Earlier output may be part of what the turn states, as it was on
             # the terminal's screen, but only once this submission has run.
-            settled = any(users[since:]) and capture["mode"] in {"idle", "awaiting_input", "closed"}
+            settled = (any(users[since:]) or len(blocks) <= since) and capture["mode"] in {
+                "idle",
+                "awaiting_input",
+                "closed",
+            }
             if not (settled and holds(history)):
                 return False
         body = "\n".join([*answered, *capture["dock"]])
@@ -573,6 +585,16 @@ class Scenario:
         page = self.page
         if "fixture_files" in turn:
             tui._write_fixture_files(turn["fixture_files"], repo=self.repo)
+        if isinstance(turn.get("resize"), dict):
+            cols = int(turn["resize"].get("width", 120))
+            rows = int(turn["resize"].get("height", 36))
+            width = max(480, min(1920, cols * 10))
+            height = max(480, min(1200, rows * 22))
+            if width <= 1100:
+                close_panel = page.locator(".side-head button[aria-label='Close the panel']")
+                if await close_panel.count():
+                    await close_panel.first.click()
+            await page.set_viewport_size({"width": width, "height": height})
         if "open_session" in turn:
             await self.open_session(turn["open_session"])
         if "goto" in turn:
@@ -613,6 +635,9 @@ class Scenario:
             waiting = await request.count() > 0
             if key == "C-c":
                 await page.locator(".composer .btn-stop").click()
+            elif key == "C-u":
+                field = request.locator("input") if waiting else page.locator(".composer textarea")
+                await field.fill("")
             elif key in KEY_NAMES or key in ANSWER_KEYS:
                 name = KEY_NAMES.get(key, key)
                 if waiting and await request.locator("input").count() and key == "Enter":
