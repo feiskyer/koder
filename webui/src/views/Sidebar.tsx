@@ -33,6 +33,7 @@ const m = defineMessages(
     archive: "Archive",
     archived: "Archived. Restore it from Settings › Archived sessions.",
     unread: "New activity",
+    held: "Open in a terminal",
     sort: "Order of sessions",
     sortRecent: "Last active",
     sortCreated: "Newest first",
@@ -51,6 +52,7 @@ const m = defineMessages(
     archive: "归档",
     archived: "已归档。可在“设置 › 已归档会话”中恢复。",
     unread: "有新动态",
+    held: "正在终端中打开",
     sort: "会话排序",
     sortRecent: "最近活动",
     sortCreated: "最新创建",
@@ -84,8 +86,9 @@ const searchModule = import.meta.glob<Record<string, ComponentType<SearchProps>>
 const loadSearch = searchModule["./library/SearchDialog.tsx"];
 const SearchDialog = loadSearch ? lazy(() => loadSearch().then((module) => ({ default: module.SearchDialog }))) : null;
 
-function StateMark({ state, unread }: { state: SessionItem["state"]; unread: boolean }) {
+function StateMark({ state, unread, held }: { state: SessionItem["state"]; unread: boolean; held: boolean }) {
   if (state === "needs_input") return <Seal size={12} variant="empty" title={t("state.needs_input")} />;
+  if (held) return <span className="mark mark-held" title={m("held")} />;
   if (unread && (state === "stored" || state === "idle" || state === "stopped")) {
     return <span className="mark mark-unread" title={m("unread")} />;
   }
@@ -236,7 +239,7 @@ export function Sidebar({
           data-state={item.state}
           onClick={() => onOpen(item.id)}
         >
-          <StateMark state={item.state} unread={isUnread(item, flags, current)} />
+          <StateMark state={item.state} unread={isUnread(item, flags, current)} held={Boolean(item.held) && !item.live} />
           <span className="session-title">{item.title || t("session.untitled")}</span>
           <time className="mono num">{relativeTime(stamp(item), lang)}</time>
           {label && <span className="session-activity mono">{label}</span>}

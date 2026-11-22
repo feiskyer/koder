@@ -50,6 +50,10 @@ from koder_agent.harness.prompt_context import (
     task_view,
 )
 from koder_agent.harness.session_env import load_session_env
+from koder_agent.harness.session_presence import SessionInUseError
+from koder_agent.harness.session_presence import claim as claim_session
+from koder_agent.harness.session_presence import describe as describe_session_holder
+from koder_agent.harness.session_presence import release as release_session
 from koder_agent.harness.tools.shell_executor import execute_shell_command
 from koder_agent.litellm_cost_map import get_litellm_cost_map_debug_lines
 from koder_agent.utils.async_tasks import run_sync_owned
@@ -878,7 +882,51 @@ async def _prepare_session_switch_target(
     )
 
 
+def _presence_kind(frontend: Any) -> str:
+    """How this process drives its session, for whoever finds it taken."""
+    if frontend is not None:
+        return "web"
+    try:
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    except Exception:
+        interactive = False
+    return "terminal" if interactive else "headless"
+
+
 async def _switch_active_session(
+    scheduler_state: _SchedulerState,
+    args: Any,
+    session_id: str,
+    *,
+    interactive_prompt: Any = None,
+    clear_viewport: bool = False,
+) -> Any:
+    """Switch sessions, taking the target for this process and giving up the old one."""
+    from koder_agent.ui.frontend import current_frontend
+
+    previous = scheduler_state.session_id
+    if session_id != previous:
+        session_holder = claim_session(session_id, _presence_kind(current_frontend()))
+        if session_holder is not None:
+            raise SessionInUseError(session_id, session_holder)
+    try:
+        scheduler = await _switch_claimed_session(
+            scheduler_state,
+            args,
+            session_id,
+            interactive_prompt=interactive_prompt,
+            clear_viewport=clear_viewport,
+        )
+    except BaseException:
+        if session_id != previous:
+            release_session(session_id)
+        raise
+    if session_id != previous:
+        release_session(previous)
+    return scheduler
+
+
+async def _switch_claimed_session(
     scheduler_state: _SchedulerState,
     args: Any,
     session_id: str,
@@ -2243,6 +2291,11 @@ async def run_harness_session_flow(
         load_project_context=not bare_mode,
         settings_origin=settings_origin if settings_origin != target_cwd else None,
     )
+    # One process drives a session at a time; a second one is told who has it.
+    session_holder = claim_session(args.session, _presence_kind(frontend))
+    if session_holder is not None:
+        print(describe_session_holder(args.session, session_holder), file=sys.stderr)
+        return 1
     scheduler_state = _SchedulerState.create(scheduler_builder, args.session)
     scheduler = scheduler_state.scheduler
     cleanup_owner = _SessionCleanupOwner(

@@ -171,11 +171,27 @@ async def _options_for(request: web.Request, session_id: str) -> SessionOptions:
     return SessionOptions(cwd=cwd)
 
 
+def _held(holder: Any) -> dict[str, Any]:
+    return {"kind": holder.kind, "pid": holder.pid}
+
+
 async def _ensure(request: web.Request) -> LiveSession:
     session_id = request.match_info["id"]
     supervisor = request.app[SUPERVISOR]
     session = supervisor.live(session_id)
     if session is None:
+        from koder_agent.harness import session_presence
+
+        # A session a terminal is driving is read here, not written. A worker
+        # of this gateway that was just stopped gets a moment to let go.
+        holder = await asyncio.to_thread(session_presence.holder, session_id)
+        for _ in range(20):
+            if holder is None or holder.kind != "web":
+                break
+            await asyncio.sleep(0.1)
+            holder = await asyncio.to_thread(session_presence.holder, session_id)
+        if holder is not None:
+            raise ApiError(409, session_presence.describe(session_id, holder))
         session = await supervisor.ensure(session_id, await _options_for(request, session_id))
     return session
 
@@ -210,6 +226,11 @@ async def list_sessions(request: web.Request) -> web.Response:
         item.update(live=summary["live"], state=summary["state"], activity=summary["activity"])
         item["cwd"] = item.get("cwd") or summary["cwd"]
         item["title"] = summary["title"] or item.get("title")
+    from koder_agent.harness import session_presence
+
+    idle = [session_id for session_id in sessions if session_id not in supervisor.sessions]
+    for session_id, holder in (await asyncio.to_thread(session_presence.holders, idle)).items():
+        sessions[session_id]["held"] = _held(holder)
     return json_response({"sessions": list(sessions.values())})
 
 
@@ -266,12 +287,16 @@ async def _snapshot(request: web.Request, session_id: str) -> dict[str, Any]:
     if draft is None and stored is None:
         raise ApiError(404, "No such session.")
     blocks, omitted = ([], 0) if draft is not None else await store.stored_history(session_id)
+    from koder_agent.harness import session_presence
+
+    holder = await asyncio.to_thread(session_presence.holder, session_id)
     return {
         "session": session_id,
         "live": False,
         "state": "draft" if draft is not None else "stored",
         "seq": 0,
         "cwd": draft.cwd if draft is not None else stored.get("cwd"),
+        "held": _held(holder) if holder is not None else None,
         "snapshot": {
             "blocks": blocks,
             "omitted": omitted,
