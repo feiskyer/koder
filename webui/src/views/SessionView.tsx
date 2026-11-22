@@ -1,5 +1,6 @@
 import { ArrowDown } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api } from "../core/api";
 import { useCommand } from "../core/commands";
 import { cost, tokens } from "../core/format";
 import { usePrefs } from "../core/prefs";
@@ -334,6 +335,7 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
           )}
           <Composer
             session={id}
+            cwd={view.cwd}
             running={running}
             queue={snapshot.queue}
             suggestion={snapshot.suggestion}
@@ -365,6 +367,7 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
           onMaximize={setMaximized}
           onClose={() => setPanel(false)}
           onInsert={insert}
+          onCommand={(command) => void api.submit(id, command).catch((error) => toast(errorText(error), "error"))}
         />
       )}
     </main>

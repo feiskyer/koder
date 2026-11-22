@@ -120,6 +120,7 @@ export function App() {
       <Sidebar
         current={current}
         home={boot?.home}
+        onCollapse={() => setNavHidden(true)}
         onNew={(folder) => {
           setNavOpen(false);
           if (folder) setProject(folder);
@@ -175,6 +176,7 @@ export function App() {
           home={boot?.home}
           onNav={() => setNavOpen(true)}
           onPickProject={() => setDialog("new")}
+          onProject={setProject}
           onStart={start}
         />
       )}

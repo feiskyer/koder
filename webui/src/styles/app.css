@@ -1767,8 +1767,9 @@ li[data-status="in_progress"] .todo-mark {
 
 .composer-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 6px 8px 8px;
 }
 
