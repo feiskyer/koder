@@ -6,6 +6,7 @@ import { store, useStore } from "../core/store";
 import type { SessionItem } from "../core/types";
 import { setLang, t, useLang } from "../i18n";
 import { TailPath } from "../ui/Inline";
+import { Logo } from "../ui/Logo";
 import { Menu } from "../ui/Menu";
 import { Seal } from "../ui/Seal";
 
@@ -71,8 +72,7 @@ export function Sidebar({ current, home, onNew, onOpen, onSettings, settingsOpen
   return (
     <nav className="sidebar" aria-label={t("app.name")}>
       <div className="brand">
-        <Seal size={20} />
-        <span>{t("app.name")}</span>
+        <Logo title={t("app.name")} />
       </div>
       <button className="btn btn-primary new-session" onClick={onNew}>
         <Plus size={15} strokeWidth={1.75} />

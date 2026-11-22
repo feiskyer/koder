@@ -19,7 +19,8 @@
   font-size: var(--text-md);
 }
 
-.seal {
+.seal,
+.logo {
   display: block;
   flex: none;
 }
@@ -251,11 +252,7 @@ button.chip[aria-expanded="true"] {
 .brand {
   display: flex;
   align-items: center;
-  gap: 9px;
   padding: 2px 6px 4px;
-  font-size: var(--text-lg);
-  font-weight: 650;
-  letter-spacing: -0.01em;
 }
 
 .new-session {

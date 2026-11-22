@@ -44,7 +44,7 @@ The browser client is not a separate product or a hosted service. Each live sess
 
 ## Brand Commitments
 
-- Name: Koder. No logo, wordmark, or brand palette exists yet.
+- Name: Koder. The mark is a cinnabar seal with a K cut out of it; the logotype is the mark followed by `oder` in Commit Mono Bold. The files are in `docs/assets/`; the construction and the palette are in `DESIGN.md`.
 - The owner's bar, in their words: the interface must avoid looking AI-generated ("避免AI味") and should be the most beautiful and elegant agent web client, one people like on sight.
 
 ## Evidence on Hand
