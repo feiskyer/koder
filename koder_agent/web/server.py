@@ -44,7 +44,7 @@ MAX_BODY = 48 * 1024 * 1024
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
 _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-_CLIENT_ROUTE = re.compile(r"/(s/[^/\\]+|settings(/[a-z-]+)?|automations)?")
+_CLIENT_ROUTE = re.compile(r"/(s/[^/\\]+|settings(/[a-z-]+)?|automations|inbox)?")
 # A missing file of these types is a 404; any other unknown path is a client route.
 _FILE_SUFFIXES = {
     ".js",
@@ -258,6 +258,17 @@ async def create_session(request: web.Request) -> web.Response:
 
         # The same choice `KODER_PERMISSION_MODE` makes when a terminal session starts.
         options.env["KODER_PERMISSION_MODE"] = PermissionMode(str(mode)).value
+    model = body.get("model")
+    if model is not None and str(model).strip():
+        options.env["KODER_MODEL"] = str(model).strip()
+    effort = body.get("reasoning_effort")
+    if effort is not None and str(effort).strip():
+        chosen_effort = str(effort).strip().lower()
+        allowed_efforts = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "auto"}
+        if chosen_effort not in allowed_efforts:
+            raise ValueError(f"Unknown reasoning effort: {effort}")
+        if chosen_effort != "auto":
+            options.env["KODER_REASONING_EFFORT"] = chosen_effort
     # A chosen id names the session as `koder --session <id>` does; an existing
     # one is opened with these options instead of being replaced.
     session_id = str(body.get("id") or "") or default_session_local_ms()
@@ -316,6 +327,35 @@ async def _snapshot(request: web.Request, session_id: str) -> dict[str, Any]:
 
 async def get_session(request: web.Request) -> web.Response:
     return json_response(await _snapshot(request, request.match_info["id"]))
+
+
+async def session_history(request: web.Request) -> web.Response:
+    """Return a page of older conversation blocks before index ``before``."""
+    session_id = request.match_info["id"]
+    supervisor = request.app[SUPERVISOR]
+    exists = (
+        session_id in supervisor.sessions
+        or session_id in supervisor.drafts
+        or await store.session_summary(session_id) is not None
+    )
+    if not exists:
+        raise ApiError(404, "No such session.")
+    before: int | None = None
+    raw_before = request.query.get("before")
+    if raw_before is not None and raw_before != "":
+        try:
+            before = max(0, int(raw_before))
+        except ValueError as error:
+            raise ApiError(400, "`before` must be a non-negative integer.") from error
+    limit = 120
+    raw_limit = request.query.get("limit")
+    if raw_limit is not None and raw_limit != "":
+        try:
+            limit = max(1, min(400, int(raw_limit)))
+        except ValueError as error:
+            raise ApiError(400, "`limit` must be an integer.") from error
+    blocks, omitted, total = await store.stored_history_page(session_id, before=before, limit=limit)
+    return json_response({"blocks": blocks, "omitted": omitted, "total": total})
 
 
 async def patch_session(request: web.Request) -> web.Response:
@@ -403,6 +443,60 @@ def _save_files(session_id: str, files: list[Any]) -> list[str]:
     return paths
 
 
+_SESSION_MENTION = re.compile(r"(?:^|(?<=\s))@session:([A-Za-z0-9._-]+)")
+_MAX_SESSION_MENTIONS = 3
+_MAX_SESSION_MENTION_CHARS = 12 * 1024
+
+
+async def _expand_session_mentions(current_session: str, text: str) -> str:
+    """Inline concise excerpts for any ``@session:<id>`` references in ``text``."""
+    seen: list[str] = []
+    for match in _SESSION_MENTION.finditer(text):
+        ref_id = match.group(1)
+        if ref_id == current_session or ref_id in seen:
+            continue
+        seen.append(ref_id)
+        if len(seen) >= _MAX_SESSION_MENTIONS:
+            break
+    if not seen:
+        return text
+
+    sections: list[str] = []
+    for ref_id in seen:
+        summary = await store.session_summary(ref_id)
+        if summary is None:
+            continue
+        blocks, _ = await store.stored_history(ref_id)
+        lines: list[str] = []
+        used = 0
+        for block in reversed(blocks):
+            kind = block.get("kind")
+            if kind not in {"user", "assistant"}:
+                continue
+            body = str(block.get("text") or "").strip()
+            if not body:
+                continue
+            role = "User" if kind == "user" else "Assistant"
+            entry = f"[{role}]\n{body}"
+            if used + len(entry) > _MAX_SESSION_MENTION_CHARS:
+                remaining = _MAX_SESSION_MENTION_CHARS - used
+                if remaining > 120:
+                    lines.append(entry[:remaining] + "…")
+                break
+            lines.append(entry)
+            used += len(entry) + 2
+        lines.reverse()
+        if not lines:
+            continue
+        title = str(summary.get("title") or "").replace('"', "'")
+        attr = f' title="{title}"' if title else ""
+        sections.append(f'<session id="{ref_id}"{attr}>\n' + "\n\n".join(lines) + "\n</session>")
+
+    if not sections:
+        return text
+    return "\n\n".join(sections) + f"\n\nUser request: {text}"
+
+
 async def submit(request: web.Request) -> web.Response:
     body = await read_json(request)
     text = str(body.get("text") or "")
@@ -416,6 +510,7 @@ async def submit(request: web.Request) -> web.Response:
         raise ApiError(400, str(error)) from error
     if files:
         text += "\n\nAttached files:\n" + "\n".join(f"- {path}" for path in files)
+    text = await _expand_session_mentions(session.session_id, text)
     session.send({"type": "submit", "text": text, "images": images})
     return json_response({"ok": True})
 
@@ -888,6 +983,7 @@ def create_app(
     routes.add_get("/api/sessions", list_sessions)
     routes.add_post("/api/sessions", create_session)
     routes.add_get("/api/sessions/{id}", get_session)
+    routes.add_get("/api/sessions/{id}/history", session_history)
     routes.add_patch("/api/sessions/{id}", patch_session)
     routes.add_delete("/api/sessions/{id}", delete_session)
     routes.add_get("/api/sessions/{id}/changes", session_changes)

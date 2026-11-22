@@ -1,0 +1,855 @@
+// Enhanced Agents side-panel: live streaming subagent transcripts with inline
+// follow-up, live background tasks with streaming output & interactive stop,
+// and the shared Team Task Board (aligned with DSH ui-agent-team).
+
+import {
+  ChevronRight,
+  RefreshCw,
+  Send,
+  Square,
+  Terminal as TerminalIcon,
+  Users,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { errorText, http } from "../../core/http";
+import { target } from "../../core/tools";
+import type { AgentRow, Block, ToolBlock } from "../../core/types";
+import { defineMessages, t, useLang, type MessageKey } from "../../i18n";
+import { Markdown } from "../../ui/Markdown";
+import { Segmented, toast } from "../../ui/form";
+import { BlockView, CopyButton } from "../blocks";
+
+const m = defineMessages(
+  {
+    tabAgents: "Subagents",
+    tabTasks: "Tasks",
+    tabTeam: "Team",
+    tabLabel: "Agents workspace view",
+    refresh: "Refresh",
+    agentTools: "{count} tools",
+    agentNone: "No sub-agents in this session yet.",
+    loadingTranscript: "Loading transcript…",
+    noTranscript: "No transcript entries recorded yet.",
+    followupPlaceholder: "Ask this subagent a follow-up…",
+    followupSend: "Send follow-up",
+    followupSentAgent: "Sent follow-up directly to {name}.",
+    followupSentParent: "Routed follow-up for {name} to this session.",
+    tasksNone: "No background tasks running or recorded.",
+    tasksCheck: "Check /tasks",
+    stop: "Stop",
+    stopping: "Stopping…",
+    stopped: "Stopped task {id}.",
+    liveStream: "Live output",
+    noOutput: "No output yet.",
+    exitCode: "exit {code}",
+    teamNone: "No active agent teams found. Teams appear here when created in a session.",
+    members: "Members",
+    tasksBoard: "Shared task board",
+    noTeamTasks: "No shared tasks on this team board yet.",
+    laneInProgress: "In progress",
+    lanePending: "Pending",
+    laneCompleted: "Completed",
+    laneOther: "Failed / Cancelled",
+    blockedBy: "Blocked by",
+    owner: "Owner",
+    inspectMember: "Inspect {name}'s transcript",
+    closeTranscript: "Close",
+    memberTranscript: "{name} · Transcript",
+  },
+  {
+    tabAgents: "子代理",
+    tabTasks: "后台任务",
+    tabTeam: "团队",
+    tabLabel: "代理工作区视图",
+    refresh: "刷新",
+    agentTools: "{count} 次工具调用",
+    agentNone: "此会话尚未运行子代理。",
+    loadingTranscript: "加载子转录中…",
+    noTranscript: "暂无可展示的转录记录。",
+    followupPlaceholder: "向此子代理继续追问…",
+    followupSend: "发送追问",
+    followupSentAgent: "已直接向 {name} 发送追问。",
+    followupSentParent: "已通过当前会话向 {name} 转交追问。",
+    tasksNone: "暂无运行中或历史后台任务。",
+    tasksCheck: "查看 /tasks",
+    stop: "停止",
+    stopping: "停止中…",
+    stopped: "已停止任务 {id}。",
+    liveStream: "实时输出",
+    noOutput: "暂无输出。",
+    exitCode: "退出码 {code}",
+    teamNone: "当前没有活跃的代理团队。会话创建团队后会在此展示成员与共享任务板。",
+    members: "团队成员",
+    tasksBoard: "共享任务板",
+    noTeamTasks: "此团队任务板暂无任务。",
+    laneInProgress: "进行中",
+    lanePending: "待开始",
+    laneCompleted: "已完成",
+    laneOther: "失败 / 已取消",
+    blockedBy: "阻塞于",
+    owner: "负责人",
+    inspectMember: "查看 {name} 的转录",
+    closeTranscript: "关闭",
+    memberTranscript: "{name} · 转录",
+  },
+);
+
+type SubTab = "subagents" | "tasks" | "team";
+
+interface SubagentRecord {
+  id: string;
+  profile: string;
+  session_id: string;
+  description?: string | null;
+  state: string;
+  summary?: string | null;
+  updated_at?: string | null;
+  messages?: number;
+  output_tail?: string;
+}
+
+interface SubagentDetail {
+  agent_id: string;
+  session_id: string;
+  record: SubagentRecord | null;
+  blocks: Block[];
+  omitted: number;
+  output_tail: string;
+}
+
+interface BgTask {
+  id: string;
+  kind: "shell" | "agent";
+  title: string;
+  profile?: string;
+  session_id?: string;
+  status: string;
+  exit_code: number | null;
+  started_at?: string | number | null;
+  updated_at?: string | null;
+  output: string;
+  summary?: string | null;
+  can_stop: boolean;
+}
+
+interface TeamMember {
+  agent_id: string;
+  name: string;
+  agent_type?: string | null;
+  model?: string | null;
+  color?: string | null;
+  session_id?: string | null;
+  is_active: boolean;
+  joined_at?: string | null;
+}
+
+interface TeamTask {
+  id: string;
+  subject: string;
+  description: string;
+  status: string;
+  owner?: string | null;
+  blocks: string[];
+  blocked_by: string[];
+  active_form?: string | null;
+  updated_at?: string | null;
+}
+
+interface TeamBoard {
+  id: string;
+  name: string;
+  description?: string | null;
+  lead_agent_id?: string | null;
+  lead_session_id?: string | null;
+  is_current_session: boolean;
+  members: TeamMember[];
+  tasks: TeamTask[];
+}
+
+interface MergedAgent {
+  key: string;
+  agentId: string;
+  sessionId?: string;
+  label: string;
+  status: string;
+  currentTool?: string | null;
+  toolUses: number;
+  detail?: string | null;
+  answer?: string | null;
+}
+
+const BG_TOOL_NAMES = new Set([
+  "task_output",
+  "task_stop",
+  "agent_output",
+  "agent_stop",
+  "team_create",
+  "team_send",
+  "team_status",
+  "team_delete",
+  "send_message",
+]);
+
+function isBackgroundTaskTool(block: Block): block is ToolBlock {
+  if (block.kind !== "tool") return false;
+  if (BG_TOOL_NAMES.has(block.name)) return true;
+  if (
+    (block.name === "run_shell" || block.name === "shell" || block.name === "bash") &&
+    block.inputs?.run_in_background
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const KNOWN_STATUSES = new Set([
+  "completed",
+  "running",
+  "failed",
+  "cancelled",
+  "interrupted",
+  "awaiting_approval",
+  "pending",
+]);
+
+function statusText(status: string): string {
+  const normalized = status === "in_progress" ? "running" : status;
+  return KNOWN_STATUSES.has(normalized) ? t(`agents.status.${normalized}` as MessageKey) : status;
+}
+
+function normalizeDotStatus(status: string): string {
+  if (status === "in_progress") return "running";
+  if (status === "terminated") return "cancelled";
+  return status;
+}
+
+function SubagentDrawer({
+  sessionId,
+  agentId,
+  label,
+  status,
+  fallbackBody,
+  cwd,
+  onClose,
+}: {
+  sessionId: string;
+  agentId: string;
+  label: string;
+  status: string;
+  fallbackBody?: string | null;
+  cwd: string | null;
+  onClose?: () => void;
+}) {
+  useLang();
+  const [detail, setDetail] = useState<SubagentDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [prompt, setPrompt] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const fetchDetail = useCallback(async () => {
+    try {
+      const res = await http.get<SubagentDetail>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(agentId)}`,
+      );
+      setDetail(res);
+    } catch {
+      /* keep fallback body visible */
+    } finally {
+      setLoading(false);
+    }
+  }, [sessionId, agentId]);
+
+  const active = ["running", "in_progress", "pending"].includes(status);
+
+  useEffect(() => {
+    setLoading(true);
+    void fetchDetail();
+    if (!active) return;
+    const timer = window.setInterval(() => void fetchDetail(), 2000);
+    return () => window.clearInterval(timer);
+  }, [fetchDetail, active]);
+
+  const sendFollowup = async () => {
+    const clean = prompt.trim();
+    if (!clean || sending) return;
+    setSending(true);
+    try {
+      const res = await http.post<{ ok: boolean; routed?: string }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(agentId)}/followup`,
+        { prompt: clean, label },
+      );
+      setPrompt("");
+      toast(
+        m(res.routed === "agent" ? "followupSentAgent" : "followupSentParent", { name: label }),
+      );
+      void fetchDetail();
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const childBlocks = detail?.blocks ?? [];
+  const rawTail = detail?.output_tail || fallbackBody || "";
+
+  return (
+    <div className="agent-transcript">
+      <div className="agent-transcript-meta mono">
+        <span>{detail?.session_id || agentId}</span>
+        <span className="agent-transcript-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={m("refresh")}
+            title={m("refresh")}
+            onClick={() => void fetchDetail()}
+          >
+            <RefreshCw size={12} strokeWidth={1.75} />
+          </button>
+          {rawTail && <CopyButton text={rawTail} />}
+          {onClose && (
+            <button type="button" className="btn btn-quiet agent-close-btn" onClick={onClose}>
+              {m("closeTranscript")}
+            </button>
+          )}
+        </span>
+      </div>
+      <div className="subagent-stream">
+        {loading && !detail ? (
+          <p className="quiet">{m("loadingTranscript")}</p>
+        ) : childBlocks.length > 0 ? (
+          <div className="subagent-blocks">
+            {childBlocks.map((block) => (
+              <BlockView key={block.id} block={block} cwd={cwd} />
+            ))}
+          </div>
+        ) : rawTail ? (
+          <div className="subagent-fallback">
+            <Markdown source={rawTail} />
+          </div>
+        ) : (
+          <p className="quiet">{m("noTranscript")}</p>
+        )}
+      </div>
+      <form
+        className="subagent-followup"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void sendFollowup();
+        }}
+      >
+        <input
+          type="text"
+          value={prompt}
+          disabled={sending}
+          placeholder={m("followupPlaceholder")}
+          aria-label={m("followupPlaceholder")}
+          onChange={(event) => setPrompt(event.target.value)}
+        />
+        <button
+          type="submit"
+          className="btn btn-primary"
+          disabled={sending || !prompt.trim()}
+          aria-label={m("followupSend")}
+        >
+          <Send size={12} strokeWidth={2} />
+        </button>
+      </form>
+    </div>
+  );
+}
+
+interface Props {
+  id: string;
+  blocks: Block[];
+  cwd: string | null;
+  onCommand?: (command: string) => void;
+}
+
+export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
+  useLang();
+  const [subTab, setSubTab] = useState<SubTab>("subagents");
+  const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
+  const [expandedTask, setExpandedTask] = useState<string | null>(null);
+  const [stopping, setStopping] = useState<string | null>(null);
+
+  const [apiSubagents, setApiSubagents] = useState<SubagentRecord[]>([]);
+  const [liveTasks, setLiveTasks] = useState<BgTask[]>([]);
+  const [teams, setTeams] = useState<TeamBoard[]>([]);
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [inspectMember, setInspectMember] = useState<TeamMember | null>(null);
+  const taskPreRef = useRef<HTMLPreElement>(null);
+
+  const loadAll = useCallback(async () => {
+    const base = `/api/sessions/${encodeURIComponent(id)}`;
+    const [subRes, taskRes, teamRes] = await Promise.allSettled([
+      http.get<{ subagents: SubagentRecord[] }>(`${base}/subagents`),
+      http.get<{ live: boolean; tasks: BgTask[] }>(`${base}/tasks`),
+      http.get<{ teams: TeamBoard[] }>(`${base}/team`),
+    ]);
+    if (subRes.status === "fulfilled") setApiSubagents(subRes.value.subagents ?? []);
+    if (taskRes.status === "fulfilled") setLiveTasks(taskRes.value.tasks ?? []);
+    if (teamRes.status === "fulfilled") setTeams(teamRes.value.teams ?? []);
+  }, [id]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll, blocks.length]);
+
+  const hasLiveWork = useMemo(() => {
+    if (liveTasks.some((task) => task.status === "running" || task.status === "in_progress")) return true;
+    if (teams.some((team) => team.members.some((member) => member.is_active))) return true;
+    if (apiSubagents.some((sub) => sub.state === "in_progress" || sub.state === "running")) return true;
+    return false;
+  }, [liveTasks, teams, apiSubagents]);
+
+  useEffect(() => {
+    if (!hasLiveWork) return;
+    const timer = window.setInterval(() => void loadAll(), 2200);
+    return () => window.clearInterval(timer);
+  }, [hasLiveWork, loadAll]);
+
+  // Auto-scroll expanded task output when live updates arrive.
+  useEffect(() => {
+    if (taskPreRef.current) {
+      taskPreRef.current.scrollTop = taskPreRef.current.scrollHeight;
+    }
+  }, [liveTasks, expandedTask]);
+
+  // Merge inline block subagents and persisted subagent records.
+  const { mergedAgents, legacyTaskBlocks } = useMemo(() => {
+    const out: MergedAgent[] = [];
+    const seen = new Set<string>();
+    const legacy: ToolBlock[] = [];
+
+    for (let index = blocks.length - 1; index >= 0; index -= 1) {
+      const block = blocks[index];
+      if (block.kind === "agents") {
+        for (const agent of block.agents as AgentRow[]) {
+          if (seen.has(agent.agent_id)) continue;
+          seen.add(agent.agent_id);
+          out.push({
+            key: `${block.id}:${agent.agent_id}`,
+            agentId: agent.agent_id,
+            label: agent.label,
+            status: agent.status,
+            currentTool: agent.current_tool,
+            toolUses: agent.tool_uses,
+            detail: agent.detail,
+            answer: agent.answer || block.result,
+          });
+        }
+      } else if (isBackgroundTaskTool(block)) {
+        legacy.push(block);
+      }
+    }
+
+    for (const rec of apiSubagents) {
+      if (seen.has(rec.id) || seen.has(rec.session_id)) continue;
+      seen.add(rec.id);
+      out.push({
+        key: `rec:${rec.id}`,
+        agentId: rec.id,
+        sessionId: rec.session_id,
+        label: rec.description || rec.profile || rec.id,
+        status: rec.state,
+        toolUses: 0,
+        detail: rec.summary,
+        answer: rec.output_tail,
+      });
+    }
+
+    return { mergedAgents: out, legacyTaskBlocks: legacy };
+  }, [blocks, apiSubagents]);
+
+  const handleStopTask = async (task: BgTask) => {
+    if (stopping) return;
+    setStopping(task.id);
+    try {
+      await http.post(
+        `/api/sessions/${encodeURIComponent(id)}/tasks/${encodeURIComponent(task.id)}/stop`,
+        { kind: task.kind },
+      );
+      toast(m("stopped", { id: task.id }));
+      await loadAll();
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      setStopping(null);
+    }
+  };
+
+  const activeTeam = useMemo(
+    () => teams.find((team) => team.id === selectedTeamId) ?? teams[0] ?? null,
+    [teams, selectedTeamId],
+  );
+
+  const taskLanes = useMemo(() => {
+    if (!activeTeam) return [];
+    const lanes = [
+      { key: "in_progress", label: m("laneInProgress"), items: [] as TeamTask[] },
+      { key: "pending", label: m("lanePending"), items: [] as TeamTask[] },
+      { key: "completed", label: m("laneCompleted"), items: [] as TeamTask[] },
+      { key: "other", label: m("laneOther"), items: [] as TeamTask[] },
+    ];
+    for (const task of activeTeam.tasks) {
+      if (task.status === "in_progress") lanes[0].items.push(task);
+      else if (task.status === "pending") lanes[1].items.push(task);
+      else if (task.status === "completed") lanes[2].items.push(task);
+      else lanes[3].items.push(task);
+    }
+    return lanes.filter((lane) => lane.items.length > 0);
+  }, [activeTeam]);
+
+  const tasksTotal = liveTasks.length || legacyTaskBlocks.length;
+  const teamTasksCount = activeTeam?.tasks.length ?? 0;
+
+  return (
+    <div className="agents-panel">
+      <div className="agents-panel-bar">
+        <Segmented
+          label={m("tabLabel")}
+          value={subTab}
+          options={[
+            {
+              value: "subagents",
+              label: mergedAgents.length ? `${m("tabAgents")} (${mergedAgents.length})` : m("tabAgents"),
+            },
+            {
+              value: "tasks",
+              label: tasksTotal ? `${m("tabTasks")} (${tasksTotal})` : m("tabTasks"),
+            },
+            {
+              value: "team",
+              label: teams.length ? `${m("tabTeam")} (${teamTasksCount || teams.length})` : m("tabTeam"),
+            },
+          ]}
+          onChange={setSubTab}
+        />
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={m("refresh")}
+          title={m("refresh")}
+          onClick={() => void loadAll()}
+        >
+          <RefreshCw size={13} strokeWidth={1.75} />
+        </button>
+      </div>
+
+      {subTab === "subagents" && (
+        <section className="agents-section">
+          {mergedAgents.length === 0 ? (
+            <p className="quiet">{m("agentNone")}</p>
+          ) : (
+            <ul className="agent-list agent-tree">
+              {mergedAgents.map((agent, index) => {
+                const isOpen = expandedAgent === agent.key;
+                const dotStatus = normalizeDotStatus(agent.status);
+                return (
+                  <li
+                    key={agent.key}
+                    className="agent-node"
+                    style={{ "--agent": `var(--agent-${(index % 5) + 1})` } as never}
+                  >
+                    <button
+                      type="button"
+                      className="agent-row-btn"
+                      aria-expanded={isOpen}
+                      onClick={() => setExpandedAgent(isOpen ? null : agent.key)}
+                    >
+                      <ChevronRight
+                        size={12}
+                        strokeWidth={2}
+                        className="agent-chev"
+                        data-open={isOpen || undefined}
+                      />
+                      <span className="agent-dot" data-status={dotStatus} aria-hidden />
+                      <span className="agent-name">{agent.label}</span>
+                      <span className="mono agent-state">
+                        {statusText(agent.status)}
+                        {agent.currentTool ? ` · ${agent.currentTool}` : ""}
+                        {agent.toolUses > 0 ? ` · ${m("agentTools", { count: agent.toolUses })}` : ""}
+                      </span>
+                    </button>
+                    {agent.detail && !isOpen && <p className="quiet agent-detail">{agent.detail}</p>}
+                    {isOpen && (
+                      <SubagentDrawer
+                        sessionId={id}
+                        agentId={agent.sessionId || agent.agentId}
+                        label={agent.label}
+                        status={agent.status}
+                        fallbackBody={agent.answer}
+                        cwd={cwd}
+                      />
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {subTab === "tasks" && (
+        <section className="agents-section">
+          {onCommand && (
+            <div className="tasks-head-actions">
+              <button type="button" className="btn btn-quiet agent-check-btn" onClick={() => onCommand("/tasks")}>
+                {m("tasksCheck")}
+              </button>
+            </div>
+          )}
+          {liveTasks.length === 0 && legacyTaskBlocks.length === 0 ? (
+            <p className="quiet">{m("tasksNone")}</p>
+          ) : (
+            <ul className="agent-list agent-tree">
+              {liveTasks.map((task) => {
+                const isOpen = expandedTask === task.id;
+                const dotStatus = normalizeDotStatus(task.status);
+                return (
+                  <li key={task.id} className="agent-node task-card">
+                    <div className="task-row-wrap">
+                      <button
+                        type="button"
+                        className="agent-row-btn"
+                        aria-expanded={isOpen}
+                        onClick={() => setExpandedTask(isOpen ? null : task.id)}
+                      >
+                        <ChevronRight
+                          size={12}
+                          strokeWidth={2}
+                          className="agent-chev"
+                          data-open={isOpen || undefined}
+                        />
+                        <span className="agent-dot" data-status={dotStatus} aria-hidden />
+                        <span className="task-kind mono">{task.kind}</span>
+                        <span className="bg-task-sub mono" title={task.title}>
+                          {task.title}
+                        </span>
+                        <span className="mono agent-state">
+                          {statusText(task.status)}
+                          {task.exit_code !== null && task.exit_code !== 0
+                            ? ` · ${m("exitCode", { code: task.exit_code })}`
+                            : ""}
+                        </span>
+                      </button>
+                      {task.can_stop && (
+                        <button
+                          type="button"
+                          className="btn task-stop-btn"
+                          disabled={stopping === task.id}
+                          onClick={() => void handleStopTask(task)}
+                        >
+                          <Square size={10} strokeWidth={0} fill="currentColor" aria-hidden />
+                          {m(stopping === task.id ? "stopping" : "stop")}
+                        </button>
+                      )}
+                    </div>
+                    {isOpen && (
+                      <div className="agent-transcript">
+                        <div className="agent-transcript-meta mono">
+                          <span>
+                            {task.id} · {m("liveStream")}
+                          </span>
+                          {task.output && <CopyButton text={task.output} />}
+                        </div>
+                        {task.output ? (
+                          <pre ref={taskPreRef} className="agent-answer task-output-pre">
+                            {task.output}
+                          </pre>
+                        ) : (
+                          <p className="quiet">{m("noOutput")}</p>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+              {liveTasks.length === 0 &&
+                legacyTaskBlocks.map((task) => {
+                  const key = `bg:${task.id}`;
+                  const isOpen = expandedTask === key;
+                  const sub = target(task);
+                  return (
+                    <li key={key} className="agent-node">
+                      <button
+                        type="button"
+                        className="agent-row-btn"
+                        aria-expanded={task.output ? isOpen : undefined}
+                        onClick={() => task.output && setExpandedTask(isOpen ? null : key)}
+                      >
+                        <ChevronRight
+                          size={12}
+                          strokeWidth={2}
+                          className="agent-chev"
+                          data-open={isOpen || undefined}
+                          style={{ opacity: task.output ? 1 : 0.25 }}
+                        />
+                        <TerminalIcon size={12} strokeWidth={1.75} aria-hidden />
+                        <span className="bg-task-name mono">{task.name}</span>
+                        {sub && <span className="bg-task-sub mono">{sub}</span>}
+                        <span className="mono agent-state">{statusText(task.status)}</span>
+                      </button>
+                      {isOpen && task.output && (
+                        <div className="agent-transcript">
+                          <div className="agent-transcript-meta mono">
+                            <span>{task.call_id ?? task.name}</span>
+                            <CopyButton text={task.output} />
+                          </div>
+                          <pre className="agent-answer">{task.output}</pre>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {subTab === "team" && (
+        <section className="agents-section team-board">
+          {teams.length === 0 ? (
+            <p className="quiet">{m("teamNone")}</p>
+          ) : (
+            <>
+              {teams.length > 1 && (
+                <div className="team-picker">
+                  {teams.map((team) => (
+                    <button
+                      key={team.id}
+                      type="button"
+                      className="team-pill"
+                      data-active={activeTeam?.id === team.id || undefined}
+                      onClick={() => {
+                        setSelectedTeamId(team.id);
+                        setInspectMember(null);
+                      }}
+                    >
+                      <Users size={12} strokeWidth={1.75} aria-hidden />
+                      <span>{team.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {activeTeam && (
+                <>
+                  <div className="team-header">
+                    <strong>{activeTeam.name}</strong>
+                    {activeTeam.description && <p className="quiet">{activeTeam.description}</p>}
+                  </div>
+
+                  <div className="team-block">
+                    <h3>
+                      {m("members")}
+                      <span className="mono num">{activeTeam.members.length}</span>
+                    </h3>
+                    <div className="team-roster">
+                      {activeTeam.members.map((member, index) => (
+                        <button
+                          key={member.agent_id || member.name}
+                          type="button"
+                          className="team-member-pill"
+                          data-active={member.is_active || undefined}
+                          data-selected={inspectMember?.agent_id === member.agent_id || undefined}
+                          style={{ "--agent": `var(--agent-${(index % 5) + 1})` } as never}
+                          disabled={!member.session_id}
+                          title={member.session_id ? m("inspectMember", { name: member.name }) : member.name}
+                          onClick={() =>
+                            setInspectMember((prev) =>
+                              prev?.agent_id === member.agent_id ? null : member,
+                            )
+                          }
+                        >
+                          <span
+                            className="agent-dot"
+                            data-status={member.is_active ? "running" : "completed"}
+                            aria-hidden
+                          />
+                          <span>{member.name}</span>
+                          {member.agent_type && <span className="mono team-role">{member.agent_type}</span>}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {inspectMember && inspectMember.session_id && (
+                    <div className="team-member-drawer">
+                      <p className="team-drawer-title">
+                        {m("memberTranscript", { name: inspectMember.name })}
+                      </p>
+                      <SubagentDrawer
+                        sessionId={id}
+                        agentId={inspectMember.session_id}
+                        label={inspectMember.name}
+                        status={inspectMember.is_active ? "running" : "completed"}
+                        cwd={cwd}
+                        onClose={() => setInspectMember(null)}
+                      />
+                    </div>
+                  )}
+
+                  <div className="team-block">
+                    <h3>
+                      {m("tasksBoard")}
+                      <span className="mono num">{activeTeam.tasks.length}</span>
+                    </h3>
+                    {activeTeam.tasks.length === 0 ? (
+                      <p className="quiet">{m("noTeamTasks")}</p>
+                    ) : (
+                      <div className="team-lanes">
+                        {taskLanes.map((lane) => (
+                          <div key={lane.key} className="team-lane">
+                            <header className="team-lane-head">
+                              <span className="agent-dot" data-status={normalizeDotStatus(lane.key)} aria-hidden />
+                              <span>{lane.label}</span>
+                              <span className="mono num">{lane.items.length}</span>
+                            </header>
+                            <ul className="team-task-list">
+                              {lane.items.map((task) => (
+                                <li key={task.id} className="team-task-card" data-status={task.status}>
+                                  <div className="team-task-top">
+                                    <span className="mono num team-task-id">#{task.id}</span>
+                                    <strong className="team-task-subject">{task.subject}</strong>
+                                  </div>
+                                  {(task.active_form || task.description) && (
+                                    <p className="quiet team-task-desc">
+                                      {task.status === "in_progress" && task.active_form
+                                        ? task.active_form
+                                        : task.description}
+                                    </p>
+                                  )}
+                                  {(task.owner || task.blocked_by.length > 0) && (
+                                    <div className="team-task-meta mono">
+                                      {task.owner && (
+                                        <span className="team-meta-chip">
+                                          {m("owner")}: {task.owner}
+                                        </span>
+                                      )}
+                                      {task.blocked_by.length > 0 && (
+                                        <span className="team-meta-chip" data-tone="warn">
+                                          {m("blockedBy")}: {task.blocked_by.map((b) => `#${b}`).join(", ")}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

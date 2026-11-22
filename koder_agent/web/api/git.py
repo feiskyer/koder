@@ -384,6 +384,16 @@ def _parse_changes(text: str) -> list[dict[str, Any]]:
     return _with_counts(list(files.values()), _parse_counts(text))
 
 
+async def _scope_files(cwd: str, scope: str, comparison: Comparison) -> list[dict[str, Any]]:
+    listed = await git(cwd, *comparison.arguments, "--raw", "--numstat", "-z", "-M", "--relative")
+    files = _parse_changes(_checked(listed).text)
+    if scope == "staged":
+        files = [entry for entry in files if entry["status"] != "U"]
+    if comparison.untracked:
+        files += await blocking(_untracked_entries, cwd, await _untracked(cwd, []))
+    return files
+
+
 async def changes(request: web.Request) -> web.Response:
     """The files a scope changes, with the lines each adds and removes."""
     repository = await _repository(request)
@@ -391,12 +401,7 @@ async def changes(request: web.Request) -> web.Response:
     comparison = await _comparison(
         cwd, scope, request.query.get("base"), request.query.get("commit")
     )
-    listed = await git(cwd, *comparison.arguments, "--raw", "--numstat", "-z", "-M", "--relative")
-    files = _parse_changes(_checked(listed).text)
-    if scope == "staged":
-        files = [entry for entry in files if entry["status"] != "U"]
-    if comparison.untracked:
-        files += await blocking(_untracked_entries, cwd, await _untracked(cwd, []))
+    files = await _scope_files(cwd, scope, comparison)
     return json_response(
         {
             "scope": scope,
@@ -975,6 +980,228 @@ async def remove_worktree(request: web.Request) -> web.Response:
     return json_response({"ok": True})
 
 
+# -- AI commit & PR message generation --------------------------------------------
+
+_GEN_DIFF_LIMIT = 14 * 1024
+
+
+def _infer_scope(paths: list[str]) -> str | None:
+    if not paths:
+        return None
+    buckets: dict[str, int] = {}
+    for path in paths:
+        parts = [p for p in Path(path).parts if p not in (".", "src", "lib", "app")]
+        key = parts[0] if len(parts) > 1 else Path(path).stem
+        if key:
+            buckets[key] = buckets.get(key, 0) + 1
+    if len(buckets) == 1:
+        only = next(iter(buckets))
+        return re.sub(r"[^a-zA-Z0-9_-]", "", only)[:24] or None
+    top, count = max(buckets.items(), key=lambda pair: pair[1])
+    if count >= max(2, len(paths) * 0.6):
+        return re.sub(r"[^a-zA-Z0-9_-]", "", top)[:24] or None
+    return None
+
+
+def _heuristic_message(
+    kind: str,
+    files: list[dict[str, Any]],
+    branch: str | None,
+) -> dict[str, str]:
+    paths = [str(item.get("path") or "") for item in files if item.get("path")]
+    statuses = {str(item.get("status") or "") for item in files}
+    added = sum(int(item.get("added") or 0) for item in files)
+    removed = sum(int(item.get("removed") or 0) for item in files)
+
+    all_tests = bool(paths) and all(
+        "test" in p.lower() or p.endswith(("_test.py", ".test.ts", ".spec.ts")) for p in paths
+    )
+    all_docs = bool(paths) and all(
+        p.lower().endswith((".md", ".rst", ".txt")) or p.startswith("docs/") for p in paths
+    )
+    if all_tests:
+        prefix = "test"
+    elif all_docs:
+        prefix = "docs"
+    elif statuses <= {"A", "?"}:
+        prefix = "feat"
+    elif branch and branch.startswith(("fix/", "bugfix/", "hotfix/")):
+        prefix = "fix"
+    elif branch and branch.startswith(("refactor/", "chore/")):
+        prefix = branch.split("/", 1)[0]
+    else:
+        prefix = "feat" if added >= removed else "refactor"
+
+    scope = _infer_scope(paths)
+    header_prefix = f"{prefix}({scope})" if scope else prefix
+    if len(paths) == 1:
+        action = "add" if statuses <= {"A", "?"} else "update"
+        subject = f"{header_prefix}: {action} {Path(paths[0]).name}"
+    else:
+        action = "add" if statuses <= {"A", "?"} else "update"
+        subject = f"{header_prefix}: {action} {len(paths)} files"
+
+    if kind == "pr":
+        if branch and "/" in branch:
+            slug = branch.split("/", 1)[1].replace("-", " ").replace("_", " ").strip()
+            if slug:
+                subject = f"{header_prefix}: {slug}"
+        bullets = []
+        for item in files[:15]:
+            p = item.get("path", "")
+            a = item.get("added")
+            r = item.get("removed")
+            delta = f" (+{a}/-{r})" if a is not None and r is not None else ""
+            bullets.append(f"- `{p}`{delta}")
+        if len(files) > 15:
+            bullets.append(f"- … and {len(files) - 15} more files")
+        body = (
+            "## Summary\n\n"
+            + f"Updates {len(paths)} file(s) (+{added} / -{removed}).\n\n"
+            + "## Changed Files\n\n"
+            + "\n".join(bullets)
+        )
+        return {"message": f"{subject}\n\n{body}", "title": subject, "body": body}
+
+    return {"message": subject, "title": subject, "body": ""}
+
+
+def _parse_pr_output(raw: str) -> tuple[str, str]:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", text).strip()
+    title = ""
+    body_lines: list[str] = []
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not title and stripped:
+            title = re.sub(r"^(?:title\s*:\s*|#+\s*)", "", stripped, flags=re.I).strip()
+            body_lines = lines[idx + 1 :]
+            break
+    body = "\n".join(body_lines).strip()
+    body = re.sub(r"^body\s*:\s*\n?", "", body, flags=re.I).strip()
+    return title[:160], body
+
+
+async def generate_message(request: web.Request) -> web.Response:
+    """Draft a commit message or PR title/body from the repository's active diff."""
+    body = await read_json(request)
+    repository = await _repository(request, body.get("cwd"))
+    cwd = repository.cwd
+    kind = str(body.get("kind") or "commit").strip().lower()
+    if kind not in {"commit", "pr"}:
+        raise ApiError(400, "`kind` must be 'commit' or 'pr'.")
+
+    requested_scope = str(body.get("scope") or "").strip().lower()
+    base = str(body.get("base") or "").strip() or None
+    branch = await _current_branch(cwd)
+
+    if kind == "pr":
+        scopes_to_try = ["branch", "all"]
+    elif requested_scope in {"staged", "all", "unstaged"}:
+        scopes_to_try = [requested_scope, "all"] if requested_scope != "all" else ["all"]
+    else:
+        scopes_to_try = ["staged", "all"]
+
+    chosen_files: list[dict[str, Any]] = []
+    chosen_comparison: Comparison | None = None
+    for candidate in scopes_to_try:
+        try:
+            comp = await _comparison(cwd, candidate, base if candidate == "branch" else None, None)
+            listed = await _scope_files(cwd, candidate, comp)
+        except ApiError:
+            continue
+        if listed:
+            chosen_files = listed
+            chosen_comparison = comp
+            break
+
+    if not chosen_files or chosen_comparison is None:
+        raise ApiError(409, "There are no changes to summarize.")
+
+    patch_bytes, _ = await _patch(cwd, chosen_comparison, [])
+    diff_excerpt = patch_bytes[:_GEN_DIFF_LIMIT].decode("utf-8", "replace")
+    recent_log = await git(cwd, "log", "-n", "5", "--format=%s")
+    recent = recent_log.text.strip() if recent_log.code == 0 else ""
+    fallback = _heuristic_message(kind, chosen_files, branch)
+
+    # Try the user's configured model first; fall back seamlessly when offline or unconfigured.
+    source = "heuristic"
+    result = dict(fallback)
+    if not os.environ.get("KODER_TEST_ISOLATION"):
+        try:
+            from koder_agent.utils.client import llm_completion
+
+            file_summary = "\n".join(
+                f"- {f['path']} ({f.get('status', 'M')}, +{f.get('added')}/-{f.get('removed')})"
+                for f in chosen_files[:40]
+            )
+            if kind == "commit":
+                system_prompt = (
+                    "You write concise conventional commit messages (type(scope): summary). "
+                    "Return only the commit message text (no code fences or quotes). "
+                    "Keep the subject line under 72 characters."
+                )
+                user_prompt = (
+                    f"Branch: {branch or 'detached'}\n"
+                    f"Recent commits:\n{recent or '(none)'}\n\n"
+                    f"Changed files:\n{file_summary}\n\n"
+                    f"Diff excerpt:\n{diff_excerpt}"
+                )
+                generated = await asyncio.wait_for(
+                    llm_completion(
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        use_small=True,
+                        response_reserve=256,
+                    ),
+                    timeout=15.0,
+                )
+                cleaned = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", generated.strip()).strip()
+                if cleaned:
+                    first_line = cleaned.splitlines()[0].strip()
+                    result = {"message": cleaned, "title": first_line, "body": ""}
+                    source = "llm"
+            else:
+                system_prompt = (
+                    "You draft concise GitHub pull request titles and Markdown descriptions. "
+                    "Put the PR title on the first line (plain text, <= 72 chars), then a blank "
+                    "line, then a clear Markdown summary with bullet points. Do not wrap in code fences."
+                )
+                user_prompt = (
+                    f"Branch: {branch or 'detached'}\n"
+                    f"Recent commits:\n{recent or '(none)'}\n\n"
+                    f"Changed files:\n{file_summary}\n\n"
+                    f"Diff excerpt:\n{diff_excerpt}"
+                )
+                generated = await asyncio.wait_for(
+                    llm_completion(
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        use_small=True,
+                        response_reserve=512,
+                    ),
+                    timeout=15.0,
+                )
+                title, pr_body = _parse_pr_output(generated)
+                if title:
+                    result = {
+                        "message": f"{title}\n\n{pr_body}".strip(),
+                        "title": title,
+                        "body": pr_body or fallback["body"],
+                    }
+                    source = "llm"
+        except Exception:
+            pass
+
+    return json_response({"kind": kind, "source": source, **result})
+
+
 def register(routes: web.UrlDispatcher) -> None:
     routes.add_get("/api/git/status", status)
     routes.add_get("/api/git/changes", changes)
@@ -984,6 +1211,7 @@ def register(routes: web.UrlDispatcher) -> None:
     routes.add_post("/api/git/discard", discard)
     routes.add_post("/api/git/apply", apply)
     routes.add_post("/api/git/commit", commit)
+    routes.add_post("/api/git/generate-message", generate_message)
     routes.add_get("/api/git/log", log)
     routes.add_get("/api/git/branches", branches)
     routes.add_post("/api/git/branch", create_branch)

@@ -1,5 +1,5 @@
 import { ApiError, call } from "./http";
-import type { Bootstrap, Completion, SessionItem, Snapshot } from "./types";
+import type { Block, Bootstrap, Completion, SessionItem, Snapshot } from "./types";
 
 export { ApiError };
 
@@ -83,6 +83,16 @@ export const api = {
   create: (options: Record<string, unknown>) =>
     call<{ id: string; cwd: string }>("POST", "/api/sessions", options),
   get: (id: string) => call<SessionEnvelope>("GET", session(id)),
+  history: (id: string, options: { before?: number; limit?: number } = {}) => {
+    const query = new URLSearchParams();
+    if (options.before !== undefined) query.set("before", String(options.before));
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    const qs = query.toString();
+    return call<{ blocks: Block[]; omitted: number; total: number }>(
+      "GET",
+      `${session(id, "history")}${qs ? `?${qs}` : ""}`,
+    );
+  },
   rename: (id: string, title: string) => call("PATCH", session(id), { title }),
   remove: (id: string) => call("DELETE", session(id)),
   warm: (id: string) => call("POST", session(id, "warm"), {}),
@@ -98,6 +108,12 @@ export const api = {
   rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}) =>
     call<{ value: T }>("POST", session(id, "rpc"), { method, params }).then((r) => r.value),
   complete: (id: string, text: string) => api.rpc<Completion[]>(id, "complete", { text }),
+  completeGlobal: (text: string, cwd?: string, sessionId?: string) =>
+    call<{ items: Completion[] }>("POST", "/api/complete", {
+      text,
+      cwd,
+      ...(sessionId ? { session: sessionId } : {}),
+    }).then((r) => r.items),
   stop: (id: string) => call("POST", session(id, "stop"), {}),
   changes: (id: string) => call<Changes>("GET", session(id, "changes")),
   fileDiff: (id: string, path: string) =>

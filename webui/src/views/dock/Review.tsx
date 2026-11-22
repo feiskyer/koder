@@ -16,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Upload,
   WrapText,
   X,
@@ -23,8 +24,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { errorText } from "../../core/http";
 import { highlight, languageOf } from "../../core/markdown";
+import type { Block } from "../../core/types";
 import { defineMessages, useLang } from "../../i18n";
 import { TailPath } from "../../ui/Inline";
+import { collectTurnFiles } from "../session/TurnChanges";
+import { groupTurns } from "../session/turns";
 import {
   Badge,
   Button,
@@ -62,7 +66,13 @@ const m = defineMessages(
     scopeAll: "Uncommitted",
     scopeUnstaged: "Unstaged",
     scopeStaged: "Staged",
+    scopeLastTurn: "Last turn",
     scopeBranch: "Branch",
+    noLastTurn: "No files were modified in the latest turn.",
+    generateCommit: "AI Generate",
+    generatePr: "AI Generate PR",
+    generating: "Generating…",
+    generated: "Drafted message from changes",
     viewLabel: "Diff layout",
     unified: "Unified",
     split: "Split",
@@ -138,7 +148,13 @@ const m = defineMessages(
     scopeAll: "未提交",
     scopeUnstaged: "未暂存",
     scopeStaged: "已暂存",
+    scopeLastTurn: "上一轮",
     scopeBranch: "分支",
+    noLastTurn: "上一轮对话未修改任何文件。",
+    generateCommit: "AI 生成",
+    generatePr: "AI 生成标题与说明",
+    generating: "生成中…",
+    generated: "已根据改动生成文案",
     viewLabel: "差异视图",
     unified: "统一",
     split: "分栏",
@@ -207,7 +223,7 @@ const m = defineMessages(
   },
 );
 
-type EditableScope = "all" | "unstaged" | "staged" | "branch";
+type EditableScope = "all" | "unstaged" | "staged" | "last-turn" | "branch";
 type DiffMode = "unified" | "split";
 
 interface DiffLine {
@@ -317,10 +333,12 @@ export function Review({
   cwd,
   onInsert,
   refreshKey,
+  blocks,
 }: {
   cwd: string;
   onInsert?: (text: string) => void;
   refreshKey?: number | string;
+  blocks?: Block[];
 }) {
   const lang = useLang();
 
@@ -379,12 +397,34 @@ export function Review({
   const [prBase, setPrBase] = useState("");
   const [prDraft, setPrDraft] = useState(false);
   const [creatingPr, setCreatingPr] = useState(false);
+  const [generatingCommit, setGeneratingCommit] = useState(false);
+  const [generatingPr, setGeneratingPr] = useState(false);
   const prFormRef = useRef<HTMLFormElement>(null);
 
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 
-  const effectiveScope: GitScope = activeCommit ? "commit" : scope;
+  // Files modified in the most recent turn that edited files.
+  const lastTurnFiles = useMemo(() => {
+    if (!blocks?.length) return [];
+    const turns = groupTurns(blocks);
+    for (let idx = turns.length - 1; idx >= 0; idx -= 1) {
+      const edited = collectTurnFiles(turns[idx].body, cwd);
+      if (edited.length > 0) return edited;
+    }
+    return [];
+  }, [blocks, cwd]);
+
+  const lastTurnPathSet = useMemo(
+    () => new Set(lastTurnFiles.map((item) => item.path)),
+    [lastTurnFiles],
+  );
+
+  const effectiveScope: GitScope = activeCommit
+    ? "commit"
+    : scope === "last-turn"
+      ? "all"
+      : scope;
 
   // Reset per-project state on cwd change.
   useEffect(() => {
@@ -458,18 +498,22 @@ export function Review({
       })
       .then((res) => {
         if (!alive) return;
-        setFiles(res.files);
+        const nextFiles =
+          !activeCommit && scope === "last-turn"
+            ? res.files.filter((entry) => lastTurnPathSet.has(entry.path))
+            : res.files;
+        setFiles(nextFiles);
         setFilesTruncated(res.truncated);
         setResolvedBase(res.base);
         setLoadingChanges(false);
         setSelectedFile((current) => {
           if (current) {
-            const match = res.files.find(
+            const match = nextFiles.find(
               (entry) => entry.path === current.path && entry.old_path === current.old_path,
             );
             if (match) return match;
           }
-          return res.files[0] ?? null;
+          return nextFiles[0] ?? null;
         });
       })
       .catch((error) => {
@@ -482,7 +526,7 @@ export function Review({
     return () => {
       alive = false;
     };
-  }, [cwd, status?.repository, effectiveScope, customBase, activeCommit?.sha, refreshKey, revision]);
+  }, [cwd, status?.repository, effectiveScope, scope, lastTurnPathSet, customBase, activeCommit?.sha, refreshKey, revision]);
 
   // Load unified diff for the selected file.
   useEffect(() => {
@@ -829,6 +873,7 @@ export function Review({
               { value: "all", label: m("scopeAll") },
               { value: "unstaged", label: m("scopeUnstaged") },
               { value: "staged", label: m("scopeStaged") },
+              ...(blocks ? [{ value: "last-turn" as const, label: m("scopeLastTurn") }] : []),
               { value: "branch", label: m("scopeBranch") },
             ]}
             onChange={(next) => {
@@ -1408,6 +1453,25 @@ export function Review({
                 </label>
               </div>
               <Button
+                kind="plain"
+                busy={generatingCommit}
+                disabled={generatingCommit || committing}
+                onClick={() => {
+                  setGeneratingCommit(true);
+                  void gitApi
+                    .generateMessage(cwd, { kind: "commit", scope: commitAll ? "all" : "staged" })
+                    .then((res) => {
+                      setCommitMsg(res.message);
+                      toast(m("generated"));
+                    })
+                    .catch((error) => toast(errorText(error), "error"))
+                    .finally(() => setGeneratingCommit(false));
+                }}
+              >
+                <Sparkles size={12} strokeWidth={1.75} aria-hidden />
+                {m(generatingCommit ? "generating" : "generateCommit")}
+              </Button>
+              <Button
                 kind="decide"
                 busy={committing}
                 disabled={!canCommit}
@@ -1428,6 +1492,26 @@ export function Review({
           onClose={() => setPrDialogOpen(false)}
           footer={
             <>
+              <Button
+                kind="plain"
+                busy={generatingPr}
+                disabled={generatingPr || creatingPr}
+                onClick={() => {
+                  setGeneratingPr(true);
+                  void gitApi
+                    .generateMessage(cwd, { kind: "pr", base: prBase || undefined })
+                    .then((res) => {
+                      if (res.title) setPrTitle(res.title);
+                      if (res.body) setPrBody(res.body);
+                      toast(m("generated"));
+                    })
+                    .catch((error) => toast(errorText(error), "error"))
+                    .finally(() => setGeneratingPr(false));
+                }}
+              >
+                <Sparkles size={12} strokeWidth={1.75} aria-hidden />
+                {m(generatingPr ? "generating" : "generatePr")}
+              </Button>
               <Button kind="plain" disabled={creatingPr} onClick={() => setPrDialogOpen(false)}>
                 {m("cancel")}
               </Button>

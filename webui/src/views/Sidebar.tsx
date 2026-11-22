@@ -3,6 +3,7 @@ import {
   CalendarClock,
   ChevronRight,
   Ellipsis,
+  Inbox as InboxIcon,
   PanelLeftClose,
   Pin,
   Plus,
@@ -52,6 +53,7 @@ const m = defineMessages(
     filterArchived: "Archived only",
     collapseNav: "Collapse sidebar",
     searchAll: "Search in conversations",
+    inbox: "Inbox",
     automations: "Automations",
     newHere: "New session in {project}",
     collapse: "Fold {project}",
@@ -82,6 +84,7 @@ const m = defineMessages(
     filterArchived: "仅显示已归档",
     collapseNav: "收起侧边栏",
     searchAll: "在对话内容中搜索",
+    inbox: "收件箱",
     automations: "自动化",
     newHere: "在 {project} 中新建会话",
     collapse: "折叠 {project}",
@@ -94,8 +97,10 @@ interface Props {
   onCollapse?: () => void;
   onNew: (project?: string) => void;
   onOpen: (id: string) => void;
+  onInbox: () => void;
   onSettings: () => void;
   onAutomations: () => void;
+  inboxOpen?: boolean;
   settingsOpen?: boolean;
   automationsOpen?: boolean;
 }
@@ -160,8 +165,10 @@ export function Sidebar({
   onCollapse,
   onNew,
   onOpen,
+  onInbox,
   onSettings,
   onAutomations,
+  inboxOpen,
   settingsOpen,
   automationsOpen,
 }: Props) {
@@ -466,6 +473,11 @@ export function Sidebar({
         })}
       </div>
       <div className="sidebar-foot">
+        <button className="btn btn-quiet sidebar-nav-row" onClick={onInbox} aria-current={inboxOpen ? "page" : undefined}>
+          <InboxIcon size={15} strokeWidth={1.75} />
+          <span>{m("inbox")}</span>
+          {attentionCount > 0 && <span className="sidebar-badge mono num">{attentionCount}</span>}
+        </button>
         <button className="btn btn-quiet" onClick={onAutomations} aria-current={automationsOpen ? "page" : undefined}>
           <CalendarClock size={15} strokeWidth={1.75} />
           {m("automations")}

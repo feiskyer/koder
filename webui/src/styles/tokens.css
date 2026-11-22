@@ -1,4 +1,5 @@
-/* Seal: ink, paper, cinnabar. One red, reserved for the human's decision. */
+/* Seal Editorial (印 · 雅): paper, ink, cinnabar, ochre gold.
+   One red, reserved for the human's decision and primary act. */
 @font-face {
   font-family: "Commit Mono";
   font-style: normal;
@@ -27,8 +28,8 @@
   --text-md: 0.8125rem;
   --text-base: 0.875rem;
   --text-lg: 1rem;
-  --text-xl: 1.1875rem;
-  --text-2xl: 1.5rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.625rem;
   --mono-sm: 0.71875rem;
   --mono-md: 0.78125rem;
 
@@ -40,16 +41,18 @@
   --space-6: 32px;
   --space-7: 48px;
 
-  --radius-1: 2px;
-  --radius-2: 4px;
-  --radius-3: 6px;
+  /* Harmonized geometry matching the 16px composer surface. */
+  --radius-1: 4px;
+  --radius-2: 8px;
+  --radius-3: 12px;
+  --radius-4: 16px;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --fast: 120ms;
-  --base: 180ms;
+  --fast: 130ms;
+  --base: 200ms;
 
-  --sidebar-width: 272px;
-  --inspector-width: 320px;
+  --sidebar-width: 268px;
+  --inspector-width: 340px;
   --measure: 72ch;
 }
 
@@ -57,17 +60,17 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --paper: #fcfbf9;
-  --paper-2: #f5f3ef;
-  --paper-3: #ece9e3;
-  --rule: #e2ded6;
-  --rule-strong: #cdc7bc;
+  --paper-2: #f5f2ed;
+  --paper-3: #ebe6de;
+  --rule: #e6e1d8;
+  --rule-strong: #cfc8bc;
   --ink: #1a1816;
-  --ink-2: #57534d;
-  --ink-3: #6f6a63;
+  --ink-2: #544f49;
+  --ink-3: #746e66;
   --cinnabar: #c9301a;
   --cinnabar-ink: #b02a17;
-  --cinnabar-wash: #fbe9e4;
-  --cinnabar-rule: #eeb9ad;
+  --cinnabar-wash: #fbeae5;
+  --cinnabar-rule: #efb9ad;
   --gold: #8a6212;
   --gold-fill: #b8862b;
   --gold-wash: #f8efd9;
@@ -75,7 +78,13 @@
   --on-cinnabar: #fffdfb;
   --add-wash: #f6ecd0;
   --del-wash: #fbe3dd;
-  --shadow: 0 1px 2px rgb(40 30 20 / 0.06), 0 8px 24px rgb(40 30 20 / 0.1);
+  --shadow-sm: 0 1px 2px rgb(40 30 20 / 0.04), 0 1px 3px rgb(40 30 20 / 0.025);
+  --shadow: 0 2px 6px rgb(40 30 20 / 0.05), 0 12px 30px rgb(40 30 20 / 0.09);
+  --shadow-lg: 0 6px 16px rgb(40 30 20 / 0.08), 0 24px 56px rgb(40 30 20 / 0.14);
+  --composer-shadow: 0 1px 2px rgb(40 30 20 / 0.04), 0 6px 20px rgb(40 30 20 / 0.05);
+  --composer-shadow-focus: 0 2px 6px rgb(40 30 20 / 0.06), 0 10px 28px rgb(40 30 20 / 0.08);
+  --ring-focus: 0 0 0 3px rgb(26 24 22 / 0.08);
+  --backdrop: rgb(26 22 18 / 0.34);
   --selection: #f3d9b0;
   /* Agent identity hues: warm and distinct, never green or blue. */
   --agent-1: #8a6212;
@@ -94,36 +103,42 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #181513;
+  --paper: #171412;
   --paper-2: #1f1b18;
-  --paper-3: #28231f;
-  --rule: #312b26;
-  --rule-strong: #453d36;
-  --ink: #ede7dd;
-  --ink-2: #b5ada1;
-  --ink-3: #91897e;
+  --paper-3: #2a2420;
+  --rule: #2f2a25;
+  --rule-strong: #463e37;
+  --ink: #efe9e0;
+  --ink-2: #b8b0a4;
+  --ink-3: #968d82;
   --cinnabar: #e2513a;
-  --cinnabar-ink: #f07a66;
-  --cinnabar-wash: #3a1d17;
-  --cinnabar-rule: #6e3126;
-  --gold: #d9ab58;
-  --gold-fill: #c9963f;
-  --gold-wash: #33281a;
-  --gold-rule: #5c4a26;
+  --cinnabar-ink: #f27e6b;
+  --cinnabar-wash: #391c17;
+  --cinnabar-rule: #713327;
+  --gold: #dcb05e;
+  --gold-fill: #cc9942;
+  --gold-wash: #322719;
+  --gold-rule: #5f4c27;
   --on-cinnabar: #1a1412;
   --add-wash: #342a18;
   --del-wash: #3b1f1a;
-  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 10px 30px rgb(0 0 0 / 0.5);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.32), inset 0 1px 0 rgb(255 245 235 / 0.03);
+  --shadow: 0 4px 12px rgb(0 0 0 / 0.42), 0 14px 36px rgb(0 0 0 / 0.48), inset 0 1px 0 rgb(255 245 235 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(0 0 0 / 0.52), 0 28px 64px rgb(0 0 0 / 0.62), inset 0 1px 0 rgb(255 245 235 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(0 0 0 / 0.3), 0 8px 22px rgb(0 0 0 / 0.24), inset 0 1px 0 rgb(255 245 235 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(0 0 0 / 0.38), 0 12px 28px rgb(0 0 0 / 0.34), inset 0 1px 0 rgb(255 245 235 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(239 233 224 / 0.1);
+  --backdrop: rgb(8 6 5 / 0.56);
   --selection: #5a4424;
-  --agent-1: #d9ab58;
+  --agent-1: #dcb05e;
   --agent-2: #e98c79;
   --agent-3: #c9a0b6;
-  --agent-4: #b5ada1;
+  --agent-4: #b8b0a4;
   --agent-5: #e0a264;
   --syn-keyword: #f09a88;
   --syn-string: #d9b56a;
   --syn-number: #e3a06a;
-  --syn-comment: #857d72;
-  --syn-title: #ede7dd;
+  --syn-comment: #8a8277;
+  --syn-title: #efe9e0;
   --syn-meta: #c9a0b6;
 }

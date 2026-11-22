@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .history import project_history
+from .history import project_history, project_history_page
 
 # Sessions that belong to a sub-agent run are reached through their parent.
 _INTERNAL_PREFIXES = ("subagent-", "stats-probe")
@@ -133,6 +133,24 @@ async def stored_history(session_id: str) -> tuple[list[dict[str, Any]], int]:
     finally:
         await _close(session)
     return project_history(items)
+
+
+async def stored_history_page(
+    session_id: str, *, before: int | None = None, limit: int = 120
+) -> tuple[list[dict[str, Any]], int, int]:
+    """A page of older stored conversation blocks ending at index ``before``."""
+    if not database_path().exists():
+        return [], 0, 0
+    from koder_agent.core.session import EnhancedSQLiteSession
+    from koder_agent.harness.prompt_context import confirmed_layout, task_view
+
+    session = EnhancedSQLiteSession(session_id=session_id)
+    try:
+        items = await session.get_items()
+        items = task_view(items, await confirmed_layout(session))
+    finally:
+        await _close(session)
+    return project_history_page(items, before=before, limit=limit)
 
 
 async def rename_session(session_id: str, title: str) -> None:

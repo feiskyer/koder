@@ -2,7 +2,7 @@
 
 .settings-body {
   display: grid;
-  grid-template-columns: 212px minmax(0, 1fr);
+  grid-template-columns: 224px minmax(0, 1fr);
   min-height: 0;
 }
 
@@ -10,22 +10,23 @@
   display: grid;
   align-content: start;
   gap: var(--space-4);
-  padding: var(--space-5) var(--space-3) var(--space-6) var(--space-4);
+  padding: 18px 12px var(--space-6);
   overflow-y: auto;
   border-right: 1px solid var(--rule);
+  background: var(--paper-2);
 }
 
 .settings-nav [role="group"] {
   display: grid;
-  gap: 1px;
+  gap: 2px;
 }
 
 .settings-nav p {
-  padding: 0 8px 6px;
+  padding: 0 10px 6px;
   color: var(--ink-3);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
 }
 
@@ -34,15 +35,17 @@
   align-items: center;
   gap: 9px;
   min-width: 0;
-  height: 30px;
-  padding: 0 8px;
+  height: 32px;
+  padding: 0 10px;
   border-radius: var(--radius-2);
   color: var(--ink-2);
   font-size: var(--text-md);
+  font-weight: 450;
   text-decoration: none;
   transition:
     background var(--fast),
-    color var(--fast);
+    color var(--fast),
+    box-shadow var(--fast);
 }
 
 .settings-nav a span {
@@ -53,22 +56,34 @@
 
 .settings-nav a svg {
   flex: none;
+  color: var(--ink-3);
+  transition: color var(--fast);
 }
 
 .settings-nav a:hover {
-  background: var(--paper-2);
+  background: var(--paper-3);
   color: var(--ink);
 }
 
+.settings-nav a:hover svg {
+  color: var(--ink-2);
+}
+
 .settings-nav a[aria-current="page"] {
-  background: var(--paper-3);
+  background: var(--paper);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--rule);
   color: var(--ink);
   font-weight: 600;
+}
+
+.settings-nav a[aria-current="page"] svg {
+  color: var(--cinnabar);
 }
 
 .settings-content {
   min-width: 0;
   overflow-y: auto;
+  background: var(--paper);
   scrollbar-gutter: stable;
 }
 

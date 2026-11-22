@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 
 export interface MenuItem {
   label: string;
+  /** Optional leading icon rendered beside the label. */
+  icon?: ReactNode;
   /** Marks the current choice of a group. */
   checked?: boolean;
   /** A short note set after the label. */
@@ -23,21 +25,29 @@ interface Props {
   groups: MenuGroup[];
   children: ReactNode;
   dataMode?: string;
+  /** Anchor edge relative to the trigger button. Defaults to "right". */
+  align?: "left" | "right";
+  disabled?: boolean;
 }
 
-/** A button that opens a short list of choices below it. */
-export function Menu({ label, className = "", groups, children, dataMode }: Props) {
+/** A button that opens a short list of choices anchored to it. */
+export function Menu({ label, className = "", groups, children, dataMode, align = "right", disabled }: Props) {
   const [open, setOpen] = useState(false);
   const [place, setPlace] = useState<CSSProperties>({});
   const root = useRef<HTMLSpanElement>(null);
 
   const toggle = () => {
+    if (disabled) return;
     const rect = root.current?.getBoundingClientRect();
     if (rect && !open) {
       // Fixed to the viewport: a scrolling list around the button cannot clip it.
-      const upward = rect.bottom > window.innerHeight - 220;
+      const upward = rect.bottom > window.innerHeight - 240;
+      const horizontal =
+        align === "left"
+          ? { left: Math.max(8, Math.min(rect.left, window.innerWidth - 240)) }
+          : { right: Math.max(8, window.innerWidth - rect.right) };
       setPlace({
-        right: Math.max(8, window.innerWidth - rect.right),
+        ...horizontal,
         ...(upward ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
       });
     }
@@ -72,12 +82,14 @@ export function Menu({ label, className = "", groups, children, dataMode }: Prop
   return (
     <span className="menu" ref={root} onKeyDown={onKey}>
       <button
+        type="button"
         className={`menu-button ${className}`}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={label}
         title={label}
         data-mode={dataMode}
+        disabled={disabled}
         onClick={(event) => {
           event.stopPropagation();
           toggle();
@@ -92,6 +104,7 @@ export function Menu({ label, className = "", groups, children, dataMode }: Prop
               {group.title && <p>{group.title}</p>}
               {group.items.map((item) => (
                 <button
+                  type="button"
                   key={item.label}
                   role={item.checked === undefined ? "menuitem" : "menuitemradio"}
                   aria-checked={item.checked}
@@ -103,7 +116,10 @@ export function Menu({ label, className = "", groups, children, dataMode }: Prop
                     item.onSelect();
                   }}
                 >
-                  <span>{item.label}</span>
+                  <span className="menu-item-main">
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </span>
                   {item.hint && <span className="menu-hint">{item.hint}</span>}
                 </button>
               ))}
