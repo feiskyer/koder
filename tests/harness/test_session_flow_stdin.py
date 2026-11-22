@@ -282,7 +282,7 @@ def test_print_reports_sandbox_close_failure_before_final_result(
     @wraps(original_init)
     def initialize(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        self.sandbox = object()
+        self.sandbox = SimpleNamespace(policy=SimpleNamespace(enabled=False))
 
     async def close(self):
         closed.append(self.session.session_id)

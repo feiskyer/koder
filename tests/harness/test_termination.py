@@ -23,6 +23,9 @@ _CHILD = textwrap.dedent("""
 
     if sys.argv[2] == "ignore":
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
     termination.install_termination_handlers()
     asyncio.run(execute_shell_command(
         f"echo $$ > {sys.argv[1]}; exec sleep 60", timeout=120

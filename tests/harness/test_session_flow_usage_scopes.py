@@ -303,12 +303,20 @@ def hook_scopes(monkeypatch):
         seen.append((event_name, current_usage_scope()))
         return SimpleNamespace(blocked=False, block_reason=None, watch_paths=[])
 
+    async def dispatch_async(*, event_name, **_kwargs):
+        return dispatch(event_name=event_name, **_kwargs)
+
     def poll(_cwd):
         seen.append(("FileChanged", current_usage_scope()))
         return 0
 
+    async def poll_async(cwd):
+        return poll(cwd)
+
     monkeypatch.setattr(session_flow, "dispatch_command_hooks", dispatch)
+    monkeypatch.setattr(session_flow, "dispatch_command_hooks_async", dispatch_async)
     monkeypatch.setattr(session_flow, "poll_file_change_hooks", poll)
+    monkeypatch.setattr(session_flow, "poll_file_change_hooks_async", poll_async)
     return seen
 
 

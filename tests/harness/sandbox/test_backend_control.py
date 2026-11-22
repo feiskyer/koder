@@ -430,7 +430,7 @@ def test_active_manifest_entries_are_rejected_before_creation():
 @pytest.mark.parametrize(
     "settings, reason",
     [
-        ({"backend": "unix-local"}, "no verified"),
+        ({"backend": "unverified"}, "no verified"),
         ({"network": {"transport": "native"}}, "native L7"),
         ({"limits": {"requireNativeExpiry": True}}, "native expiry"),
         ({"exposedPorts": [8080]}, "expose ports"),

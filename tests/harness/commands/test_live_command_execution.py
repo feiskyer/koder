@@ -47,6 +47,27 @@ def _run_with_scheduler(
     return asyncio.run(handler.handle_slash_input(command, scheduler=scheduler))
 
 
+async def _launch_and_wait(service: AgentService, **launch):
+    """Join a background agent on the event loop that launched it.
+
+    A run ends with an awaited worktree cleanup, so it spans loop iterations and
+    is cancelled when its loop closes; a session keeps one loop for both steps.
+    """
+    record = await service.launch_background(**launch)
+    await service.wait(record.id)
+    return record
+
+
+async def _fork_and_wait(
+    command: str, *, handler: HarnessInteractiveCommandHandler, service: AgentService, scheduler
+) -> str:
+    """Run a /fork command and join the agent it reports, for the same reason."""
+    output = await handler.handle_slash_input(command, scheduler)
+    assert "forked_agent_id: " in output, output
+    await service.wait(output.split("forked_agent_id: ", 1)[1].splitlines()[0])
+    return output
+
+
 class _ResettableScheduler(SimpleNamespace):
     async def reset_agent(self):
         self.reset_count += 1
@@ -2536,14 +2557,22 @@ def test_fork_command_launches_background_agent(tmp_path):
     original = agent_service_module._execute_agent_run
     agent_service_module._execute_agent_run = fake_execute
     try:
-        output = asyncio.run(handler.handle_slash_input("/fork Investigate auth flow", scheduler))
-        forked_agent_id = output.split("forked_agent_id: ", 1)[1].splitlines()[0]
-        asyncio.run(service.wait(forked_agent_id))
-        fork_context_output = asyncio.run(
-            handler.handle_slash_input("/fork --context fork Investigate auth flow", scheduler)
+        output = asyncio.run(
+            _fork_and_wait(
+                "/fork Investigate auth flow",
+                handler=handler,
+                service=service,
+                scheduler=scheduler,
+            )
         )
-        fork_context_agent_id = fork_context_output.split("forked_agent_id: ", 1)[1].splitlines()[0]
-        asyncio.run(service.wait(fork_context_agent_id))
+        fork_context_output = asyncio.run(
+            _fork_and_wait(
+                "/fork --context fork Investigate auth flow",
+                handler=handler,
+                service=service,
+                scheduler=scheduler,
+            )
+        )
     finally:
         agent_service_module._execute_agent_run = original
 
@@ -2607,11 +2636,13 @@ def test_fork_command_respects_main_agent_spawn_allowlist(tmp_path):
     agent_service_module._execute_agent_run = fake_execute
     try:
         blocked = asyncio.run(handler.handle_slash_input("/fork reviewer Inspect auth", scheduler))
-        allowed = asyncio.run(handler.handle_slash_input("/fork worker Inspect auth", scheduler))
         assert "not allowed" in blocked
+        allowed = asyncio.run(
+            _fork_and_wait(
+                "/fork worker Inspect auth", handler=handler, service=service, scheduler=scheduler
+            )
+        )
         assert "forked_agent_id:" in allowed
-        agent_id = allowed.split("forked_agent_id: ", 1)[1].splitlines()[0]
-        asyncio.run(service.wait(agent_id))
     finally:
         agent_service_module._execute_agent_run = original
 
@@ -2633,14 +2664,14 @@ def test_fork_command_can_resume_background_agent(tmp_path):
     agent_service_module._execute_agent_run = fake_execute
     try:
         first = asyncio.run(
-            service.launch_background(
+            _launch_and_wait(
+                service,
                 agent_definition=definition,
                 prompt="first task",
                 description="First task",
                 cwd=tmp_path,
             )
         )
-        asyncio.run(service.wait(first.id))
 
         scheduler = SimpleNamespace(
             session=SimpleNamespace(get_items=lambda: []),
@@ -2682,7 +2713,8 @@ def test_fork_command_preserves_plan_permission_mode_on_resume(tmp_path):
     agent_service_module._execute_agent_run = fake_execute
     try:
         first = asyncio.run(
-            service.launch_background(
+            _launch_and_wait(
+                service,
                 agent_definition=definition,
                 prompt="draft plan",
                 description="Draft plan",
@@ -2690,7 +2722,6 @@ def test_fork_command_preserves_plan_permission_mode_on_resume(tmp_path):
                 cwd=project,
             )
         )
-        asyncio.run(service.wait(first.id))
 
         scheduler = SimpleNamespace(
             session=SimpleNamespace(get_items=lambda: []),
@@ -2698,9 +2729,13 @@ def test_fork_command_preserves_plan_permission_mode_on_resume(tmp_path):
         )
         handler = HarnessInteractiveCommandHandler(agent_service=service)
         output = asyncio.run(
-            handler.handle_slash_input(f"/fork --resume {first.id} continue planning", scheduler)
+            _fork_and_wait(
+                f"/fork --resume {first.id} continue planning",
+                handler=handler,
+                service=service,
+                scheduler=scheduler,
+            )
         )
-        asyncio.run(service.wait(first.id))
     finally:
         agent_service_module._execute_agent_run = original
 
@@ -2737,7 +2772,8 @@ def test_fork_resume_uses_origin_project_definition_after_main_cwd_changes(tmp_p
     agent_service_module._execute_agent_run = fake_execute
     try:
         first = asyncio.run(
-            service.launch_background(
+            _launch_and_wait(
+                service,
                 agent_definition=origin_definition,
                 prompt="first task",
                 description="Origin task",
@@ -2745,7 +2781,6 @@ def test_fork_resume_uses_origin_project_definition_after_main_cwd_changes(tmp_p
                 permission_mode="plan",
             )
         )
-        asyncio.run(service.wait(first.id))
         monkeypatch.chdir(other)
         other_definition = next(
             agent
@@ -2758,9 +2793,13 @@ def test_fork_resume_uses_origin_project_definition_after_main_cwd_changes(tmp_p
         )
         handler = HarnessInteractiveCommandHandler(agent_service=service)
         output = asyncio.run(
-            handler.handle_slash_input(f"/fork --resume {first.id} continue task", scheduler)
+            _fork_and_wait(
+                f"/fork --resume {first.id} continue task",
+                handler=handler,
+                service=service,
+                scheduler=scheduler,
+            )
         )
-        asyncio.run(service.wait(first.id))
     finally:
         agent_service_module._execute_agent_run = original_execute
 
@@ -2796,14 +2835,14 @@ def test_fork_resume_rejects_missing_origin_definition_even_with_same_name_elsew
     agent_service_module._execute_agent_run = fake_execute
     try:
         first = asyncio.run(
-            service.launch_background(
+            _launch_and_wait(
+                service,
                 agent_definition=origin_definition,
                 prompt="first task",
                 description="Origin task",
                 cwd=origin,
             )
         )
-        asyncio.run(service.wait(first.id))
         (origin / ".koder" / "agents" / "worker.md").unlink()
         monkeypatch.chdir(other)
         handler = HarnessInteractiveCommandHandler(agent_service=service)

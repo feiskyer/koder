@@ -82,7 +82,8 @@ def check_catalog():
     }
     assert any(a.agent_type == "reviewer" and a.source == "projectSettings" for a in definitions)
     assert len(get_bundled_skills()) == 11
-    assert len(CommandRegistry.with_all_commands().list_names()) == 58
+    command_names = CommandRegistry.with_all_commands().list_names()
+    assert len(command_names) == 59 and "vault" in command_names
     assert "companion" not in HarnessRuntimeConfig.model_fields
     saved = yaml.safe_load((Path.home() / ".koder" / "config.yaml").read_text())["harness"]
     assert saved["companion"] == {"name": "Legacy", "personality": "curious", "hatched_at": 123}
