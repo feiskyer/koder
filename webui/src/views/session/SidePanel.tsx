@@ -7,7 +7,8 @@ import { lazy, Suspense, useRef, useState, type ComponentType } from "react";
 import { setPrefs, usePrefs } from "../../core/prefs";
 import type { Block, Status } from "../../core/types";
 import { defineMessages, useLang } from "../../i18n";
-import { AgentsTab, ChangesTab, FilesTab, PlanTab } from "../Inspector";
+import { ChangesTab, FilesTab, PlanTab } from "../Inspector";
+import { AgentsPanel } from "./AgentsPanel";
 
 const m = defineMessages(
   {
@@ -49,10 +50,18 @@ const m = defineMessages(
 export type PanelTab = "plan" | "review" | "files" | "terminal" | "agents" | "browser";
 export const PANEL_TABS: PanelTab[] = ["plan", "review", "files", "terminal", "agents", "browser"];
 
+export interface FileTarget {
+  path: string;
+  line?: number;
+  nonce: number;
+}
+
 interface DockProps {
   cwd: string;
   onInsert?: (text: string) => void;
   refreshKey?: number | string;
+  targetFile?: FileTarget | null;
+  blocks?: Block[];
 }
 
 // The workspace tools ship as their own modules and load when first opened.
@@ -87,6 +96,8 @@ interface Props {
   onClose: () => void;
   onInsert: (text: string) => void;
   onCommand?: (command: string) => void;
+  targetFile?: FileTarget | null;
+  onJumpTurn?: (anchor: string) => void;
 }
 
 export const MIN_PANEL = 300;
@@ -113,6 +124,8 @@ export function SidePanel({
   onClose,
   onInsert,
   onCommand,
+  targetFile,
+  onJumpTurn,
 }: Props) {
   useLang();
   const prefs = usePrefs();
@@ -155,17 +168,23 @@ export function SidePanel({
   const waiting = <p className="quiet side-wait">…</p>;
   const renderPane = (activeTab: PanelTab, keepTerminal: boolean) => (
     <div className="side-body" role="tabpanel">
-      {activeTab === "plan" && <PlanTab status={status} cwd={cwd} home={home} onCommand={onCommand} />}
-      {activeTab === "agents" && <AgentsTab blocks={blocks} onCommand={onCommand} />}
+      {activeTab === "plan" && (
+        <PlanTab status={status} cwd={cwd} home={home} blocks={blocks} onCommand={onCommand} onJumpTurn={onJumpTurn} />
+      )}
+      {activeTab === "agents" && <AgentsPanel id={id} blocks={blocks} cwd={cwd} onCommand={onCommand} />}
       <Suspense fallback={waiting}>
         {activeTab === "review" &&
           (Review && cwd ? (
-            <Review cwd={cwd} onInsert={onInsert} refreshKey={revision} />
+            <Review cwd={cwd} onInsert={onInsert} refreshKey={revision} blocks={blocks} />
           ) : (
             <ChangesTab id={id} idle={idle} />
           ))}
         {activeTab === "files" &&
-          (Files && cwd ? <Files cwd={cwd} onInsert={onInsert} /> : <FilesTab blocks={blocks} cwd={cwd} />)}
+          (Files && cwd ? (
+            <Files cwd={cwd} onInsert={onInsert} targetFile={targetFile} />
+          ) : (
+            <FilesTab blocks={blocks} cwd={cwd} />
+          ))}
         {activeTab === "browser" &&
           (Browser && cwd ? <Browser cwd={cwd} onInsert={onInsert} /> : <p className="quiet side-wait">{m("noTool")}</p>)}
         {keepTerminal && Terminal && cwd && (

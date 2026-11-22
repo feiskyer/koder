@@ -1,4 +1,4 @@
-import { ArrowDown } from "lucide-react";
+import { ArrowDown, History, Quote, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../core/api";
 import { useCommand } from "../core/commands";
@@ -9,13 +9,15 @@ import type { Status, UserBlock } from "../core/types";
 import { errorText, http } from "../core/http";
 import { defineMessages, t } from "../i18n";
 import { toast } from "../ui/form";
+import { FileOpenContext } from "../ui/Markdown";
 import { BlockView, DelegationView, DetailContext, Explored } from "./blocks";
 import { Composer, QueueStrip } from "./Composer";
 import { RequestCard } from "./RequestCard";
 import { FindBar } from "./session/FindBar";
 import { Header } from "./session/Header";
-import { UserActions } from "./session/MessageActions";
-import { MIN_PANEL, PANEL_TABS, SidePanel, type PanelTab } from "./session/SidePanel";
+import { AssistantFeedback, UserActions } from "./session/MessageActions";
+import { MIN_PANEL, PANEL_TABS, SidePanel, type FileTarget, type PanelTab } from "./session/SidePanel";
+import { TurnChanges } from "./session/TurnChanges";
 import { TurnRail, turnAnchor } from "./session/TurnRail";
 import { foldTurn, groupTurns, type Shown } from "./session/turns";
 import { WorkFold } from "./session/WorkFold";
@@ -27,12 +29,22 @@ const m = defineMessages(
     heldOther: "This session is being driven by another Koder process (pid {pid}). You can read it here; to write, close it there first.",
     again: "Check again",
     copy: "Continue in a copy",
+    loadEarlier: "Load earlier",
+    loadingEarlier: "Loading…",
+    quote: "Quote",
+    continueGen: "Continue generating",
+    continuePrompt: "Continue from where you left off.",
   },
   {
     heldTerminal: "此会话正在终端中打开（进程 {pid}）。这里可以阅读；要在这里继续，请先在那边关闭它。",
     heldOther: "此会话正由另一个 Koder 进程驱动（进程 {pid}）。这里可以阅读；要在这里继续，请先在那边关闭它。",
     again: "重新检查",
     copy: "在副本中继续",
+    loadEarlier: "加载更早消息",
+    loadingEarlier: "加载中…",
+    quote: "引用",
+    continueGen: "继续生成",
+    continuePrompt: "请从刚才中断的地方继续完成。",
   },
 );
 
@@ -94,8 +106,11 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
   const [tab, setTabState] = useState<PanelTab>(storedTab);
   const [maximized, setMaximized] = useState(false);
   const [finding, setFinding] = useState(false);
-  const [edited, setEdited] = useState<{ text: string; nonce: number } | null>(null);
+  const [edited, setEdited] = useState<{ text: string; nonce: number; mode?: "replace" | "append" } | null>(null);
   const [revision, setRevision] = useState(0);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [fileTarget, setFileTarget] = useState<FileTarget | null>(null);
+  const [quote, setQuote] = useState<{ text: string; top: number; left: number } | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const column = useRef<HTMLDivElement>(null);
   const atTail = useRef(true);
@@ -161,7 +176,122 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
   useCommand("find", () => setFinding(true));
   useCommand("togglePanel", () => setPanel((open) => !open));
 
-  const insert = useCallback((text: string) => setEdited({ text, nonce: Date.now() }), []);
+  const insert = useCallback(
+    (text: string) => setEdited({ text, nonce: Date.now(), mode: "append" }),
+    [],
+  );
+
+  const openProjectFile = useCallback(
+    (rawPath: string, line?: number) => {
+      let path = rawPath.trim().replace(/^file:\/\//, "");
+      if (view.cwd) {
+        const prefix = view.cwd.endsWith("/") ? view.cwd : `${view.cwd}/`;
+        if (path.startsWith(prefix)) path = path.slice(prefix.length);
+      }
+      path = path.replace(/^\.\//, "");
+      if (!path) return;
+      setFileTarget({ path, line, nonce: Date.now() });
+      setTab("files");
+      setPanel(true);
+    },
+    [view.cwd],
+  );
+
+  const loadEarlier = useCallback(async () => {
+    if (loadingOlder || snapshot.omitted <= 0) return;
+    setLoadingOlder(true);
+    const element = scroller.current;
+    const prevHeight = element?.scrollHeight ?? 0;
+    const prevTop = element?.scrollTop ?? 0;
+    atTail.current = false;
+    try {
+      const page = await api.history(id, { before: snapshot.omitted, limit: 120 });
+      store.prependHistory(id, page.blocks, page.omitted);
+      requestAnimationFrame(() => {
+        if (element) element.scrollTop = prevTop + (element.scrollHeight - prevHeight);
+      });
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [id, loadingOlder, snapshot.omitted]);
+
+  const updateQuote = useCallback(() => {
+    const selection = window.getSelection();
+    const container = column.current;
+    if (!selection || selection.isCollapsed || !container) {
+      setQuote(null);
+      return;
+    }
+    const selectedText = selection.toString().trim();
+    if (!selectedText) {
+      setQuote(null);
+      return;
+    }
+    const anchor = selection.anchorNode;
+    const focus = selection.focusNode;
+    if (!anchor || !focus || !container.contains(anchor) || !container.contains(focus)) {
+      setQuote(null);
+      return;
+    }
+    try {
+      const rect = selection.getRangeAt(0).getBoundingClientRect();
+      if (!rect.width && !rect.height) {
+        setQuote(null);
+        return;
+      }
+      const top = Math.max(56, rect.top - 38);
+      const left = Math.min(window.innerWidth - 96, Math.max(24, rect.left + rect.width / 2));
+      setQuote({ text: selectedText.slice(0, 4000), top, left });
+    } catch {
+      setQuote(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    const dismiss = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) setQuote(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setQuote(null);
+    };
+    document.addEventListener("selectionchange", dismiss);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("selectionchange", dismiss);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+
+  const applyQuote = () => {
+    if (!quote) return;
+    const quoted =
+      quote.text
+        .split("\n")
+        .map((line) => `> ${line}`)
+        .join("\n") + "\n\n";
+    setEdited({ text: quoted, nonce: Date.now(), mode: "append" });
+    setQuote(null);
+    window.getSelection()?.removeAllRanges();
+  };
+
+  const jumpToTurn = useCallback((anchor: string) => {
+    const target = document.getElementById(anchor);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
+  const lastTurn = turns[turns.length - 1];
+  const lastBlock = blocks[blocks.length - 1];
+  const canContinue =
+    !running &&
+    !view.held &&
+    view.loaded &&
+    blocks.length > 0 &&
+    (Boolean(snapshot.exit?.error) ||
+      ["failed", "cancelled", "interrupted"].includes(lastTurn?.summary?.outcome ?? "") ||
+      (lastBlock?.kind === "notice" && (lastBlock.level === "error" || lastBlock.level === "warning")));
 
   if (view.missing) {
     return (
@@ -186,6 +316,8 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
         actions={
           block.kind === "user" ? (
             <UserActions session={id} blocks={blocks} block={block as UserBlock} busy={running} onOpen={onOpen} />
+          ) : block.kind === "assistant" ? (
+            <AssistantFeedback session={id} blockId={block.id} />
           ) : undefined
         }
       />
@@ -217,73 +349,122 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
       <div
         className="transcript"
         ref={scroller}
+        onMouseUp={updateQuote}
+        onKeyUp={updateQuote}
         onScroll={(event) => {
           const element = event.currentTarget;
           atTail.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
           setAway(!atTail.current);
+          if (quote) setQuote(null);
         }}
       >
         <div className="transcript-tools">
           {finding && <FindBar target={column} revision={blocks} onClose={() => setFinding(false)} />}
           <TurnRail turns={turns} scroller={scroller} />
         </div>
-        <DetailContext.Provider value={prefs.detail}>
-          <div className="column" ref={column} key={prefs.detail} data-detail={prefs.detail}>
-            {!view.loaded && (
-              <div className="skeleton-list tall" aria-label={t("session.loading")}>
-                {[52, 86, 74, 40, 90, 66].map((size) => (
-                  <span key={size} style={{ width: `${size}%` }} />
-                ))}
-              </div>
-            )}
-            {snapshot.omitted > 0 && (
-              <p className="notice" data-level="info">
-                {t("session.olderOmitted", { count: snapshot.omitted })}
-              </p>
-            )}
-            {turns.map((turn, index) => {
-              const live = running && !turn.summary && index === turns.length - 1;
-              const folded = prefs.detail === "compact" ? foldTurn(turn, live) : null;
-              return (
-                <section
-                  key={turn.key}
-                  className="turn"
-                  id={turn.user ? turnAnchor(turn) : undefined}
-                  data-turn={turn.user ? turn.number : undefined}
-                >
-                  {turn.user && render(turn.user)}
-                  {folded ? (
-                    <>
-                      <WorkFold steps={folded.steps} elapsed={turn.summary?.elapsed} live={live}>
-                        {folded.work.map(render)}
-                      </WorkFold>
-                      {folded.rest.map(render)}
-                    </>
-                  ) : (
-                    turn.body.map(render)
-                  )}
-                  {turn.summary && render(turn.summary)}
-                </section>
-              );
-            })}
-            {snapshot.activity && running && !request && (
-              <p className="activity" role="status">
-                <span className="pulse" aria-hidden />
-                <span>{snapshot.activity.word}</span>
-                <span className="mono num">
-                  {[snapshot.activity.elapsed, ...snapshot.activity.detail].filter(Boolean).join(" · ")}
-                </span>
-              </p>
-            )}
-            {snapshot.exit && (
-              <p className="notice" data-level={snapshot.exit.error ? "error" : "info"}>
-                {snapshot.exit.error
-                  ? t("session.exitedError", { error: snapshot.exit.error })
-                  : t("session.exited")}
-              </p>
-            )}
-          </div>
-        </DetailContext.Provider>
+        <FileOpenContext.Provider value={view.cwd ? openProjectFile : null}>
+          <DetailContext.Provider value={prefs.detail}>
+            <div className="column" ref={column} key={prefs.detail} data-detail={prefs.detail}>
+              {!view.loaded && (
+                <div className="skeleton-list tall" aria-label={t("session.loading")}>
+                  {[52, 86, 74, 40, 90, 66].map((size) => (
+                    <span key={size} style={{ width: `${size}%` }} />
+                  ))}
+                </div>
+              )}
+              {snapshot.omitted > 0 && (
+                <div className="history-omitted" role="status">
+                  <span>{t("session.olderOmitted", { count: snapshot.omitted })}</span>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={loadingOlder}
+                    onClick={() => void loadEarlier()}
+                  >
+                    <History size={13} strokeWidth={1.75} aria-hidden />
+                    {m(loadingOlder ? "loadingEarlier" : "loadEarlier")}
+                  </button>
+                </div>
+              )}
+              {turns.map((turn, index) => {
+                const live = running && !turn.summary && index === turns.length - 1;
+                const folded = prefs.detail === "compact" ? foldTurn(turn, live) : null;
+                return (
+                  <section
+                    key={turn.key}
+                    className="turn"
+                    id={turn.user ? turnAnchor(turn) : undefined}
+                    data-turn={turn.user ? turn.number : undefined}
+                  >
+                    {turn.user && render(turn.user)}
+                    {folded ? (
+                      <>
+                        <WorkFold steps={folded.steps} elapsed={turn.summary?.elapsed} live={live}>
+                          {folded.work.map(render)}
+                        </WorkFold>
+                        {folded.rest.map(render)}
+                      </>
+                    ) : (
+                      turn.body.map(render)
+                    )}
+                    <TurnChanges
+                      body={turn.body}
+                      cwd={view.cwd}
+                      onOpenFile={view.cwd ? (path) => openProjectFile(path) : undefined}
+                      onReview={() => {
+                        setTab("review");
+                        setPanel(true);
+                      }}
+                    />
+                    {turn.summary && render(turn.summary)}
+                  </section>
+                );
+              })}
+              {snapshot.activity && running && !request && (
+                <p className="activity" role="status">
+                  <span className="pulse" aria-hidden />
+                  <span>{snapshot.activity.word}</span>
+                  <span className="mono num">
+                    {[snapshot.activity.elapsed, ...snapshot.activity.detail].filter(Boolean).join(" · ")}
+                  </span>
+                </p>
+              )}
+              {snapshot.exit && (
+                <p className="notice" data-level={snapshot.exit.error ? "error" : "info"}>
+                  {snapshot.exit.error
+                    ? t("session.exitedError", { error: snapshot.exit.error })
+                    : t("session.exited")}
+                </p>
+              )}
+              {canContinue && (
+                <div className="continue-bar">
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    onClick={() =>
+                      void api.submit(id, m("continuePrompt")).catch((error) => toast(errorText(error), "error"))
+                    }
+                  >
+                    <RotateCcw size={13} strokeWidth={1.8} aria-hidden />
+                    {m("continueGen")}
+                  </button>
+                </div>
+              )}
+            </div>
+          </DetailContext.Provider>
+        </FileOpenContext.Provider>
+        {quote && (
+          <button
+            type="button"
+            className="quote-pop"
+            style={{ top: `${quote.top}px`, left: `${quote.left}px` }}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={applyQuote}
+          >
+            <Quote size={12} strokeWidth={2} aria-hidden />
+            {m("quote")}
+          </button>
+        )}
       </div>
       <div className="dock">
         {away && (
@@ -368,6 +549,8 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
           onClose={() => setPanel(false)}
           onInsert={insert}
           onCommand={(command) => void api.submit(id, command).catch((error) => toast(errorText(error), "error"))}
+          targetFile={fileTarget}
+          onJumpTurn={jumpToTurn}
         />
       )}
     </main>

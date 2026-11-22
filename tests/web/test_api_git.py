@@ -512,3 +512,32 @@ async def test_push_without_remote_and_branch_scope_without_base_refuse_locally(
     # Push with set_upstream when no remote is configured refuses locally with 409 (no network).
     no_remote = await api.post("/api/git/push", json={"cwd": str(solo), "set_upstream": True})
     assert no_remote.status == 409 and "no remote" in (await no_remote.json())["error"]
+
+
+@pytest.mark.asyncio
+async def test_generate_commit_and_pr_messages(api):
+    _init_repo(api.project)
+
+    # Clean tree returns 409
+    empty = await api.post("/api/git/generate-message", json={"kind": "commit"})
+    assert empty.status == 409
+
+    # Invalid kind returns 400
+    bad = await api.post("/api/git/generate-message", json={"kind": "release"})
+    assert bad.status == 400
+
+    # Uncommitted file generates a conventional commit message & structured PR summary
+    _write(api.project / "auth", "pkce.py", "def verify():\n    return True\n")
+    commit_resp = await api.post("/api/git/generate-message", json={"kind": "commit"})
+    assert commit_resp.status == 200
+    commit_data = await commit_resp.json()
+    assert commit_data["kind"] == "commit"
+    assert commit_data["message"].startswith("feat(auth):")
+    assert "pkce.py" in commit_data["message"]
+
+    pr_resp = await api.post("/api/git/generate-message", json={"kind": "pr"})
+    assert pr_resp.status == 200
+    pr_data = await pr_resp.json()
+    assert pr_data["kind"] == "pr"
+    assert pr_data["title"]
+    assert "auth/pkce.py" in pr_data["body"]

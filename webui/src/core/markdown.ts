@@ -27,8 +27,73 @@ renderer.code = ({ text, lang }: Tokens.Code) => {
   return `<figure class="code"${diagram}>${label}<button class="code-copy" type="button" data-copy></button><pre><code>${body}</code></pre></figure>`;
 };
 
-renderer.link = ({ href, text }: Tokens.Link) =>
-  `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer noopener">${text}</a>`;
+const FILE_BASENAMES = new Set(["Makefile", "Dockerfile", "Jenkinsfile", "Procfile", "Vagrantfile", "README", "LICENSE"]);
+const FILE_EXT = /^[a-z0-9]{1,8}$/i;
+const URL_SCHEME = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:mailto|data|javascript|vbscript|tel|blob):)/i;
+
+/** Parse a `path:line`, `path#L10-L20`, or local `file://` reference for quick-jump to Files. */
+export function parseFileRef(raw: string, requireLine: boolean): { path: string; line?: number } | null {
+  let text = raw.trim();
+  if (!text || /\s/.test(text)) return null;
+  let isFileUri = false;
+  if (text.startsWith("file://")) {
+    isFileUri = true;
+    try {
+      text = decodeURIComponent(text.slice("file://".length));
+    } catch {
+      text = text.slice("file://".length);
+    }
+  } else if (URL_SCHEME.test(text) || text.startsWith("#")) {
+    return null;
+  }
+
+  let line: number | undefined;
+  let path = text;
+  const hashLine = /^(.*?)#L(\d+)(?:-L?\d+)?$/i.exec(path);
+  if (hashLine) {
+    path = hashLine[1];
+    line = Number(hashLine[2]);
+  } else {
+    const colonLine = /^(.*?):L?(\d+)(?::\d+|-\d+)?$/i.exec(path);
+    if (colonLine) {
+      path = colonLine[1];
+      line = Number(colonLine[2]);
+    }
+  }
+
+  if (requireLine && (!line || line < 1)) return null;
+  if (!path || path.endsWith("/") || path.includes("..")) return null;
+  // Reject host:port or numeric timestamps like 12:30 or localhost:8080.
+  const base = path.split("/").pop() ?? "";
+  if (!base || /^\d+(?:\.\d+)*$/.test(base) || base === "localhost") return null;
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1) : "";
+  const looksLikeFile =
+    isFileUri ||
+    FILE_BASENAMES.has(base) ||
+    (dot > 0 && FILE_EXT.test(ext) && !/^\d+$/.test(ext));
+  if (!looksLikeFile) return null;
+  if (line !== undefined && (!Number.isFinite(line) || line < 1)) return null;
+  return { path, line };
+}
+
+renderer.codespan = ({ text }: Tokens.Codespan) => {
+  const ref = parseFileRef(text, true);
+  if (ref) {
+    const lineAttr = ref.line ? ` data-file-line="${ref.line}"` : "";
+    return `<button type="button" class="md-file-ref" data-file-ref="${escapeHtml(ref.path)}"${lineAttr}><code>${escapeHtml(text)}</code></button>`;
+  }
+  return `<code>${escapeHtml(text)}</code>`;
+};
+
+renderer.link = ({ href, text }: Tokens.Link) => {
+  const ref = parseFileRef(href, false);
+  if (ref) {
+    const lineAttr = ref.line ? ` data-file-line="${ref.line}"` : "";
+    return `<button type="button" class="md-file-ref md-file-link" data-file-ref="${escapeHtml(ref.path)}"${lineAttr}>${text}</button>`;
+  }
+  return `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer noopener">${text}</a>`;
+};
 
 renderer.table = function (token: Tokens.Table) {
   const cell = (c: Tokens.TableCell, tag: string) =>
@@ -80,7 +145,7 @@ function renderBlock(raw: string): string {
   const cached = cache.get(raw);
   if (cached !== undefined) return cached;
   const html = DOMPurify.sanitize(marked.parse(raw, { async: false }) as string, {
-    ADD_ATTR: ["target", "data-copy", "data-diagram", "data-tex", "data-display"],
+    ADD_ATTR: ["target", "data-copy", "data-diagram", "data-tex", "data-display", "data-file-ref", "data-file-line"],
   });
   if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
   cache.set(raw, html);

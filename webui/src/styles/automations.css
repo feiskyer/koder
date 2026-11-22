@@ -20,6 +20,13 @@
   padding: var(--space-5) var(--space-5) var(--space-7);
 }
 
+.auto-body > .empty {
+  padding: var(--space-5);
+  border: 1px dashed var(--rule-strong);
+  border-radius: var(--radius-3);
+  background: var(--paper-2);
+}
+
 .auto-lead {
   max-width: 68ch;
   color: var(--ink-2);
@@ -54,7 +61,7 @@
 .auto-templates {
   display: grid;
   gap: var(--space-3);
-  padding: var(--space-4);
+  padding: var(--space-4) var(--space-5);
   border: 1px solid var(--rule);
   border-radius: var(--radius-3);
   background: var(--paper-2);
@@ -80,26 +87,30 @@
 .auto-template-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 
 .auto-template-card {
   display: grid;
   align-content: start;
-  gap: var(--space-1);
+  gap: 6px;
   min-width: 0;
-  padding: var(--space-3);
+  padding: 14px 16px;
   border: 1px solid var(--rule);
-  border-radius: var(--radius-2);
+  border-radius: var(--radius-3);
   background: var(--paper);
+  box-shadow: var(--shadow-sm);
   text-align: left;
   transition:
     border-color var(--fast),
-    background var(--fast);
+    box-shadow var(--fast),
+    transform var(--fast);
 }
 
 .auto-template-card:hover {
-  border-color: var(--ink);
+  border-color: var(--rule-strong);
+  box-shadow: var(--shadow);
+  transform: translateY(-1px);
 }
 
 .auto-template-top {

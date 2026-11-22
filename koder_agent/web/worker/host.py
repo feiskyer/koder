@@ -31,7 +31,7 @@ from koder_agent.ui.interactions import InputPort, InputRequest
 from koder_agent.ui.panels.approvals import ApprovalPrompt, OptionPrompt, decision_record
 from koder_agent.utils.async_tasks import await_owned_task
 
-from ..history import project_history
+from ..history import display_user_text, project_history
 from ..protocol import clip
 from .channel import Channel
 from .render import render_ansi
@@ -334,13 +334,13 @@ class WebHost:
     # -- submissions -----------------------------------------------------------
 
     def _echo_user(self, text: str, *, images: int = 0, steer: bool = False) -> None:
-        self._put_block("user", text=text, images=images, steer=steer)
+        self._put_block("user", text=display_user_text(text), images=images, steer=steer)
 
     def submit(self, text: str, *, images: list[str] | None = None) -> None:
         if not self.accepting or not text.strip():
             return
         images = [str(path) for path in images or [] if path]
-        self.prompt.remember_input(text)
+        self.prompt.remember_input(display_user_text(text))
         if self.busy:
             if images:
                 self.emit("notice", text="Images attach to a new turn; the text was queued.")

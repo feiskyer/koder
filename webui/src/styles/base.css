@@ -110,16 +110,52 @@ pre,
 
 kbd {
   display: inline-block;
-  min-width: 1.5em;
-  padding: 0 0.4em;
-  border: 1px solid var(--rule-strong);
+  min-width: 1.55em;
+  padding: 1px 6px;
+  border: 1px solid var(--rule);
   border-bottom-width: 2px;
-  border-radius: var(--radius-2);
-  background: var(--paper);
+  border-radius: 5px;
+  background: var(--paper-2);
   color: var(--ink-2);
+  font-family: var(--font-mono);
   font-size: var(--text-xs);
-  line-height: 1.5;
+  line-height: 1.45;
   text-align: center;
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Whisper-quiet warm scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--rule);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--rule-strong);
 }
 
 .sr-only {

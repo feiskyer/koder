@@ -1,18 +1,50 @@
-import { ArrowUp, BookTemplate, CornerDownLeft, FileText, Mic, Paperclip, Pencil, Square, X } from "lucide-react";
+import {
+  ArrowUp,
+  AtSign,
+  BookTemplate,
+  CornerDownLeft,
+  FileText,
+  Keyboard,
+  ListTodo,
+  Mic,
+  Minimize2,
+  Paperclip,
+  Pencil,
+  Plus,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type ImageUpload } from "../core/api";
+import { api } from "../core/api";
 import { useCommand } from "../core/commands";
-import { usePrefs } from "../core/prefs";
+import { setPrefs, usePrefs } from "../core/prefs";
 import type { Command, Completion, QueueEntry, Status } from "../core/types";
 import { defineMessages, t, useLang } from "../i18n";
 import { Menu } from "../ui/Menu";
+import {
+  applyCompletion,
+  fileSize,
+  insertTrigger,
+  MAX_FILE_BYTES,
+  readFile,
+  readImage,
+  wantsCompletion,
+  type Attachment,
+  type FileAttachment,
+} from "./composer/shared";
+import { TemplateManager } from "./composer/TemplateManager";
 import { useDictation } from "./composer/useDictation";
 import { initialVim, vimKey } from "./composer/vim";
 import { ContextRing } from "./session/ContextRing";
-import { ModePicker, ModelPicker } from "./session/Pickers";
+import { EffortPicker, ModePicker, ModelPicker } from "./session/Pickers";
 
 const cm = defineMessages(
   {
+    add: "Add files, mentions, commands or options",
+    mention: "Mention file or agent",
+    slashCmd: "Commands & skills",
     templates: "Prompt templates",
     tplReview: "Review changes",
     tplReviewBody: "Review the uncommitted changes in this repository. Focus on bugs, edge cases, and missing tests.",
@@ -22,6 +54,11 @@ const cm = defineMessages(
     tplExplainBody: "Walk me through the architecture, key files, and data flow of this component.",
     tplRefactor: "Plan a refactor",
     tplRefactorBody: "Propose a minimal, step-by-step refactoring plan before editing any files.",
+    manageTemplates: "Manage templates…",
+    moreGroup: "Input & session",
+    vimKeys: "Vim keys",
+    compact: "Compact conversation",
+    shortcuts: "Keyboard shortcuts",
     steerNow: "Send now (interrupt)",
     voiceStart: "Voice dictation",
     voiceStop: "Stop recording ({sec}s)",
@@ -29,6 +66,9 @@ const cm = defineMessages(
     voiceDisabled: "Voice dictation is off (Settings › Voice)",
   },
   {
+    add: "添加附件、引用、命令或更多选项",
+    mention: "引用文件或代理",
+    slashCmd: "命令与技能",
     templates: "提示模板",
     tplReview: "审查代码改动",
     tplReviewBody: "审查当前仓库未提交的改动，重点关注潜在缺陷、边界情况与遗漏的测试。",
@@ -38,6 +78,11 @@ const cm = defineMessages(
     tplExplainBody: "梳理此模块的整体架构、核心文件与数据流。",
     tplRefactor: "规划重构方案",
     tplRefactorBody: "先给出分步、最小化的重构方案，确认后再修改文件。",
+    manageTemplates: "管理模板…",
+    moreGroup: "输入与会话",
+    vimKeys: "Vim 键位",
+    compact: "压缩对话",
+    shortcuts: "快捷键",
     steerNow: "立即打断发送",
     voiceStart: "语音听写",
     voiceStop: "停止录音（{sec}s）",
@@ -53,13 +98,33 @@ const TEMPLATES = [
   ["tplRefactor", "tplRefactorBody"],
 ] as const;
 
+const DRAFT_PREFIX = "koder.draft.";
+
+function readDraft(session: string): string {
+  try {
+    return localStorage.getItem(`${DRAFT_PREFIX}${session}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeDraft(session: string, text: string) {
+  try {
+    const key = `${DRAFT_PREFIX}${session}`;
+    if (text) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
 interface Props {
   session: string;
   cwd?: string | null;
   running: boolean;
   queue: QueueEntry[];
   suggestion: string;
-  prefill: { text: string; nonce: number } | null;
+  prefill: { text: string; nonce: number; mode?: "replace" | "append" } | null;
   commands: Command[];
   /** Messages already sent in this session, oldest first. */
   history: string[];
@@ -68,46 +133,6 @@ interface Props {
   modes: string[];
   onShortcuts: () => void;
   disabled?: boolean;
-}
-
-interface Attachment extends ImageUpload {
-  url: string;
-}
-
-interface FileAttachment extends ImageUpload {
-  size: number;
-}
-
-const MAX_FILE_BYTES = 20 * 1024 * 1024;
-
-function readFile(file: File): Promise<FileAttachment> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onload = () => {
-      const url = String(reader.result);
-      resolve({ name: file.name || "file", data: url.slice(url.indexOf(",") + 1), size: file.size });
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
-function fileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function readImage(file: File): Promise<Attachment> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onload = () => {
-      const url = String(reader.result);
-      resolve({ name: file.name || "pasted.png", data: url.slice(url.indexOf(",") + 1), url });
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 export function Composer({
@@ -127,7 +152,8 @@ export function Composer({
   useLang();
   const prefs = usePrefs();
   useCommand("focusComposer", () => area.current?.focus());
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => readDraft(session));
+  const [managingTemplates, setManagingTemplates] = useState(false);
   const [images, setImages] = useState<Attachment[]>([]);
   const [files, setFiles] = useState<FileAttachment[]>([]);
   const [vim, setVim] = useState(initialVim);
@@ -144,6 +170,24 @@ export function Composer({
   const picker = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
   const warmed = useRef(false);
+  const lastSession = useRef(session);
+
+  // Restore saved draft when switching between sessions.
+  useEffect(() => {
+    if (lastSession.current !== session) {
+      lastSession.current = session;
+      warmed.current = false;
+      setText(readDraft(session));
+      setItems([]);
+      setRecall(null);
+      setError("");
+    }
+  }, [session]);
+
+  // Persist draft per session so switching views or reloading never loses work.
+  useEffect(() => {
+    writeDraft(session, text);
+  }, [session, text]);
 
   const dictation = useDictation({
     cwd,
@@ -156,7 +200,15 @@ export function Composer({
 
   useEffect(() => {
     if (prefill) {
-      setText(prefill.text);
+      if (prefill.mode === "append") {
+        setText((prev) => {
+          if (!prev) return prefill.text;
+          const sep = prefill.text.startsWith("> ") ? "\n\n" : /\s$/.test(prev) ? "" : " ";
+          return `${prev}${sep}${prefill.text}`;
+        });
+      } else {
+        setText(prefill.text);
+      }
       area.current?.focus();
     }
   }, [prefill?.nonce]);
@@ -178,39 +230,54 @@ export function Composer({
 
   const complete = useCallback(
     (value: string, cursor: number) => {
-      const head = value.slice(0, cursor);
-      const wants = /(^\/\S*$)|(@\S*$)|(^!\S.*$)/.test(head);
+      const prefix = value.slice(0, cursor);
       const mine = ++ticket.current;
-      if (!wants) {
+      if (!wantsCompletion(prefix)) {
         setItems([]);
         return;
       }
-      void api
-        .complete(session, head)
+      const query = status.model
+        ? api.complete(session, prefix).catch(() => api.completeGlobal(prefix, cwd ?? undefined, session))
+        : api.completeGlobal(prefix, cwd ?? undefined, session);
+      void query
         .then((found) => {
           if (mine !== ticket.current) return; // A newer keystroke owns the menu.
-          setItems(found.slice(0, 12));
+          setItems(found.slice(0, 15));
           setActive(0);
           setChosen(false);
         })
-        .catch(() => setItems([]));
+        .catch(() => {
+          if (mine === ticket.current) setItems([]);
+        });
     },
-    [session],
+    [session, cwd, status.model],
   );
+
+  const triggerSymbol = (symbol: "@" | "/") => {
+    const element = area.current;
+    const cursor = element ? element.selectionStart : text.length;
+    const { next, cursor: at } = insertTrigger(text, cursor, symbol);
+    setText(next);
+    setHead(next.slice(0, at));
+    warm();
+    complete(next, at);
+    requestAnimationFrame(() => {
+      element?.focus();
+      element?.setSelectionRange(at, at);
+    });
+  };
 
   const accept = (item: Completion) => {
     const element = area.current!;
     const cursor = element.selectionStart;
-    const start = cursor + item.start;
-    const slash = text.startsWith("/") && start <= 1;
-    const insert = slash ? `/${item.text} ` : item.text;
-    const next = text.slice(0, slash ? 0 : start) + insert + text.slice(cursor);
+    const { next, cursor: at, drillDown } = applyCompletion(text, cursor, item);
     setText(next);
-    setItems([]);
+    setHead(next.slice(0, at));
+    if (!drillDown) setItems([]);
     requestAnimationFrame(() => {
-      const at = (slash ? 0 : start) + insert.length;
       element.setSelectionRange(at, at);
       element.focus();
+      if (drillDown) complete(next, at);
     });
   };
 
@@ -344,13 +411,16 @@ export function Composer({
   };
 
   const steering = queue.some((entry) => !entry.held);
+  const planActive = Boolean(status.plan_mode || status.permission_mode === "plan");
+  const canSend = Boolean(text.trim()) && !disabled;
+
   return (
     <div className="composer">
       {items.length > 0 && (
         <ul className="completions" role="listbox">
           {items.map((item, index) => (
             <li key={`${item.text}:${index}`} role="option" aria-selected={highlighted && index === active}>
-              <button onMouseDown={(event) => (event.preventDefault(), accept(item))}>
+              <button type="button" onMouseDown={(event) => (event.preventDefault(), accept(item))}>
                 <span className="mono">{item.display}</span>
                 <span className="completion-meta">{item.meta}</span>
               </button>
@@ -359,6 +429,16 @@ export function Composer({
         </ul>
       )}
       {(error || dictation.error) && <p className="inline-error">{error || dictation.error}</p>}
+      <input
+        ref={picker}
+        type="file"
+        multiple
+        hidden
+        onChange={(event) => {
+          void addFiles(event.target.files ?? []);
+          event.target.value = "";
+        }}
+      />
       <div
         className="composer-box"
         data-shell={text.startsWith("!") || undefined}
@@ -381,6 +461,7 @@ export function Composer({
               <li key={index}>
                 <img src={image.url} alt={image.name} />
                 <button
+                  type="button"
                   className="icon-btn"
                   aria-label={t("queue.remove")}
                   onClick={() => setImages(images.filter((_, i) => i !== index))}
@@ -399,6 +480,7 @@ export function Composer({
                 <span className="mono">{file.name}</span>
                 <span className="mono num">{fileSize(file.size)}</span>
                 <button
+                  type="button"
                   className="icon-btn"
                   aria-label={t("queue.remove")}
                   onClick={() => setFiles(files.filter((_, i) => i !== index))}
@@ -411,7 +493,7 @@ export function Composer({
         )}
         <textarea
           ref={area}
-          rows={1}
+          rows={2}
           value={text}
           disabled={disabled}
           placeholder={
@@ -433,109 +515,180 @@ export function Composer({
           onPaste={(event) => void addFiles(event.clipboardData.files)}
         />
         <div className="composer-row">
-          <button
-            className="icon-btn"
-            aria-label={t("composer.attach")}
-            title={t("composer.attach")}
-            onClick={() => picker.current?.click()}
-          >
-            <Paperclip size={16} strokeWidth={1.75} />
-          </button>
-          <input
-            ref={picker}
-            type="file"
-            multiple
-            hidden
-            onChange={(event) => {
-              void addFiles(event.target.files ?? []);
-              event.target.value = "";
-            }}
-          />
-          <button
-            className="icon-btn dictation-btn"
-            type="button"
-            disabled={disabled || (!dictation.available && dictation.state === "idle")}
-            data-recording={dictation.state === "recording" || undefined}
-            data-transcribing={dictation.state === "transcribing" || undefined}
-            aria-label={
-              dictation.state === "recording"
-                ? cm("voiceStop", { sec: dictation.elapsed })
-                : dictation.state === "transcribing"
-                  ? cm("voiceWorking")
-                  : cm("voiceStart")
-            }
-            title={
-              dictation.state === "recording"
-                ? cm("voiceStop", { sec: dictation.elapsed })
-                : dictation.state === "transcribing"
-                  ? cm("voiceWorking")
-                  : dictation.available
-                    ? cm("voiceStart")
-                    : dictation.reason || cm("voiceDisabled")
-            }
-            onClick={() => void dictation.toggle()}
-          >
-            <Mic size={15} strokeWidth={1.75} />
-          </button>
-          <ModelPicker session={session} status={status} />
-          <ModePicker session={session} status={status} modes={modes} />
-          <Menu
-            className="icon-btn"
-            label={cm("templates")}
-            groups={[
-              {
-                title: cm("templates"),
-                items: TEMPLATES.map(([titleKey, bodyKey]) => ({
-                  label: cm(titleKey),
-                  onSelect: () => {
-                    const snippet = cm(bodyKey);
-                    setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet));
-                    area.current?.focus();
-                  },
-                })),
-              },
-            ]}
-          >
-            <BookTemplate size={15} strokeWidth={1.75} />
-          </Menu>
-          {status.context && (
-            <ContextRing
-              context={status.context}
-              disabled={running}
-              onCompact={() => void api.submit(session, "/compact")}
-            />
-          )}
-          <span className="hint">
-            {prefs.vim && vim.mode === "normal"
-              ? t("composer.hintVim")
-              : text.startsWith("!")
-                ? t("composer.hintShell")
-                : !running
-                  ? t(prefs.sendKey === "mod-enter" ? "composer.hintIdleMod" : "composer.hintIdle")
-                  : steering
-                    ? t("composer.hintSteer")
-                    : t("composer.hintRunning")}
-          </span>
-          {running && (
-            <button
-              className="btn btn-stop"
-              onClick={() => void api.interrupt(session, false)}
-              title={steering ? t("composer.stopAndSend") : t("composer.stop")}
+          <div className="composer-left">
+            <Menu
+              align="left"
+              className="composer-icon-btn composer-plus"
+              label={cm("add")}
+              disabled={disabled}
+              groups={[
+                {
+                  items: [
+                    {
+                      label: t("composer.attach"),
+                      icon: <Paperclip size={14} strokeWidth={1.75} aria-hidden />,
+                      onSelect: () => picker.current?.click(),
+                    },
+                    {
+                      label: cm("mention"),
+                      icon: <AtSign size={14} strokeWidth={1.75} aria-hidden />,
+                      hint: "@",
+                      onSelect: () => triggerSymbol("@"),
+                    },
+                    {
+                      label: cm("slashCmd"),
+                      icon: <Terminal size={14} strokeWidth={1.75} aria-hidden />,
+                      hint: "/",
+                      onSelect: () => triggerSymbol("/"),
+                    },
+                  ],
+                },
+                {
+                  title: cm("templates"),
+                  items: [
+                    ...prefs.promptTemplates.map((tpl) => ({
+                      label: tpl.title,
+                      icon: <BookTemplate size={14} strokeWidth={1.75} aria-hidden />,
+                      onSelect: () => {
+                        setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${tpl.body}` : tpl.body));
+                        area.current?.focus();
+                      },
+                    })),
+                    ...TEMPLATES.map(([titleKey, bodyKey]) => ({
+                      label: cm(titleKey),
+                      icon: <BookTemplate size={14} strokeWidth={1.75} aria-hidden />,
+                      onSelect: () => {
+                        const snippet = cm(bodyKey);
+                        setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet));
+                        area.current?.focus();
+                      },
+                    })),
+                    {
+                      label: cm("manageTemplates"),
+                      icon: <SlidersHorizontal size={14} strokeWidth={1.75} aria-hidden />,
+                      onSelect: () => setManagingTemplates(true),
+                    },
+                  ],
+                },
+                {
+                  title: cm("moreGroup"),
+                  items: [
+                    {
+                      label: cm("compact"),
+                      icon: <Minimize2 size={14} strokeWidth={1.75} aria-hidden />,
+                      disabled: running,
+                      onSelect: () => void api.submit(session, "/compact"),
+                    },
+                    {
+                      label: cm("shortcuts"),
+                      icon: <Keyboard size={14} strokeWidth={1.75} aria-hidden />,
+                      hint: "?",
+                      onSelect: onShortcuts,
+                    },
+                  ],
+                },
+                {
+                  items: [
+                    {
+                      label: cm("vimKeys"),
+                      checked: prefs.vim,
+                      onSelect: () => setPrefs({ vim: !prefs.vim }),
+                    },
+                  ],
+                },
+              ]}
             >
-              <Square size={11} strokeWidth={0} fill="currentColor" />
-              {t("composer.stop")}
+              <Plus size={16} strokeWidth={1.9} />
+            </Menu>
+            <ModelPicker session={session} status={status} />
+            <EffortPicker session={session} status={status} />
+            <ModePicker session={session} status={status} modes={modes} />
+            {status.permission_mode && (
+              <button
+                type="button"
+                className="composer-icon-btn"
+                data-active={planActive || undefined}
+                disabled={disabled}
+                aria-pressed={planActive}
+                aria-label={t(planActive ? "menu.leavePlan" : "menu.enterPlan")}
+                title={t(planActive ? "menu.leavePlan" : "menu.enterPlan")}
+                onClick={() => void api.submit(session, "/plan")}
+              >
+                <ListTodo size={15} strokeWidth={1.75} />
+              </button>
+            )}
+            {prefs.vim && vim.mode === "normal" && <span className="composer-badge mono">NORMAL</span>}
+            {text.startsWith("!") && <span className="composer-badge mono">SHELL</span>}
+          </div>
+          <div className="composer-right">
+            {status.context && (
+              <ContextRing
+                context={status.context}
+                disabled={running}
+                onCompact={() => void api.submit(session, "/compact")}
+              />
+            )}
+            <button
+              className="composer-icon-btn dictation-btn"
+              type="button"
+              disabled={disabled || (!dictation.available && dictation.state === "idle")}
+              data-recording={dictation.state === "recording" || undefined}
+              data-transcribing={dictation.state === "transcribing" || undefined}
+              aria-label={
+                dictation.state === "recording"
+                  ? cm("voiceStop", { sec: dictation.elapsed })
+                  : dictation.state === "transcribing"
+                    ? cm("voiceWorking")
+                    : cm("voiceStart")
+              }
+              title={
+                dictation.state === "recording"
+                  ? cm("voiceStop", { sec: dictation.elapsed })
+                  : dictation.state === "transcribing"
+                    ? cm("voiceWorking")
+                    : dictation.available
+                      ? cm("voiceStart")
+                      : dictation.reason || cm("voiceDisabled")
+              }
+              onClick={() => void dictation.toggle()}
+            >
+              <Mic size={16} strokeWidth={1.75} />
+              {dictation.state === "recording" && <span className="dictation-sec mono num">{dictation.elapsed}s</span>}
             </button>
-          )}
-          <button
-            className="btn btn-primary btn-send"
-            disabled={!text.trim() || disabled}
-            onClick={() => void send()}
-          >
-            <ArrowUp size={15} strokeWidth={2} />
-            {running ? t("composer.queue") : t("composer.send")}
-          </button>
+            {running && (
+              <button
+                type="button"
+                className="btn-stop composer-circle"
+                onClick={() => void api.interrupt(session, false)}
+                aria-label={steering ? t("composer.stopAndSend") : t("composer.stop")}
+                title={steering ? t("composer.stopAndSend") : t("composer.stop")}
+              >
+                <Square size={11} strokeWidth={0} fill="currentColor" />
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-send composer-circle"
+              data-ready={canSend || undefined}
+              disabled={!canSend}
+              aria-label={running ? t("composer.queue") : t("composer.send")}
+              title={running ? t("composer.queue") : t("composer.send")}
+              onClick={() => void send()}
+            >
+              <ArrowUp size={16} strokeWidth={2.2} />
+            </button>
+          </div>
         </div>
       </div>
+      {managingTemplates && (
+        <TemplateManager
+          onClose={() => setManagingTemplates(false)}
+          onInsert={(snippet) => {
+            setText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}` : snippet));
+            area.current?.focus();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -557,12 +710,12 @@ export function QueueStrip({ session, queue, running, onEdit }: QueueProps) {
       <header>
         <span>{t(label, { count: queue.length })}</span>
         {running && (
-          <button className="link" onClick={() => void api.interrupt(session, true)}>
+          <button type="button" className="link" onClick={() => void api.interrupt(session, true)}>
             {cm("steerNow")}
           </button>
         )}
         {held && !running && (
-          <button className="link" onClick={() => void api.queue(session, "send")}>
+          <button type="button" className="link" onClick={() => void api.queue(session, "send")}>
             {t("queue.sendNow")}
           </button>
         )}
@@ -573,6 +726,7 @@ export function QueueStrip({ session, queue, running, onEdit }: QueueProps) {
             <span>{entry.text}</span>
             {running && (
               <button
+                type="button"
                 className="icon-btn"
                 aria-label={cm("steerNow")}
                 title={cm("steerNow")}
@@ -582,6 +736,7 @@ export function QueueStrip({ session, queue, running, onEdit }: QueueProps) {
               </button>
             )}
             <button
+              type="button"
               className="icon-btn"
               aria-label={t("queue.edit")}
               title={t("queue.edit")}
@@ -594,12 +749,13 @@ export function QueueStrip({ session, queue, running, onEdit }: QueueProps) {
               <Pencil size={12} strokeWidth={2} />
             </button>
             <button
+              type="button"
               className="icon-btn"
               aria-label={t("queue.remove")}
               title={t("queue.remove")}
               onClick={() => void api.queue(session, "remove", entry.id)}
             >
-              <X size={13} strokeWidth={2} />
+              <X size={12} strokeWidth={2} />
             </button>
           </li>
         ))}

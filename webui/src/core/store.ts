@@ -337,6 +337,29 @@ class Store {
     this.emit();
   }
 
+  /** Prepend a page of earlier history blocks without disturbing newer blocks. */
+  prependHistory(id: string, older: Block[], omitted: number) {
+    const view = this.session(id);
+    const byId = this.byId.get(id) ?? new Map<string, Block>();
+    const order = this.order.get(id) ?? [];
+    this.byId.set(id, byId);
+    this.order.set(id, order);
+    const added: string[] = [];
+    for (const block of older) {
+      if (byId.has(block.id)) continue;
+      byId.set(block.id, block);
+      added.push(block.id);
+    }
+    if (added.length) order.unshift(...added);
+    const snapshot = { ...view.snapshot, omitted };
+    this.sessions.set(id, {
+      ...view,
+      blocks: this.materialize(id),
+      snapshot,
+    });
+    this.emit();
+  }
+
   private arrive(id: string) {
     const text = this.arrivals.get(id);
     if (!text) return;

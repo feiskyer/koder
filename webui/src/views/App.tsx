@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
-import { api } from "../core/api";
+import { api, type ImageUpload } from "../core/api";
 import { installShortcuts, useCommand } from "../core/commands";
 import { watchSessions } from "../core/notify";
 import { navigate, sessionPath, useRoute } from "../core/router";
@@ -15,6 +15,7 @@ import { SessionView } from "./SessionView";
 import { SettingsView } from "./settings";
 import { Sidebar } from "./Sidebar";
 import { Welcome } from "./Welcome";
+import { Inbox } from "./inbox/Inbox";
 
 const m = defineMessages(
   {
@@ -68,11 +69,16 @@ export function App() {
   }, []);
 
   const start = useCallback(
-    async (text: string, options: Record<string, unknown> = {}) => {
+    async (
+      text: string,
+      options: Record<string, unknown> = {},
+      images: ImageUpload[] = [],
+      files: ImageUpload[] = [],
+    ) => {
       const created = await api.create({ cwd: project ?? boot?.cwd, ...options });
       store.watch(created.id);
       navigate(sessionPath(created.id));
-      if (text.trim()) await api.submit(created.id, text);
+      if (text.trim()) await api.submit(created.id, text, images, files);
       void store.refreshIndex();
     },
     [project, boot],
@@ -130,6 +136,10 @@ export function App() {
           setNavOpen(false);
           navigate(sessionPath(id));
         }}
+        onInbox={() => {
+          setNavOpen(false);
+          navigate("/inbox");
+        }}
         onSettings={() => {
           setNavOpen(false);
           navigate("/settings");
@@ -138,6 +148,7 @@ export function App() {
           setNavOpen(false);
           navigate("/automations");
         }}
+        inboxOpen={route.page === "inbox"}
         settingsOpen={route.page === "settings"}
         automationsOpen={route.page === "automations"}
       />
@@ -149,6 +160,12 @@ export function App() {
           home={boot?.home}
           cwd={project ?? boot?.cwd}
           onNav={() => setNavOpen(true)}
+        />
+      ) : route.page === "inbox" ? (
+        <Inbox
+          onNav={() => setNavOpen(true)}
+          onOpen={(id) => navigate(sessionPath(id))}
+          onAutomations={() => navigate("/automations")}
         />
       ) : route.page === "automations" ? (
         Automations ? (

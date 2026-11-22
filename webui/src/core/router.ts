@@ -17,6 +17,7 @@ export type Route =
   | { page: "start" }
   | { page: "settings"; section?: string }
   | { page: "automations" }
+  | { page: "inbox" }
   | { page: "session"; id: string };
 
 export function useRoute(): Route {
@@ -30,6 +31,7 @@ export function useRoute(): Route {
   const settings = /^\/settings(?:\/([a-z-]+))?$/.exec(path);
   if (settings) return { page: "settings", section: settings[1] };
   if (path === "/automations") return { page: "automations" };
+  if (path === "/inbox") return { page: "inbox" };
   const match = /^\/s\/(.+)$/.exec(path);
   return match ? { page: "session", id: decodeURIComponent(match[1]) } : { page: "start" };
 }

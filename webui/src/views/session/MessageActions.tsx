@@ -1,6 +1,7 @@
 // The small row of actions that appears beside a message on hover.
 
-import { GitFork, Pencil, RotateCcw, Undo2 } from "lucide-react";
+import { GitFork, Pencil, RotateCcw, ThumbsDown, ThumbsUp, Undo2 } from "lucide-react";
+import { useState } from "react";
 import { errorText } from "../../core/http";
 import type { Block, UserBlock } from "../../core/types";
 import { defineMessages, useLang } from "../../i18n";
@@ -21,6 +22,8 @@ const m = defineMessages(
     both: "Rewind both",
     fork: "Continue in a copy",
     forked: "Opened a copy of the session up to this message.",
+    helpful: "Helpful response",
+    unhelpful: "Needs improvement",
   },
   {
     edit: "编辑后重新发送",
@@ -33,8 +36,79 @@ const m = defineMessages(
     both: "两者都回退",
     fork: "在副本中继续",
     forked: "已打开截至这条消息的会话副本。",
+    helpful: "回答有帮助",
+    unhelpful: "回答待改进",
   },
 );
+
+const FEEDBACK_KEY = "koder.feedback";
+type Vote = "up" | "down";
+
+function readFeedback(): Record<string, Vote> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FEEDBACK_KEY) ?? "{}");
+    return raw && typeof raw === "object" ? (raw as Record<string, Vote>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeFeedback(key: string, vote: Vote | null) {
+  try {
+    const map = readFeedback();
+    if (vote) {
+      map[key] = vote;
+      const keys = Object.keys(map);
+      if (keys.length > 400) {
+        for (const old of keys.slice(0, keys.length - 400)) delete map[old];
+      }
+    } else {
+      delete map[key];
+    }
+    localStorage.setItem(FEEDBACK_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+export function AssistantFeedback({ session, blockId }: { session: string; blockId: string }) {
+  useLang();
+  const key = `${session}:${blockId}`;
+  const [vote, setVote] = useState<Vote | null>(() => readFeedback()[key] ?? null);
+
+  const toggle = (next: Vote) => {
+    const resolved = vote === next ? null : next;
+    setVote(resolved);
+    writeFeedback(key, resolved);
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        className="icon-btn feedback-btn"
+        data-vote={vote === "up" ? "up" : undefined}
+        aria-pressed={vote === "up"}
+        aria-label={m("helpful")}
+        title={m("helpful")}
+        onClick={() => toggle("up")}
+      >
+        <ThumbsUp size={13} strokeWidth={1.75} />
+      </button>
+      <button
+        type="button"
+        className="icon-btn feedback-btn"
+        data-vote={vote === "down" ? "down" : undefined}
+        aria-pressed={vote === "down"}
+        aria-label={m("unhelpful")}
+        title={m("unhelpful")}
+        onClick={() => toggle("down")}
+      >
+        <ThumbsDown size={13} strokeWidth={1.75} />
+      </button>
+    </>
+  );
+}
 
 interface Props {
   session: string;

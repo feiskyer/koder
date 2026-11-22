@@ -54,9 +54,10 @@ typography:
     fontWeight: 400
     lineHeight: 1.6
 rounded:
-  hairline: "2px"
-  control: "4px"
-  surface: "6px"
+  hairline: "4px"
+  control: "8px"
+  surface: "12px"
+  hero: "16px"
 spacing:
   "1": "4px"
   "2": "8px"
@@ -111,7 +112,7 @@ components:
     backgroundColor: "{colors.paper}"
     textColor: "{colors.ink}"
     typography: "{typography.body}"
-    rounded: "{rounded.surface}"
+    rounded: "{rounded.hero}"
   session-row-current:
     backgroundColor: "{colors.paper}"
     textColor: "{colors.ink}"

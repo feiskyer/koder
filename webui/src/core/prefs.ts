@@ -7,6 +7,12 @@ import { http } from "./http";
 
 export type Detail = "compact" | "normal" | "thinking" | "verbose";
 
+export interface PromptTemplate {
+  id: string;
+  title: string;
+  body: string;
+}
+
 export interface Prefs {
   /** Text size of the whole interface. */
   fontSize: "small" | "normal" | "large";
@@ -36,6 +42,8 @@ export interface Prefs {
   sessionSort: "recent" | "created" | "title";
   /** Group the session list by project. */
   sessionGroups: boolean;
+  /** User-defined prompt templates shown in the composer `+` menu. */
+  promptTemplates: PromptTemplate[];
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -55,17 +63,39 @@ export const DEFAULT_PREFS: Prefs = {
   introduced: false,
   sessionSort: "recent",
   sessionGroups: true,
+  promptTemplates: [],
 };
 
 const KEY = "koder.prefs";
 const listeners = new Set<() => void>();
+
+function cleanTemplates(value: unknown): PromptTemplate[] {
+  if (!Array.isArray(value)) return [];
+  const out: PromptTemplate[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const item = entry as Record<string, unknown>;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    const body = typeof item.body === "string" ? item.body : "";
+    if (!id || !title || !body.trim()) continue;
+    out.push({ id: id.slice(0, 64), title: title.slice(0, 120), body: body.slice(0, 8000) });
+    if (out.length >= 50) break;
+  }
+  return out;
+}
 
 function clean(value: unknown): Partial<Prefs> {
   if (!value || typeof value !== "object") return {};
   const result: Record<string, unknown> = {};
   for (const [name, fallback] of Object.entries(DEFAULT_PREFS)) {
     const item = (value as Record<string, unknown>)[name];
-    if (item !== undefined && typeof item === typeof fallback) result[name] = item;
+    if (item === undefined) continue;
+    if (name === "promptTemplates") {
+      if (Array.isArray(item)) result[name] = cleanTemplates(item);
+      continue;
+    }
+    if (typeof item === typeof fallback && !Array.isArray(item)) result[name] = item;
   }
   return result as Partial<Prefs>;
 }
