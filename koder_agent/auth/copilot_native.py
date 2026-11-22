@@ -193,7 +193,11 @@ class _NativeStream:
             await self.aclose()
             raise
         except BaseException:
-            await self._close(failed=True)
+            try:
+                await self._close(failed=True)
+            except Exception:
+                # A failing cleanup must not replace the read error being raised.
+                pass
             raise
         finally:
             _native_use.reset(token)
