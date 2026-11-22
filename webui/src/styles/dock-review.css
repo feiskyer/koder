@@ -83,9 +83,13 @@
   min-width: 0;
 }
 
+.dock-rev-controls .segmented {
+  background: var(--paper-3);
+}
+
 .dock-rev-controls .segmented button {
   height: 24px;
-  padding: 0 8px;
+  padding: 0 9px;
   font-size: var(--text-xs);
 }
 
@@ -315,7 +319,7 @@
 
 .dock-rev-file[data-selected="true"] {
   background: var(--paper);
-  box-shadow: inset 2px 0 0 var(--ink);
+  box-shadow: inset 2.5px 0 0 var(--cinnabar);
 }
 
 .dock-rev-file-pick {

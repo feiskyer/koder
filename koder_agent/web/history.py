@@ -36,6 +36,7 @@ INTERRUPTION_MARKER = "[Synthetic interruption marker]"
 _MENTION_HEADS = (
     "<file ",
     "<resource ",
+    "<session ",
     "[File not found",
     "[Directory not readable",
     "[MCP server not available",
@@ -151,10 +152,8 @@ def _reasoning_text(item: dict) -> str:
     return "\n\n".join(part for part in parts if part.strip())
 
 
-def project_history(
-    items: list[Any], *, max_blocks: int = 400, max_chars: int = 2 * 1024 * 1024
-) -> tuple[list[dict[str, Any]], int]:
-    """Blocks for the newest part of ``items`` and how many older ones were left out."""
+def project_all_blocks(items: list[Any]) -> list[dict[str, Any]]:
+    """Project every stored session item into transcript blocks without truncation."""
     blocks: list[dict[str, Any]] = []
     calls: dict[str, int] = {}
 
@@ -235,6 +234,41 @@ def project_history(
             elif text:
                 add("assistant", text=text, phase="complete")
 
+    return blocks
+
+
+def project_history_page(
+    items: list[Any],
+    *,
+    before: int | None = None,
+    limit: int = 120,
+    max_chars: int = 2 * 1024 * 1024,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Return ``(blocks, remaining_omitted, total)`` ending at index ``before``."""
+    blocks = project_all_blocks(items)
+    total = len(blocks)
+    end = total if before is None else max(0, min(before, total))
+    if end <= 0 or limit <= 0:
+        return [], end, total
+    window_start = max(0, end - limit)
+    selected: list[dict[str, Any]] = []
+    remaining = max_chars
+    for block in reversed(blocks[window_start:end]):
+        size = len(block.get("text") or "") + len(block.get("output") or "")
+        if selected and size > remaining:
+            break
+        selected.append(block)
+        remaining -= size
+    selected.reverse()
+    remaining_omitted = end - len(selected)
+    return selected, remaining_omitted, total
+
+
+def project_history(
+    items: list[Any], *, max_blocks: int = 400, max_chars: int = 2 * 1024 * 1024
+) -> tuple[list[dict[str, Any]], int]:
+    """Blocks for the newest part of ``items`` and how many older ones were left out."""
+    blocks = project_all_blocks(items)
     selected: list[dict[str, Any]] = []
     remaining = max_chars
     for block in reversed(blocks[-max_blocks:]):

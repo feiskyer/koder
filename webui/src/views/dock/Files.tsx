@@ -222,7 +222,21 @@ function highlightSpan(text: string, start: number, end: number): ReactNode {
   );
 }
 
-export function Files({ cwd, onInsert }: { cwd: string; onInsert?: (text: string) => void }) {
+export interface FileTarget {
+  path: string;
+  line?: number;
+  nonce: number;
+}
+
+export function Files({
+  cwd,
+  onInsert,
+  targetFile,
+}: {
+  cwd: string;
+  onInsert?: (text: string) => void;
+  targetFile?: FileTarget | null;
+}) {
   useLang();
 
   // Tree state
@@ -255,6 +269,7 @@ export function Files({ cwd, onInsert }: { cwd: string; onInsert?: (text: string
   }>({ file: null, loading: false, error: null });
   const fileTurn = useRef(0);
   const viewerRef = useRef<HTMLDivElement>(null);
+  const lastTargetNonce = useRef<number | null>(null);
 
   const [wrap, setWrap] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -357,6 +372,13 @@ export function Files({ cwd, onInsert }: { cwd: string; onInsert?: (text: string
     },
     [isDirty, selectedPath, loadFile],
   );
+
+  // Open file jumped to from a transcript path:line reference or turn-changes card.
+  useEffect(() => {
+    if (!targetFile || targetFile.nonce === lastTargetNonce.current) return;
+    lastTargetNonce.current = targetFile.nonce;
+    void loadFile(targetFile.path, targetFile.line ?? null);
+  }, [targetFile, loadFile]);
 
   // Scroll highlighted grep line into view once loaded.
   useEffect(() => {

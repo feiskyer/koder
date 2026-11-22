@@ -476,10 +476,20 @@ class WebPrompt:
         from prompt_toolkit.completion import CompleteEvent
         from prompt_toolkit.document import Document
 
+        from ..api.complete import session_completions
+
         document = Document(text, cursor_position=len(text))
         event = CompleteEvent(completion_requested=True)
         found: list[dict[str, Any]] = []
         seen: set[tuple[str, int]] = set()
+        for item in session_completions(text, exclude_session=self.session_id or None):
+            key = (item["text"], item["start"])
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(item)
+            if len(found) >= MAX_COMPLETIONS:
+                return found
         for completer in (self.slash_completer, self.at_completer, self.shell_completer):
             if completer is None:
                 continue
@@ -516,7 +526,92 @@ class WebPrompt:
             return self._set_permission_mode(str(params.get("mode") or ""))
         if method == "rewind_targets":
             return await self._rewind_targets()
+        if method == "background_tasks":
+            return self._background_tasks()
+        if method == "stop_background_task":
+            return await self._stop_background_task(
+                str(params.get("id") or ""), str(params.get("kind") or "")
+            )
+        if method == "subagent_followup":
+            return self._subagent_followup(
+                str(params.get("agent_id") or ""), str(params.get("prompt") or "")
+            )
         raise ValueError(f"Unknown method: {method}")
+
+    def _background_tasks(self) -> list[dict[str, Any]]:
+        """Non-destructive snapshot of live background shells and agents."""
+        from koder_agent.tools.shell import BackgroundShellManager
+
+        tasks: list[dict[str, Any]] = []
+        for shell_id, shell in list(BackgroundShellManager._shells.items()):
+            lines = list(shell.output_lines)[-200:]
+            tasks.append(
+                {
+                    "id": shell_id,
+                    "kind": "shell",
+                    "title": shell.command,
+                    "status": shell.status,
+                    "exit_code": shell.exit_code,
+                    "started_at": shell.start_time,
+                    "output": "\n".join(lines),
+                    "lines_total": shell._total_appended,
+                    "can_stop": shell.status == "running",
+                }
+            )
+        agent_service = getattr(self._command_handler, "agent_service", None)
+        if agent_service is not None:
+            for record in agent_service.list_records():
+                output = agent_service._read_output(record) or ""
+                tasks.append(
+                    {
+                        "id": record.id,
+                        "kind": "agent",
+                        "title": record.description or record.profile,
+                        "profile": record.profile,
+                        "session_id": record.session_id,
+                        "status": record.state,
+                        "exit_code": None,
+                        "started_at": record.created_at,
+                        "updated_at": record.updated_at,
+                        "output": output[-16384:],
+                        "summary": record.summary,
+                        "can_stop": record.state in {"in_progress", "running", "pending"},
+                    }
+                )
+        return tasks
+
+    async def _stop_background_task(self, task_id: str, kind: str) -> dict[str, Any]:
+        from koder_agent.tools.shell import BackgroundShellManager
+
+        if not task_id:
+            raise ValueError("Task id is required.")
+        if kind != "agent" and BackgroundShellManager.get(task_id) is not None:
+            shell = await BackgroundShellManager.terminate(task_id)
+            return {"ok": True, "id": task_id, "kind": "shell", "status": shell.status}
+        agent_service = getattr(self._command_handler, "agent_service", None)
+        if agent_service is not None:
+            try:
+                record = await agent_service.cancel_background(task_id)
+                return {"ok": True, "id": task_id, "kind": "agent", "status": record.state}
+            except KeyError:
+                pass
+        raise KeyError(f"Task not found: {task_id}")
+
+    def _subagent_followup(self, agent_id: str, prompt: str) -> dict[str, Any]:
+        agent_service = getattr(self._command_handler, "agent_service", None)
+        if agent_service is None or not agent_id or not prompt.strip():
+            return {"ok": False, "fallback": True}
+        try:
+            resolved = agent_service.resolve_agent_id(agent_id)
+            if not resolved:
+                return {"ok": False, "fallback": True}
+            record = agent_service.get(resolved)
+            if record.state in {"in_progress", "running"}:
+                agent_service.send(resolved, prompt.strip())
+                return {"ok": True, "routed": "agent", "agent_id": resolved}
+        except Exception:
+            return {"ok": False, "fallback": True}
+        return {"ok": False, "fallback": True}
 
     async def _rewind_targets(self) -> list[dict[str, Any]]:
         """The prompts ``/rewind <number>`` can return to, newest first.

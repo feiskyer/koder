@@ -208,6 +208,14 @@ export interface GitPrResponse {
   pr: GitPr | null;
 }
 
+export interface GitGenerateMessageResponse {
+  kind: "commit" | "pr";
+  source: "llm" | "heuristic";
+  message: string;
+  title: string;
+  body: string;
+}
+
 export const gitApi = {
   /** Branch facts and staged / unstaged / untracked / conflicted lists. */
   status: (cwd: string) => http.get<GitStatusResponse>("/api/git/status", { cwd }),
@@ -283,4 +291,10 @@ export const gitApi = {
     cwd: string,
     payload: { title: string; body?: string; draft?: boolean; base?: string },
   ) => http.post<{ url: string | null }>("/api/git/pr", { cwd, ...payload }),
+
+  /** Generate a commit message or PR title/body from active changes. */
+  generateMessage: (
+    cwd: string,
+    payload: { kind: "commit" | "pr"; scope?: "staged" | "all" | "unstaged"; base?: string },
+  ) => http.post<GitGenerateMessageResponse>("/api/git/generate-message", { cwd, ...payload }),
 };

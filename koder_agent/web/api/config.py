@@ -55,6 +55,16 @@ def _env_overrides() -> dict[str, dict[str, Any]]:
     }
 
 
+def _effective_env_values() -> dict[str, str]:
+    from koder_agent.harness.config.commands import _EFFECTIVE_ENV_KEYS
+
+    return {
+        dotted: os.environ[name]
+        for dotted, name in _EFFECTIVE_ENV_KEYS.items()
+        if name in os.environ and not _is_secret(dotted)
+    }
+
+
 def _describe() -> dict[str, Any]:
     from koder_agent.harness.config.schema import RuntimeConfig
 
@@ -82,6 +92,7 @@ def _describe() -> dict[str, Any]:
         "values": _mask(values),
         "defaults": _mask(defaults),
         "env": _env_overrides(),
+        "effective": _effective_env_values(),
         "error": error,
     }
 

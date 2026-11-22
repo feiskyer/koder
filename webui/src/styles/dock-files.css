@@ -71,16 +71,20 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 6px 0 8px;
-  border: 1px solid var(--rule-strong);
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border: 1px solid var(--rule);
   border-radius: var(--radius-2);
   background: var(--paper);
   color: var(--ink-3);
+  transition:
+    border-color var(--fast),
+    box-shadow var(--fast);
 }
 
 .dock-files-search:focus-within {
-  border-color: var(--ink);
+  border-color: var(--rule-strong);
+  box-shadow: var(--ring-focus);
 }
 
 .dock-files-search input {
@@ -105,9 +109,13 @@
   min-width: 0;
 }
 
+.dock-files-controls .segmented {
+  background: var(--paper-3);
+}
+
 .dock-files-controls .segmented button {
   height: 24px;
-  padding: 0 8px;
+  padding: 0 9px;
   font-size: var(--text-sm);
 }
 
@@ -130,7 +138,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-1) 0;
+  padding: 6px;
 }
 
 .dock-tree-row {
@@ -138,12 +146,15 @@
   align-items: center;
   gap: 6px;
   width: 100%;
-  min-height: 27px;
+  min-height: 29px;
   padding: 3px var(--space-2);
+  border-radius: 7px;
   color: var(--ink);
   font-size: var(--text-md);
   text-align: left;
-  transition: background var(--fast);
+  transition:
+    background var(--fast),
+    box-shadow var(--fast);
 }
 
 .dock-tree-row:hover {
@@ -152,7 +163,7 @@
 
 .dock-tree-row[aria-selected="true"] {
   background: var(--paper);
-  box-shadow: inset 2px 0 0 var(--ink);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--rule);
   font-weight: 600;
 }
 

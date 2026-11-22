@@ -3,11 +3,11 @@
 .page {
   display: grid;
   align-content: start;
-  gap: var(--space-6);
+  gap: var(--space-5);
   width: 100%;
-  max-width: 780px;
+  max-width: 800px;
   margin: 0 auto;
-  padding: var(--space-6) var(--space-5) var(--space-7);
+  padding: var(--space-5) var(--space-5) var(--space-7);
 }
 
 .page[data-wide] {
@@ -27,13 +27,13 @@
 
 .page-head h1 {
   font-size: var(--text-xl);
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: 650;
+  letter-spacing: -0.02em;
 }
 
 .page-lead {
   max-width: 64ch;
-  margin-top: 6px;
+  margin-top: 5px;
   color: var(--ink-2);
   font-size: var(--text-md);
   line-height: 1.55;
@@ -51,14 +51,20 @@
 .group {
   display: grid;
   gap: 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-3);
+  background: var(--paper);
+  box-shadow: var(--shadow-sm);
 }
 
 .group-head {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: var(--space-4);
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--rule-strong);
+  padding: 13px 20px;
+  border-bottom: 1px solid var(--rule);
+  border-radius: calc(var(--radius-3) - 1px) calc(var(--radius-3) - 1px) 0 0;
+  background: var(--paper-2);
 }
 
 .group-head > div:first-child {
@@ -67,28 +73,45 @@
 }
 
 .group-head h2 {
-  font-size: var(--text-base);
+  font-size: var(--text-md);
   font-weight: 600;
+  letter-spacing: -0.005em;
 }
 
 .group-note {
   max-width: 64ch;
-  margin-top: 4px;
+  margin-top: 3px;
   color: var(--ink-2);
   font-size: var(--text-sm);
   line-height: 1.5;
   text-wrap: pretty;
 }
 
+.group-body {
+  padding: 0 20px;
+}
+
+.group-body > :not(.row):first-child {
+  margin-top: 14px;
+}
+
+.group-body > :not(.row):last-child {
+  margin-bottom: 16px;
+}
+
 /* Rows --------------------------------------------------------------------- */
 
 .row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(220px, 300px);
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 310px);
   align-items: start;
   gap: var(--space-2) var(--space-5);
-  padding: 14px 0;
+  padding: 15px 0;
   border-bottom: 1px solid var(--rule);
+}
+
+.group-body > .row:last-child {
+  border-bottom: 0;
 }
 
 .row[data-stack] {
@@ -169,14 +192,16 @@
 .input {
   width: 100%;
   min-width: 0;
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--rule-strong);
+  height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--rule);
   border-radius: var(--radius-2);
   background: var(--paper);
   color: var(--ink);
   font-size: var(--text-md);
-  transition: border-color var(--fast);
+  transition:
+    border-color var(--fast),
+    box-shadow var(--fast);
 }
 
 .input::placeholder {
@@ -184,13 +209,13 @@
 }
 
 .input:hover:not(:disabled) {
-  border-color: var(--ink-3);
+  border-color: var(--rule-strong);
 }
 
 .input:focus-visible {
-  border-color: var(--ink);
-  outline: 2px solid var(--selection);
-  outline-offset: 0;
+  border-color: var(--ink-2);
+  box-shadow: var(--ring-focus);
+  outline: 0;
 }
 
 .input:disabled {
@@ -212,7 +237,7 @@
 .textarea {
   height: auto;
   min-height: 84px;
-  padding: 8px 10px;
+  padding: 9px 11px;
   line-height: 1.55;
   resize: vertical;
 }
@@ -226,43 +251,47 @@
 
 .select select {
   width: 100%;
-  height: 32px;
-  padding: 0 30px 0 10px;
-  border: 1px solid var(--rule-strong);
+  height: 34px;
+  padding: 0 32px 0 11px;
+  border: 1px solid var(--rule);
   border-radius: var(--radius-2);
   background: var(--paper);
   color: var(--ink);
   font-size: var(--text-md);
   appearance: none;
   cursor: pointer;
+  transition:
+    border-color var(--fast),
+    box-shadow var(--fast);
 }
 
 .select select:hover:not(:disabled) {
-  border-color: var(--ink-3);
+  border-color: var(--rule-strong);
 }
 
 .select select:focus-visible {
-  border-color: var(--ink);
-  outline: 2px solid var(--selection);
+  border-color: var(--ink-2);
+  box-shadow: var(--ring-focus);
+  outline: 0;
 }
 
 .select svg {
   position: absolute;
-  right: 9px;
-  color: var(--ink-2);
+  right: 10px;
+  color: var(--ink-3);
   pointer-events: none;
 }
 
-/* The switch is drawn in ink: a hollow mark at rest, a filled one when on. */
+/* Tactile pill switch: warm stone at rest, deep ink when active. */
 .toggle {
   position: relative;
   flex: none;
-  width: 36px;
-  height: 20px;
-  margin-top: 6px;
+  width: 40px;
+  height: 22px;
+  margin-top: 5px;
   border: 1px solid var(--rule-strong);
-  border-radius: var(--radius-2);
-  background: var(--paper-2);
+  border-radius: 999px;
+  background: var(--paper-3);
   transition:
     border-color var(--fast),
     background var(--fast);
@@ -270,61 +299,62 @@
 
 .toggle span {
   position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 12px;
-  height: 12px;
-  border: 1px solid var(--ink-3);
-  border-radius: var(--radius-1);
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
   background: var(--paper);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
   transition:
     transform var(--base) var(--ease-out),
-    background var(--fast),
-    border-color var(--fast);
+    background var(--fast);
 }
 
 .toggle[aria-checked="true"] {
   border-color: var(--ink);
-  background: var(--paper);
+  background: var(--ink);
 }
 
 .toggle[aria-checked="true"] span {
-  border-color: var(--ink);
-  background: var(--ink);
-  transform: translateX(16px);
+  background: var(--paper);
+  transform: translateX(18px);
 }
 
 .toggle:hover:not(:disabled) {
-  border-color: var(--ink);
+  border-color: var(--ink-2);
 }
 
 .toggle:disabled {
-  opacity: 0.5;
+  opacity: 0.48;
 }
 
+/* Soft pill-track segmented control. */
 .segmented {
   display: inline-flex;
+  align-items: center;
+  gap: 2px;
   max-width: 100%;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--radius-2);
+  padding: 3px;
+  border: 1px solid var(--rule);
+  border-radius: 9px;
   background: var(--paper-2);
 }
 
 .segmented button {
   min-width: 0;
-  height: 30px;
+  height: 26px;
   padding: 0 11px;
-  border-right: 1px solid var(--rule);
+  border: 0;
+  border-radius: 6px;
   color: var(--ink-2);
   font-size: var(--text-md);
+  font-weight: 500;
   white-space: nowrap;
   transition:
     background var(--fast),
-    color var(--fast);
-}
-
-.segmented button:last-child {
-  border-right: 0;
+    color var(--fast),
+    box-shadow var(--fast);
 }
 
 .segmented button:hover:not(:disabled) {
@@ -333,7 +363,7 @@
 
 .segmented button[aria-checked="true"] {
   background: var(--paper);
-  box-shadow: inset 0 -2px 0 var(--ink);
+  box-shadow: var(--shadow-sm);
   color: var(--ink);
   font-weight: 600;
 }
@@ -460,10 +490,11 @@
   align-items: center;
   gap: 5px;
   flex: none;
-  height: 20px;
-  padding: 0 7px;
+  height: 22px;
+  padding: 0 9px;
   border: 1px solid var(--rule);
-  border-radius: var(--radius-1);
+  border-radius: 999px;
+  background: var(--paper-2);
   color: var(--ink-2);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -492,7 +523,6 @@
   justify-items: start;
   gap: var(--space-3);
   padding: var(--space-5) 0;
-  border-bottom: 1px solid var(--rule);
   color: var(--ink-2);
   font-size: var(--text-md);
   line-height: 1.55;
@@ -514,8 +544,12 @@
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 4px var(--space-4);
-  padding: 12px 0;
+  padding: 13px 0;
   border-bottom: 1px solid var(--rule);
+}
+
+.items > .item:last-child {
+  border-bottom: 0;
 }
 
 .item-main {

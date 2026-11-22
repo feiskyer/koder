@@ -1,12 +1,14 @@
 import { ChevronRight, Pause, Play, RefreshCw, Square, Terminal as TerminalIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type Changes } from "../core/api";
-import { cost, modelName, shortPath, tokens } from "../core/format";
+import { cost, duration, modelName, shortPath, tokens } from "../core/format";
 import { FILE_EDIT, parseDiff, target, type FileDiff } from "../core/tools";
 import type { AgentRow, Block, Status, ToolBlock } from "../core/types";
 import { defineMessages, t, useLang, type MessageKey } from "../i18n";
 import { TailPath } from "../ui/Inline";
 import { CopyButton, DiffView } from "./blocks";
+import { turnAnchor } from "./session/TurnRail";
+import { countSteps, groupTurns, turnLabel } from "./session/turns";
 
 const m = defineMessages(
   {
@@ -24,6 +26,12 @@ const m = defineMessages(
     bgRunning: "running",
     bgDone: "completed",
     bgFailed: "failed",
+    trajectory: "Trajectory & timing",
+    turnsStat: "{count} turns",
+    stepsStat: "{count} steps",
+    turnSteps: "{count} steps",
+    turnStep: "1 step",
+    jumpTurn: "Jump to turn #{num}",
   },
   {
     goalPause: "暂停",
@@ -40,6 +48,12 @@ const m = defineMessages(
     bgRunning: "运行中",
     bgDone: "已完成",
     bgFailed: "已失败",
+    trajectory: "执行轨迹与统计",
+    turnsStat: "{count} 轮",
+    stepsStat: "{count} 步",
+    turnSteps: "{count} 步",
+    turnStep: "1 步",
+    jumpTurn: "跳转到第 {num} 轮",
   },
 );
 
@@ -54,8 +68,19 @@ interface Props {
   onCommand?: (command: string) => void;
 }
 
-export function PlanTab({ status, cwd, home, onCommand }: Pick<Props, "status" | "cwd" | "home" | "onCommand">) {
+export function PlanTab({
+  status,
+  cwd,
+  home,
+  blocks,
+  onCommand,
+  onJumpTurn,
+}: Pick<Props, "status" | "cwd" | "home" | "onCommand"> & {
+  blocks?: Block[];
+  onJumpTurn?: (anchor: string) => void;
+}) {
   useLang();
+  const [traceOpen, setTraceOpen] = useState(true);
   const todos = status.todos ?? [];
   const done = todos.filter((todo) => todo.status === "completed").length;
   const context = status.context;
@@ -65,6 +90,30 @@ export function PlanTab({ status, cwd, home, onCommand }: Pick<Props, "status" |
     goal?.token_budget && goal.token_budget > 0
       ? Math.min(100, Math.round((goal.tokens_used / goal.token_budget) * 100))
       : null;
+  const trajectory = useMemo(() => {
+    const turns = groupTurns(blocks ?? []).filter((turn) => turn.user !== null);
+    let totalSteps = 0;
+    let totalElapsed = 0;
+    const rows = turns.map((turn) => {
+      const steps = countSteps(turn.body);
+      const elapsed = turn.summary?.elapsed ?? 0;
+      totalSteps += steps;
+      totalElapsed += elapsed;
+      const usage = turn.summary?.usage;
+      const totalTokens = usage ? (usage.input ?? 0) + (usage.output ?? 0) : 0;
+      return {
+        key: turn.key,
+        anchor: turnAnchor(turn),
+        number: turn.number,
+        label: turnLabel(turn),
+        steps,
+        elapsed,
+        outcome: turn.summary?.outcome ?? "live",
+        tokens: totalTokens,
+      };
+    });
+    return { rows, totalSteps, totalElapsed };
+  }, [blocks]);
   return (
     <>
       <section>
@@ -180,6 +229,52 @@ export function PlanTab({ status, cwd, home, onCommand }: Pick<Props, "status" |
           )}
         </dl>
       </section>
+      {trajectory.rows.length > 0 && (
+        <section className="trajectory-panel">
+          <h2>
+            <button
+              type="button"
+              className="section-toggle"
+              aria-expanded={traceOpen}
+              onClick={() => setTraceOpen((value) => !value)}
+            >
+              <ChevronRight className="chev" size={12} strokeWidth={2} data-open={traceOpen} />
+              {m("trajectory")}
+            </button>
+            <span className="mono num">
+              {m("turnsStat", { count: trajectory.rows.length })}
+              {trajectory.totalSteps > 0 ? ` · ${m("stepsStat", { count: trajectory.totalSteps })}` : ""}
+              {trajectory.totalElapsed >= 0.1 ? ` · ${duration(trajectory.totalElapsed)}` : ""}
+            </span>
+          </h2>
+          {traceOpen && (
+            <ol className="trajectory-list">
+              {trajectory.rows.map((row) => (
+                <li key={row.key}>
+                  <button
+                    type="button"
+                    className="trajectory-row"
+                    title={m("jumpTurn", { num: row.number })}
+                    onClick={() => onJumpTurn?.(row.anchor)}
+                  >
+                    <span className="trajectory-dot" data-outcome={row.outcome} aria-hidden />
+                    <span className="mono num trajectory-num">#{row.number}</span>
+                    <span className="trajectory-label">{row.label || "…"}</span>
+                    <span className="mono num trajectory-meta">
+                      {row.steps === 1
+                        ? m("turnStep")
+                        : row.steps > 1
+                          ? m("turnSteps", { count: row.steps })
+                          : ""}
+                      {row.elapsed >= 0.1 ? `${row.steps ? " · " : ""}${duration(row.elapsed)}` : ""}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      )}
     </>
   );
 }
