@@ -805,6 +805,12 @@ class WebHost:
     def restore_history(self, items: list[dict]) -> None:
         if self.history_loaded or self.closed:
             return
+        self.reload_history(items)
+
+    def reload_history(self, items: list[dict]) -> None:
+        """Replace the transcript with the stored conversation."""
+        if self.closed:
+            return
         blocks, omitted = project_history(items)
         self.history_loaded = True
         self.emit("history", blocks=blocks, omitted=omitted)

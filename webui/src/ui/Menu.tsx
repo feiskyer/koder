@@ -4,6 +4,11 @@ export interface MenuItem {
   label: string;
   /** Marks the current choice of a group. */
   checked?: boolean;
+  /** A short note set after the label. */
+  hint?: string;
+  /** The choice removes or stops something. */
+  danger?: boolean;
+  disabled?: boolean;
   onSelect: () => void;
 }
 
@@ -89,13 +94,16 @@ export function Menu({ label, className = "", groups, children, dataMode }: Prop
                   key={item.label}
                   role={item.checked === undefined ? "menuitem" : "menuitemradio"}
                   aria-checked={item.checked}
+                  disabled={item.disabled}
+                  data-danger={item.danger || undefined}
                   onClick={(event) => {
                     event.stopPropagation();
                     setOpen(false);
                     item.onSelect();
                   }}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.hint && <span className="menu-hint">{item.hint}</span>}
                 </button>
               ))}
             </div>

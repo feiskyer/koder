@@ -1,8 +1,13 @@
-import { ArrowUp, ImagePlus, Pencil, Square, X } from "lucide-react";
+import { ArrowUp, FileText, Paperclip, Pencil, Square, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type ImageUpload } from "../core/api";
-import type { Command, Completion, QueueEntry } from "../core/types";
+import { useCommand } from "../core/commands";
+import { usePrefs } from "../core/prefs";
+import type { Command, Completion, QueueEntry, Status } from "../core/types";
 import { t } from "../i18n";
+import { initialVim, vimKey } from "./composer/vim";
+import { ContextRing } from "./session/ContextRing";
+import { ModePicker, ModelPicker } from "./session/Pickers";
 
 interface Props {
   session: string;
@@ -13,12 +18,39 @@ interface Props {
   commands: Command[];
   /** Messages already sent in this session, oldest first. */
   history: string[];
+  status: Status;
+  /** Permission modes this session's runtime offers. */
+  modes: string[];
   onShortcuts: () => void;
   disabled?: boolean;
 }
 
 interface Attachment extends ImageUpload {
   url: string;
+}
+
+interface FileAttachment extends ImageUpload {
+  size: number;
+}
+
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+
+function readFile(file: File): Promise<FileAttachment> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const url = String(reader.result);
+      resolve({ name: file.name || "file", data: url.slice(url.indexOf(",") + 1), size: file.size });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function fileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function readImage(file: File): Promise<Attachment> {
@@ -41,11 +73,18 @@ export function Composer({
   prefill,
   commands,
   history,
+  status,
+  modes,
   onShortcuts,
   disabled,
 }: Props) {
+  const prefs = usePrefs();
+  useCommand("focusComposer", () => area.current?.focus());
   const [text, setText] = useState("");
   const [images, setImages] = useState<Attachment[]>([]);
+  const [files, setFiles] = useState<FileAttachment[]>([]);
+  const [vim, setVim] = useState(initialVim);
+  const [dragging, setDragging] = useState(false);
   const [items, setItems] = useState<Completion[]>([]);
   const [active, setActive] = useState(0);
   // Whether the person moved through the menu themselves.
@@ -125,24 +164,38 @@ export function Composer({
     setText("");
     setItems([]);
     const attached = images;
+    const documents = files;
     setImages([]);
+    setFiles([]);
     setError("");
     try {
       await api.submit(
         session,
         value,
         attached.map(({ name, data }) => ({ name, data })),
+        documents.map(({ name, data }) => ({ name, data })),
       );
+      // Sent while a turn runs: the reader may prefer it to cut in at once.
+      if (running && prefs.followUp === "steer") await api.interrupt(session, true);
     } catch (failure) {
       setText(value);
       setImages(attached);
+      setFiles(documents);
       setError(t("error.send", { error: (failure as Error).message }));
     }
   };
 
-  const addFiles = async (files: Iterable<File>) => {
-    const found = [...files].filter((file) => file.type.startsWith("image/"));
-    if (found.length) setImages([...images, ...(await Promise.all(found.map(readImage)))].slice(0, 8));
+  // Pictures go to the model as pictures; any other file is saved beside the
+  // session and named in the message for the model to read.
+  const addFiles = async (dropped: Iterable<File>) => {
+    const all = [...dropped];
+    const pictures = all.filter((file) => file.type.startsWith("image/"));
+    const others = all.filter((file) => !file.type.startsWith("image/"));
+    const large = others.find((file) => file.size > MAX_FILE_BYTES);
+    if (large) setError(t("composer.fileTooLarge", { name: large.name }));
+    if (pictures.length) setImages([...images, ...(await Promise.all(pictures.map(readImage)))].slice(0, 8));
+    const accepted = others.filter((file) => file.size <= MAX_FILE_BYTES);
+    if (accepted.length) setFiles([...files, ...(await Promise.all(accepted.map(readFile)))].slice(0, 10));
   };
 
   // Enter runs what is typed when that is already a whole command or a shell
@@ -153,6 +206,21 @@ export function Composer({
 
   const onKey = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
+    if (prefs.vim && !items.length && !event.metaKey && !event.altKey) {
+      const element = event.currentTarget;
+      const result = vimKey(vim, event.key, text, element.selectionStart, event.ctrlKey);
+      if (result.state !== vim) setVim(result.state);
+      if (result.handled) {
+        event.preventDefault();
+        if (result.history) document.execCommand(result.history);
+        const edit = result.edit;
+        if (edit) {
+          if (edit.text !== text) setText(edit.text);
+          requestAnimationFrame(() => element.setSelectionRange(edit.cursor, edit.cursor));
+        }
+        return;
+      }
+    }
     if (items.length) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -201,7 +269,10 @@ export function Composer({
         return;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    // The chosen key sends; the other one starts a new line.
+    const modified = event.metaKey || event.ctrlKey;
+    const sends = prefs.sendKey === "mod-enter" ? modified : !event.shiftKey && !modified;
+    if (event.key === "Enter" && sends) {
       event.preventDefault();
       // With nothing typed, Enter sends the messages kept after an interrupt.
       if (!text.trim() && !running && queue.some((entry) => entry.held)) {
@@ -235,9 +306,16 @@ export function Composer({
       <div
         className="composer-box"
         data-shell={text.startsWith("!") || undefined}
-        onDragOver={(event) => event.preventDefault()}
+        data-dragging={dragging || undefined}
+        data-vim={prefs.vim ? vim.mode : undefined}
+        onDragOver={(event) => {
+          event.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
         onDrop={(event) => {
           event.preventDefault();
+          setDragging(false);
           void addFiles(event.dataTransfer.files);
         }}
       >
@@ -250,6 +328,24 @@ export function Composer({
                   className="icon-btn"
                   aria-label={t("queue.remove")}
                   onClick={() => setImages(images.filter((_, i) => i !== index))}
+                >
+                  <X size={12} strokeWidth={2} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {files.length > 0 && (
+          <ul className="attached-files">
+            {files.map((file, index) => (
+              <li key={`${file.name}:${index}`}>
+                <FileText size={13} strokeWidth={1.75} aria-hidden />
+                <span className="mono">{file.name}</span>
+                <span className="mono num">{fileSize(file.size)}</span>
+                <button
+                  className="icon-btn"
+                  aria-label={t("queue.remove")}
+                  onClick={() => setFiles(files.filter((_, i) => i !== index))}
                 >
                   <X size={12} strokeWidth={2} />
                 </button>
@@ -287,12 +383,11 @@ export function Composer({
             title={t("composer.attach")}
             onClick={() => picker.current?.click()}
           >
-            <ImagePlus size={16} strokeWidth={1.75} />
+            <Paperclip size={16} strokeWidth={1.75} />
           </button>
           <input
             ref={picker}
             type="file"
-            accept="image/*"
             multiple
             hidden
             onChange={(event) => {
@@ -300,14 +395,25 @@ export function Composer({
               event.target.value = "";
             }}
           />
+          <ModelPicker session={session} status={status} />
+          <ModePicker session={session} status={status} modes={modes} />
+          {status.context && (
+            <ContextRing
+              context={status.context}
+              disabled={running}
+              onCompact={() => void api.submit(session, "/compact")}
+            />
+          )}
           <span className="hint">
-            {text.startsWith("!")
-              ? t("composer.hintShell")
-              : !running
-                ? t("composer.hintIdle")
-                : steering
-                  ? t("composer.hintSteer")
-                  : t("composer.hintRunning")}
+            {prefs.vim && vim.mode === "normal"
+              ? t("composer.hintVim")
+              : text.startsWith("!")
+                ? t("composer.hintShell")
+                : !running
+                  ? t(prefs.sendKey === "mod-enter" ? "composer.hintIdleMod" : "composer.hintIdle")
+                  : steering
+                    ? t("composer.hintSteer")
+                    : t("composer.hintRunning")}
           </span>
           {running && (
             <button

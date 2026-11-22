@@ -1942,7 +1942,7 @@ li[data-status="in_progress"] .todo-mark {
   font-weight: 600;
 }
 
-.inspector section {
+.inspector [role="tabpanel"] > section {
   display: grid;
   gap: 10px;
   min-width: 0;
@@ -1950,13 +1950,13 @@ li[data-status="in_progress"] .todo-mark {
   font-size: var(--text-md);
 }
 
-.inspector h2 > span {
+.inspector [role="tabpanel"] > section > h2 > span {
   display: inline-flex;
   align-items: center;
   gap: 8px;
 }
 
-.inspector h2 .icon-btn {
+.inspector [role="tabpanel"] > section > h2 .icon-btn {
   width: 24px;
   height: 24px;
   margin: -4px -4px -4px 0;
@@ -2065,11 +2065,11 @@ li[data-status="in_progress"] .todo-mark {
   font-size: var(--text-xs);
 }
 
-.inspector section + section {
+.inspector [role="tabpanel"] > section + section {
   border-top: 1px solid var(--rule);
 }
 
-.inspector h2 {
+.inspector [role="tabpanel"] > section > h2 {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -2077,7 +2077,7 @@ li[data-status="in_progress"] .todo-mark {
   font-weight: 600;
 }
 
-.inspector h2 .mono {
+.inspector [role="tabpanel"] > section > h2 .mono {
   color: var(--ink-2);
   font-size: var(--text-xs);
   font-weight: 400;
@@ -2111,38 +2111,45 @@ li[data-status="in_progress"] .todo-mark {
   font-size: var(--mono-sm);
 }
 
+/* Mathematics and diagrams ------------------------------------------------- */
+
+.md .math[data-display] {
+  display: block;
+  margin: var(--space-3) 0;
+  overflow-x: auto;
+  text-align: center;
+}
+
+.md .math math {
+  font-size: 1.06em;
+}
+
+.md .math:not([data-done]) {
+  font-family: var(--font-mono);
+  font-size: var(--mono-md);
+}
+
+.md .diagram {
+  margin: var(--space-3) 0;
+  padding: var(--space-4);
+  overflow-x: auto;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-2);
+  background: var(--paper);
+  text-align: center;
+}
+
+.md .diagram svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* The source of a drawn diagram folds away until asked for. */
+.md figure.code[data-drawn] {
+  display: none;
+}
+
 /* Settings --------------------------------------------------------------- */
-
-.settings-page .column {
-  gap: var(--space-6);
-  max-width: 820px;
-}
-
-.settings-section {
-  display: grid;
-  gap: var(--space-3);
-}
-
-.settings-section > h2 {
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--rule);
-  font-size: var(--text-lg);
-  font-weight: 600;
-}
-
-.settings-section > .quiet {
-  max-width: 68ch;
-  line-height: 1.55;
-  text-wrap: pretty;
-}
-
-.setting {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  font-size: var(--text-md);
-}
 
 .cli-line {
   display: flex;
@@ -2379,45 +2386,6 @@ dialog.palette {
 
 .folders .quiet {
   padding: 10px;
-}
-
-.settings {
-  display: grid;
-  gap: 10px;
-  padding: var(--space-4);
-}
-
-.settings h3 {
-  margin-top: 6px;
-  font-size: var(--text-md);
-  font-weight: 600;
-}
-
-.segmented {
-  display: inline-flex;
-  width: fit-content;
-  overflow: hidden;
-  border: 1px solid var(--rule-strong);
-  border-radius: var(--radius-2);
-}
-
-.segmented button {
-  padding: 6px 14px;
-  font-size: var(--text-md);
-}
-
-.segmented button + button {
-  border-left: 1px solid var(--rule-strong);
-}
-
-.segmented button {
-  color: var(--ink-2);
-}
-
-.segmented button[aria-checked="true"] {
-  background: var(--paper-3);
-  color: var(--ink);
-  font-weight: 600;
 }
 
 /* Narrow screens --------------------------------------------------------- */

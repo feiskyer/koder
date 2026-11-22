@@ -35,7 +35,7 @@ const en = {
   "composer.queue": "Queue",
   "composer.stop": "Stop",
   "composer.stopAndSend": "Stop and send",
-  "composer.attach": "Attach image",
+  "composer.attach": "Attach images or files",
   "composer.hintIdle": "enter to send · shift+enter for a new line",
   "composer.hintRunning": "enter to queue · esc to interrupt",
   "composer.hintSteer": "enter to queue · esc to interrupt and send",
@@ -177,6 +177,9 @@ const en = {
   "shortcuts.settings": "Settings",
   "shortcuts.help": "This list, when the composer is empty",
   "composer.hintShell": "runs in the project shell · enter to run",
+  "composer.hintVim": "-- NORMAL --  i to type · enter sends",
+  "composer.hintIdleMod": "⌘/ctrl+enter to send · enter for a new line",
+  "composer.fileTooLarge": "{name} is larger than 20 MB and was not attached.",
   "composer.latest": "Latest",
   "row.more": "Session actions",
   "time.now": "now",
@@ -218,7 +221,7 @@ const zh: Record<Key, string> = {
   "composer.queue": "排队",
   "composer.stop": "停止",
   "composer.stopAndSend": "停止并发送",
-  "composer.attach": "添加图片",
+  "composer.attach": "添加图片或文件",
   "composer.hintIdle": "回车发送 · shift+回车换行",
   "composer.hintRunning": "回车排队 · esc 中断",
   "composer.hintSteer": "回车排队 · esc 中断并发送",
@@ -360,6 +363,9 @@ const zh: Record<Key, string> = {
   "shortcuts.settings": "设置",
   "shortcuts.help": "输入框为空时显示本列表",
   "composer.hintShell": "在项目 shell 中运行 · 回车执行",
+  "composer.hintVim": "-- NORMAL --  按 i 输入 · 回车发送",
+  "composer.hintIdleMod": "⌘/ctrl+回车发送 · 回车换行",
+  "composer.fileTooLarge": "{name} 超过 20 MB，未附加。",
   "composer.latest": "最新",
   "row.more": "会话操作",
   "time.now": "刚刚",
@@ -386,8 +392,7 @@ export function setLang(lang: Lang) {
   for (const listener of listeners) listener();
 }
 
-export function t(key: Key, values?: Record<string, string | number>): string {
-  let text = dictionaries[current][key] ?? en[key] ?? key;
+function fill(text: string, values?: Record<string, string | number>): string {
   if (values) {
     for (const [name, value] of Object.entries(values)) {
       text = text.replace(`{${name}}`, String(value));
@@ -395,6 +400,24 @@ export function t(key: Key, values?: Record<string, string | number>): string {
   }
   return text;
 }
+
+export function t(key: Key, values?: Record<string, string | number>): string {
+  return fill(dictionaries[current][key] ?? en[key] ?? key, values);
+}
+
+/**
+ * Copy that belongs to one feature, kept beside it. Returns that feature's
+ * `t`; components still call `useLang()` to re-render when the language changes.
+ */
+export function defineMessages<T extends Record<string, string>>(
+  english: T,
+  chinese: Record<keyof T, string>,
+) {
+  return (key: keyof T, values?: Record<string, string | number>): string =>
+    fill((current === "zh" ? chinese : english)[key] ?? english[key] ?? String(key), values);
+}
+
+export const currentLang = (): Lang => current;
 
 export function useLang(): Lang {
   return useSyncExternalStore(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ from .host import WebHost
 logger = logging.getLogger(__name__)
 
 MAX_COMPLETIONS = 40
+# Commands that shorten the stored conversation instead of adding to it.
+_REWRITES_HISTORY = re.compile(r"/rewind\s+\S")
 _MODES = ("default", "acceptEdits", "plan", "dontAsk", "strict", "bypass")
 
 
@@ -74,6 +77,8 @@ class WebPrompt:
         self._terminal_lock = asyncio.Lock()
         self._closing = False
         self._retired = False
+        self._last_input = ""
+        self._last_result: tuple[str, str] | None = None
         self._status: dict[str, Any] = {}
         self._extra: dict[str, Any] = {}
         self._title_task: Any = None
@@ -119,11 +124,40 @@ class WebPrompt:
 
     async def get_input(self) -> str:
         host = await self.start_terminal()
-        return await host.get_input()
+        await self._resync_history(host)
+        text = await host.get_input()
+        self._last_input = text
+        return text
 
     async def show_result(self, text: str, *, kind: str) -> None:
+        self._last_result = (text, kind)
         if self._terminal_host is not None:
             self._terminal_host.add_output(text, kind=SectionKind(kind), text=text)
+
+    async def _resync_history(self, host: WebHost) -> None:
+        """Show the stored conversation again after a command rewrote it.
+
+        A terminal cannot take printed turns back; a page can, and a transcript
+        that still showed rewound turns would misstate what the model sees.
+        """
+        previous, self._last_input = self._last_input, ""
+        result, self._last_result = self._last_result, None
+        if not _REWRITES_HISTORY.match(previous.strip()):
+            return
+        scheduler = self._scheduler()
+        if scheduler is None:
+            return
+        try:
+            from koder_agent.harness.prompt_context import confirmed_layout, task_view
+
+            session = scheduler.session
+            items = task_view(await session.get_items(limit=200), await confirmed_layout(session))
+        except Exception:
+            logger.debug("Could not re-read the conversation after %s", previous, exc_info=True)
+            return
+        host.reload_history(items)
+        if result is not None:
+            host.add_output(result[0], kind=SectionKind(result[1]), text=result[0])
 
     def stop_refreshing(self) -> None:
         self._retired = True
@@ -478,7 +512,59 @@ class WebPrompt:
             return self._status_payload()
         if method == "ping":
             return "pong"
+        if method == "set_permission_mode":
+            return self._set_permission_mode(str(params.get("mode") or ""))
+        if method == "rewind_targets":
+            return await self._rewind_targets()
         raise ValueError(f"Unknown method: {method}")
+
+    async def _rewind_targets(self) -> list[dict[str, Any]]:
+        """The prompts ``/rewind <number>`` can return to, newest first.
+
+        Numbered exactly as the command numbers them, so a page can turn "this
+        message" into the number the command expects.
+        """
+        scheduler = self._scheduler()
+        handler = self._command_handler
+        describe = getattr(handler, "_user_message_text", None)
+        if scheduler is None or describe is None:
+            return []
+        from koder_agent.harness.prompt_context import confirmed_layout, task_view
+
+        session = scheduler.session
+        items = task_view(await session.get_items(), await confirmed_layout(session))
+        prompts = [text for item in items if (text := describe(item))]
+        return [
+            {"number": number, "text": text[:4000]}
+            for number, text in enumerate(reversed(prompts), start=1)
+        ]
+
+    def _set_permission_mode(self, value: str) -> dict[str, Any]:
+        """Change what this session may do without asking, from now on.
+
+        Plan mode keeps its own entry and exit (``/plan``) because it also
+        owns the plan file and the tools that are offered. While planning, the
+        choice is remembered and takes effect when the plan is left.
+        """
+        from koder_agent.harness.permissions.modes import PermissionMode
+
+        service = self._permission_service
+        if service is None:
+            raise ValueError("This session has no permission service.")
+        try:
+            mode = PermissionMode(value)
+        except ValueError:
+            raise ValueError(f"Unknown permission mode: {value}") from None
+        if mode is PermissionMode.PLAN:
+            raise ValueError("Plan mode is entered and left with /plan.")
+        handler = self._command_handler
+        planning = getattr(handler, "plan_mode_service", None)
+        if planning is not None and planning.is_plan_mode():
+            handler._pre_plan_permission_mode = mode
+        else:
+            service.mode = mode
+        self.publish_status()
+        return self._status_payload()
 
     async def handle_rpc(self, message: dict[str, Any]) -> None:
         identity = message.get("id")
