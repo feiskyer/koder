@@ -103,8 +103,21 @@ const m = defineMessages(
     headersLabel: "HTTP headers",
     headersHint: "Header values are treated as secrets and never returned by the gateway.",
     oauthLabel: "OAuth",
-    oauthPreserved: "Existing OAuth configuration is kept when saving. Edit the config file or re-import JSON to change OAuth fields.",
-    oauthNewHint: "Need OAuth? Use Import JSON with an `oauth` object in the server definition.",
+    oauthEnable: "Configure OAuth 2.0",
+    oauthEnableHint: "Set client credentials, callback port, metadata URL, or scopes for this remote server.",
+    oauthClientId: "Client ID",
+    oauthClientIdPlaceholder: "Optional — dynamic registration used when empty",
+    oauthClientSecret: "Client secret",
+    oauthClientSecretKept: "Stored secret kept",
+    oauthClientSecretPlaceholder: "Optional client secret",
+    oauthCallbackPort: "Callback port",
+    oauthCallbackPortPlaceholder: "Auto (ephemeral)",
+    oauthMetadataUrl: "Auth server metadata URL",
+    oauthMetadataUrlPlaceholder: "https://auth.example.com/.well-known/oauth-authorization-server",
+    oauthScopes: "OAuth scopes",
+    oauthScopesPlaceholder: "read:tools",
+    oauthPreserved: "Existing OAuth configuration is kept when saving.",
+    oauthNewHint: "Enable OAuth below to configure client credentials or discovery settings.",
     allowedToolsLabel: "Allowed tools",
     allowedToolsPlaceholder: "read_file",
     allowedToolsHint: "Leave empty to allow every tool the server exposes.",
@@ -227,8 +240,21 @@ const m = defineMessages(
     headersLabel: "HTTP 请求头",
     headersHint: "请求头的值按密钥处理，网关不会返回明文。",
     oauthLabel: "OAuth",
-    oauthPreserved: "保存时会保留现有的 OAuth 配置。如需修改 OAuth 字段，请编辑配置文件或通过 JSON 重新导入。",
-    oauthNewHint: "需要配置 OAuth？请使用“从 JSON 导入”并在定义中包含 `oauth` 对象。",
+    oauthEnable: "配置 OAuth 2.0",
+    oauthEnableHint: "为此远程服务器配置客户端凭据、回调端口、元数据地址或权限范围。",
+    oauthClientId: "Client ID",
+    oauthClientIdPlaceholder: "可选 — 留空时尝试动态客户端注册",
+    oauthClientSecret: "Client Secret",
+    oauthClientSecretKept: "保留已保存的密钥",
+    oauthClientSecretPlaceholder: "可选客户端密钥",
+    oauthCallbackPort: "回调端口",
+    oauthCallbackPortPlaceholder: "自动分配",
+    oauthMetadataUrl: "授权服务器元数据 URL",
+    oauthMetadataUrlPlaceholder: "https://auth.example.com/.well-known/oauth-authorization-server",
+    oauthScopes: "OAuth Scopes",
+    oauthScopesPlaceholder: "read:tools",
+    oauthPreserved: "保存时会保留现有的 OAuth 配置。",
+    oauthNewHint: "开启下方开关即可直接配置 OAuth 凭据或发现地址。",
     allowedToolsLabel: "允许的工具",
     allowedToolsPlaceholder: "read_file",
     allowedToolsHint: "留空表示允许服务器暴露的全部工具。",
@@ -298,6 +324,14 @@ interface McpOAuthState {
   authenticated: boolean | null;
 }
 
+interface McpOAuthConfig {
+  client_id: string | null;
+  client_secret_set: boolean;
+  callback_port: number | null;
+  auth_server_metadata_url: string | null;
+  scopes: string[];
+}
+
 interface McpExecution {
   location: string;
   package: string | null;
@@ -326,6 +360,7 @@ interface McpServer {
   blocked_tools: string[];
   execution: McpExecution | null;
   oauth: McpOAuthState;
+  oauth_config?: McpOAuthConfig | null;
   source: string;
   directory: string | null;
   editable: boolean;
@@ -657,6 +692,20 @@ function ServerDialog({
   const [allowedTools, setAllowedTools] = useState<string[]>(editing?.allowed_tools ?? []);
   const [blockedTools, setBlockedTools] = useState<string[]>(editing?.blocked_tools ?? []);
   const [cacheTools, setCacheTools] = useState(editing?.cache_tools_list ?? false);
+  const existingOAuth = editing?.oauth_config ?? null;
+  const [oauthEnabled, setOauthEnabled] = useState(Boolean(editing?.oauth.configured));
+  const [oauthClientId, setOauthClientId] = useState(existingOAuth?.client_id ?? "");
+  const [oauthSecretMode, setOauthSecretMode] = useState<"keep" | "replace">(
+    existingOAuth?.client_secret_set ? "keep" : "replace",
+  );
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+  const [oauthCallbackPort, setOauthCallbackPort] = useState(
+    existingOAuth?.callback_port ? String(existingOAuth.callback_port) : "",
+  );
+  const [oauthMetadataUrl, setOauthMetadataUrl] = useState(
+    existingOAuth?.auth_server_metadata_url ?? "",
+  );
+  const [oauthScopes, setOauthScopes] = useState<string[]>(existingOAuth?.scopes ?? []);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const flushEnv = useRef<(() => SecretPair[]) | null>(null);
@@ -687,6 +736,27 @@ function ServerDialog({
       } else {
         serverPayload.url = url.trim();
         serverPayload.headers = pairsToPayload(flushHeaders.current?.() ?? headerPairs);
+        if (oauthEnabled) {
+          const oauthObj: Record<string, unknown> = {};
+          if (oauthClientId.trim()) oauthObj.client_id = oauthClientId.trim();
+          if (oauthSecretMode === "keep" && existingOAuth?.client_secret_set) {
+            oauthObj.client_secret = { $secret: true };
+          } else if (oauthClientSecret.trim()) {
+            oauthObj.client_secret = oauthClientSecret.trim();
+          }
+          if (oauthCallbackPort.trim()) {
+            oauthObj.callback_port = Number(oauthCallbackPort.trim());
+          }
+          if (oauthMetadataUrl.trim()) {
+            oauthObj.auth_server_metadata_url = oauthMetadataUrl.trim();
+          }
+          if (oauthScopes.length > 0) {
+            oauthObj.scopes = oauthScopes;
+          }
+          serverPayload.oauth = oauthObj;
+        } else if (isEdit && editing?.oauth.configured) {
+          serverPayload.oauth = null;
+        }
       }
       if (!isEdit) {
         serverPayload.name = name.trim();
@@ -830,27 +900,109 @@ function ServerDialog({
               flushRef={flushHeaders}
             />
           </Field>
-          {editing?.oauth.configured ? (
-            <div className="ext-notice">
-              <div className="ext-notice-body">{m("oauthPreserved")}</div>
-              <Badge
-                tone={
-                  editing.oauth.authenticated === false
-                    ? "live"
-                    : editing.oauth.authenticated === null
-                      ? "off"
-                      : "plain"
-                }
-              >
-                {editing.oauth.authenticated === true
-                  ? m("oauthSignedIn")
-                  : editing.oauth.authenticated === false
-                    ? m("oauthNeeded")
-                    : m("oauthConfigured")}
-              </Badge>
+          <Field label={m("oauthLabel")} hint={m("oauthEnableHint")}>
+            <div className="ext-secret-keep">
+              <Toggle
+                checked={oauthEnabled}
+                label={m("oauthEnable")}
+                onChange={setOauthEnabled}
+              />
+              {editing?.oauth.configured && (
+                <Badge
+                  tone={
+                    editing.oauth.authenticated === false
+                      ? "live"
+                      : editing.oauth.authenticated === null
+                        ? "off"
+                        : "plain"
+                  }
+                >
+                  {editing.oauth.authenticated === true
+                    ? m("oauthSignedIn")
+                    : editing.oauth.authenticated === false
+                      ? m("oauthNeeded")
+                      : m("oauthConfigured")}
+                </Badge>
+              )}
             </div>
-          ) : (
-            <p className="field-hint">{inlineCode(m("oauthNewHint"))}</p>
+          </Field>
+          {oauthEnabled && (
+            <div className="ext-oauth-fields">
+              <div className="field-pair">
+                <Field label={m("oauthClientId")}>
+                  <TextInput
+                    value={oauthClientId}
+                    mono
+                    live
+                    label={m("oauthClientId")}
+                    placeholder={m("oauthClientIdPlaceholder")}
+                    onCommit={setOauthClientId}
+                  />
+                </Field>
+                <Field label={m("oauthCallbackPort")}>
+                  <TextInput
+                    value={oauthCallbackPort}
+                    mono
+                    live
+                    label={m("oauthCallbackPort")}
+                    placeholder={m("oauthCallbackPortPlaceholder")}
+                    onCommit={setOauthCallbackPort}
+                  />
+                </Field>
+              </div>
+              <Field label={m("oauthClientSecret")}>
+                {oauthSecretMode === "keep" && existingOAuth?.client_secret_set ? (
+                  <div className="ext-secret-keep">
+                    <Badge>{m("oauthClientSecretKept")}</Badge>
+                    <Button kind="quiet" onClick={() => setOauthSecretMode("replace")}>
+                      {m("replace")}
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="ext-secret-keep">
+                    <TextInput
+                      value={oauthClientSecret}
+                      type="password"
+                      mono
+                      live
+                      label={m("oauthClientSecret")}
+                      placeholder={m("oauthClientSecretPlaceholder")}
+                      onCommit={setOauthClientSecret}
+                    />
+                    {existingOAuth?.client_secret_set && (
+                      <Button
+                        kind="quiet"
+                        onClick={() => {
+                          setOauthClientSecret("");
+                          setOauthSecretMode("keep");
+                        }}
+                      >
+                        {m("keep")}
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </Field>
+              <Field label={m("oauthMetadataUrl")}>
+                <TextInput
+                  value={oauthMetadataUrl}
+                  mono
+                  live
+                  type="url"
+                  label={m("oauthMetadataUrl")}
+                  placeholder={m("oauthMetadataUrlPlaceholder")}
+                  onCommit={setOauthMetadataUrl}
+                />
+              </Field>
+              <Field label={m("oauthScopes")}>
+                <ListInput
+                  value={oauthScopes}
+                  label={m("oauthScopes")}
+                  placeholder={m("oauthScopesPlaceholder")}
+                  onChange={setOauthScopes}
+                />
+              </Field>
+            </div>
           )}
         </>
       )}

@@ -497,3 +497,28 @@
     flex-wrap: wrap;
   }
 }
+
+.sys-code-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.sys-code-form input {
+  flex: 1 1 220px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-2);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+
+.sys-code-form input:focus {
+  outline: none;
+  border-color: var(--cinnabar);
+}

@@ -290,10 +290,17 @@ class Login:
     verification_url: str | None = None
     finished: float | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
+    verifier: str | None = field(default=None, repr=False)
 
     def payload(self) -> dict[str, Any]:
         """The sign-in for a client; what completes it is shown only while it is pending."""
         pending = self.state == "pending"
+        if pending and self.flow == "code" and time.monotonic() > self.deadline:
+            self.state = "expired"
+            self.error = "The sign-in was not finished in time."
+            self.verifier = None
+            self.finished = time.monotonic()
+            pending = False
         data: dict[str, Any] = {
             "login_id": self.id,
             "provider": self.provider,
@@ -307,6 +314,11 @@ class Login:
                 authorize_url=self.authorize_url if pending else None,
                 callback_local=True,
                 callback_url=self.callback_url,
+            )
+        elif self.flow == "code":
+            data.update(
+                authorize_url=self.authorize_url if pending else None,
+                manual_code=True,
             )
         else:
             data.update(
@@ -385,6 +397,48 @@ class Logins:
 
 LOGINS: web.AppKey[Logins] = web.AppKey("account_logins", Logins)
 REVOKING: web.AppKey[asyncio.Lock] = web.AppKey("account_revoking", asyncio.Lock)
+VAULT_IDLE_TTL = 15 * 60.0
+
+
+class VaultSession:
+    """In-memory, idle-expiring passphrase holder for Web-unlocked passphrase Vaults.
+
+    Never written to disk, never logged, and wiped on lock or gateway shutdown.
+    """
+
+    def __init__(self) -> None:
+        self._path: str | None = None
+        self._material: bytearray | None = None
+        self._expires_at: float = 0.0
+
+    def set(self, path: str, passphrase: bytes) -> None:
+        self.clear()
+        self._path = path
+        self._material = bytearray(passphrase)
+        self._expires_at = time.monotonic() + VAULT_IDLE_TTL
+
+    def get(self, path: str) -> bytes | None:
+        if self._material is None or self._path != path:
+            return None
+        if time.monotonic() > self._expires_at:
+            self.clear()
+            return None
+        self._expires_at = time.monotonic() + VAULT_IDLE_TTL
+        return bytes(self._material)
+
+    def clear(self) -> None:
+        if self._material is not None:
+            for i in range(len(self._material)):
+                self._material[i] = 0
+        self._material = None
+        self._path = None
+        self._expires_at = 0.0
+
+    async def aclose(self, _app: web.Application | None = None) -> None:
+        self.clear()
+
+
+VAULT_SESSION: web.AppKey[VaultSession] = web.AppKey("vault_session", VaultSession)
 
 
 def _new_login(provider_id: str, flow: str) -> Login:
@@ -528,8 +582,88 @@ async def get_login(request: web.Request) -> web.Response:
 
 async def cancel_login(request: web.Request) -> web.Response:
     login = _login(request)
+    login.verifier = None
     await request.app[LOGINS].cancel(login)
     return json_response({"cancelled": True, "login_id": login.id})
+
+
+def _extract_pasted_code(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith(("http://", "https://")):
+        parsed = urlparse(text)
+        codes = parse_qs(parsed.query).get("code", [])
+        if codes and codes[0].strip():
+            states = parse_qs(parsed.query).get("state", [])
+            return (
+                f"{codes[0].strip()}#{states[0].strip()}"
+                if states and states[0].strip()
+                else codes[0].strip()
+            )
+    return text
+
+
+async def start_code_login(request: web.Request) -> web.Response:
+    """Start a manual authorization-code PKCE sign-in (e.g. Claude) in the browser."""
+    commands, provider_id = await _provider(request)
+    logins = request.app[LOGINS]
+    async with logins.starting(provider_id):
+        pending = logins.pending(provider_id)
+        if pending is not None and pending.flow == "code":
+            return json_response(pending.payload())
+        storage = await blocking(commands.get_token_storage)
+        entry = await blocking(_provider_entry, commands, storage, provider_id)
+        if entry["vault"]:
+            _refuse_terminal_only(entry)
+        if entry["flow"] != "browser":
+            raise ApiError(409, f"{entry['name']} does not use an authorization code flow.")
+        provider = commands.get_provider(provider_id)
+        authorize_url, verifier = provider.get_authorization_url()
+        login = _new_login(provider_id, "code")
+        login.authorize_url = authorize_url
+        login.verifier = verifier
+        logins._prune()
+        logins._items[login.id] = login
+        return json_response(login.payload())
+
+
+async def complete_code_login(request: web.Request) -> web.Response:
+    """Exchange a manually pasted authorization code for tokens and save them."""
+    from koder_agent.utils.async_tasks import run_sync_owned
+
+    login = _login(request)
+    if login.flow != "code":
+        raise ApiError(400, "This sign-in does not accept a pasted authorization code.")
+    body = await read_json(request)
+    code = _extract_pasted_code(text_field(body, "code", limit=4096))
+    if not code:
+        raise ApiError(400, "Paste the authorization code from the sign-in page.")
+    if login.state != "pending" or not login.verifier or time.monotonic() > login.deadline:
+        login.state = "expired"
+        login.verifier = None
+        login.finished = time.monotonic()
+        raise ApiError(409, "This sign-in has expired. Start sign-in again.")
+
+    commands = await blocking(_load_auth)
+    storage = await blocking(commands.get_token_storage)
+    provider = commands.get_provider(login.provider)
+    verifier = login.verifier
+    try:
+        exchanged = await provider.exchange_code(code, verifier)
+        if not exchanged.success:
+            raise RuntimeError(f"Token exchange failed: {exchanged.error}")
+        tokens = exchanged.tokens
+        models, _source = await provider.list_models(tokens.access_token)
+        tokens.models = models
+        tokens.models_fetched_at = int(time.time() * 1000)
+        await run_sync_owned(storage.save, tokens)
+    except Exception as error:  # noqa: BLE001
+        login.error = _brief(error) or type(error).__name__
+        raise ApiError(409, login.error) from error
+    login.state = "done"
+    login.error = None
+    login.verifier = None
+    login.finished = time.monotonic()
+    return json_response(login.payload())
 
 
 # -- sign-out -----------------------------------------------------------------------
@@ -630,33 +764,48 @@ def _inspect_vault(vault: Any) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def _unlocked(vault: Any, vault_commands: Any) -> AsyncIterator[Any]:
-    """The Vault opened as ``koder vault`` opens it without input, and locked again after."""
+async def _unlocked(
+    vault: Any, vault_commands: Any, passphrase: bytes | None = None
+) -> AsyncIterator[Any]:
+    """The Vault opened with Keychain or a Web-unlocked passphrase, then locked again."""
     store = vault.SecretStore()
     try:
-        await vault_commands.unlock_vault(store)
+        if passphrase is not None:
+            await store.unlock(vault.UnlockSource.passphrase(passphrase))
+        else:
+            await vault_commands.unlock_vault(store)
         yield store
     finally:
         await store.lock()
 
 
-async def _vault_status() -> dict[str, Any]:
+async def _vault_status(session: VaultSession | None = None) -> dict[str, Any]:
     vault, vault_commands = await blocking(_load_vault)
     status = await blocking(_inspect_vault, vault)
-    if not status["configured"] or status["error"] or status["terminal_only"]:
+    if not status["configured"] or status["error"]:
+        return status
+    passphrase = (
+        session.get(status["path"]) if (session is not None and status["terminal_only"]) else None
+    )
+    if status["terminal_only"] and passphrase is None:
         return status
     try:
-        async with _unlocked(vault, vault_commands) as store:
+        async with _unlocked(vault, vault_commands, passphrase=passphrase) as store:
             listed = await store.list()
     except (vault.VaultError, OSError) as error:
+        if passphrase is not None and session is not None:
+            session.clear()
         status.update(terminal_only=True, error=_brief(error))
         return status
     status.update(
         state="unlocked",
+        terminal_only=False,
         entries=[
             {"name": item.ref.id, "uri": item.ref.uri, "revision": item.revision} for item in listed
         ],
     )
+    if passphrase is not None:
+        status["web_unlocked"] = True
     return status
 
 
@@ -684,8 +833,10 @@ def _revision(value: Any, name: str) -> int | None:
     return value
 
 
-async def _writable_vault(action: str, name: str) -> tuple[Any, Any]:
-    """The Vault modules, once it is known that this gateway can change the Vault."""
+async def _writable_vault(
+    action: str, name: str, session: VaultSession | None = None
+) -> tuple[Any, Any, bytes | None]:
+    """The Vault modules and optional Web passphrase, once writable is verified."""
     vault, vault_commands = await blocking(_load_vault)
     status = await blocking(_inspect_vault, vault)
     if not status["configured"]:
@@ -696,17 +847,59 @@ async def _writable_vault(action: str, name: str) -> tuple[Any, Any]:
     if status["error"]:
         raise ApiError(409, status["error"])
     if status["terminal_only"]:
+        passphrase = session.get(status["path"]) if session is not None else None
+        if passphrase is not None:
+            return vault, vault_commands, passphrase
         command = _vault_command(action, passphrase=True, name=name)
         raise TerminalOnlyError(
             "This Vault is unlocked with a passphrase, which needs a terminal. "
             f"Run `{command}` on the machine running Koder.",
             command,
         )
-    return vault, vault_commands
+    return vault, vault_commands, None
 
 
-async def get_vault(_request: web.Request) -> web.Response:
-    return json_response(await _vault_status())
+async def get_vault(request: web.Request) -> web.Response:
+    return json_response(await _vault_status(request.app[VAULT_SESSION]))
+
+
+async def unlock_vault_web(request: web.Request) -> web.Response:
+    """Unlock a passphrase-protected Vault in memory for this gateway session."""
+    body = await read_json(request)
+    raw = text_field(body, "passphrase", limit=4096)
+    if not raw:
+        raise ApiError(400, "Enter the Vault passphrase.")
+    vault, _vault_commands = await blocking(_load_vault)
+    status = await blocking(_inspect_vault, vault)
+    if not status["configured"]:
+        raise ApiError(409, "The Vault is not set up yet.")
+    if status["backend"] != "passphrase":
+        raise ApiError(400, "This Vault uses the system keychain and does not take a passphrase.")
+    secret_bytes = raw.encode("utf-8")
+    store = vault.SecretStore()
+    try:
+        await store.unlock(vault.UnlockSource.passphrase(secret_bytes))
+        listed = await store.list()
+    except (vault.VaultError, OSError):
+        raise ApiError(401, "Incorrect Vault passphrase.") from None
+    finally:
+        await store.lock()
+    request.app[VAULT_SESSION].set(status["path"], secret_bytes)
+    status.update(
+        state="unlocked",
+        terminal_only=False,
+        web_unlocked=True,
+        entries=[
+            {"name": item.ref.id, "uri": item.ref.uri, "revision": item.revision} for item in listed
+        ],
+    )
+    return json_response(status)
+
+
+async def lock_vault_web(request: web.Request) -> web.Response:
+    """Immediately lock and wipe any Web-unlocked Vault passphrase from memory."""
+    request.app[VAULT_SESSION].clear()
+    return json_response(await _vault_status(request.app[VAULT_SESSION]))
 
 
 async def put_vault_entry(request: web.Request) -> web.Response:
@@ -719,9 +912,11 @@ async def put_vault_entry(request: web.Request) -> web.Response:
         record = vault.CredentialRecord(ref, value)
     except ValueError:
         raise ApiError(400, "The value is too large for the Vault (64 KiB at most).") from None
-    modules = await _writable_vault("import", ref.id)
+    vault_mod, vault_cmds, passphrase = await _writable_vault(
+        "import", ref.id, request.app[VAULT_SESSION]
+    )
     try:
-        async with _unlocked(*modules) as store:
+        async with _unlocked(vault_mod, vault_cmds, passphrase=passphrase) as store:
             stored = await store.put_record(record, expected)
     except vault.VaultRevisionError:
         reason = (
@@ -739,9 +934,11 @@ async def delete_vault_entry(request: web.Request) -> web.Response:
     vault, _commands = await blocking(_load_vault)
     ref = _secret_ref(vault, unquote(request.match_info["name"]))
     expected = _revision(request.query.get("revision"), "revision")
-    modules = await _writable_vault("remove", ref.id)
+    vault_mod, vault_cmds, passphrase = await _writable_vault(
+        "remove", ref.id, request.app[VAULT_SESSION]
+    )
     try:
-        async with _unlocked(*modules) as store:
+        async with _unlocked(vault_mod, vault_cmds, passphrase=passphrase) as store:
             current = {item.ref: item.revision for item in await store.list()}
             if ref not in current:
                 raise ApiError(404, f"The Vault holds no credential named `{ref.id}`.")
@@ -762,15 +959,22 @@ def register(routes: web.UrlDispatcher) -> None:
     routes.add_get("/api/accounts", list_accounts)
     routes.add_get("/api/accounts/vault", get_vault)
     routes.add_post("/api/accounts/vault", put_vault_entry)
+    routes.add_post("/api/accounts/vault/unlock", unlock_vault_web)
+    routes.add_post("/api/accounts/vault/lock", lock_vault_web)
     routes.add_delete("/api/accounts/vault/{name:.+}", delete_vault_entry)
     routes.add_get("/api/accounts/login/{login_id}", get_login)
+    routes.add_post("/api/accounts/login/{login_id}/code", complete_code_login)
     routes.add_delete("/api/accounts/login/{login_id}", cancel_login)
     routes.add_post("/api/accounts/{provider}/login", start_login)
+    routes.add_post("/api/accounts/{provider}/code-login", start_code_login)
     routes.add_delete("/api/accounts/{provider}", sign_out)
 
 
 def setup(app: web.Application) -> None:
     logins = Logins()
+    vault_session = VaultSession()
     app[LOGINS] = logins
     app[REVOKING] = asyncio.Lock()
+    app[VAULT_SESSION] = vault_session
     app.on_cleanup.append(logins.aclose)
+    app.on_cleanup.append(vault_session.aclose)

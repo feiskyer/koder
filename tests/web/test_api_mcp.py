@@ -753,3 +753,81 @@ async def test_validation_and_damaged_file_refusals(api, tmp_path):
     user_scope = next(s for s in broken_cfg["scopes"] if s["scope"] == "user")
     assert user_scope["writable"] is False and user_scope["error"]
     assert (await _add(api, "user", {"name": "u2", "command": "echo"})).status == 409
+
+
+@pytest.mark.asyncio
+async def test_mcp_oauth_form_fields_round_trip_and_keep_secret(api):
+    # Create an HTTP server with structured OAuth fields
+    created = await api.post(
+        "/api/mcp",
+        json={
+            "scope": "user",
+            "server": {
+                "name": "oauth-srv",
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "oauth": {
+                    "client_id": "web-client-1",
+                    "client_secret": "super-secret-oauth-val",
+                    "callback_port": 8765,
+                    "auth_server_metadata_url": "https://auth.example.com/.well-known/oauth-authorization-server",
+                    "scopes": ["read:tools", "write:tools"],
+                },
+            },
+        },
+    )
+    assert created.status == 201, await created.text()
+    raw = await created.text()
+    assert "super-secret-oauth-val" not in raw
+    entry = _named(json.loads(raw), "oauth-srv", "user")
+    assert entry["oauth"] == {"configured": True, "authenticated": False}
+    assert entry["oauth_config"] == {
+        "client_id": "web-client-1",
+        "client_secret_set": True,
+        "callback_port": 8765,
+        "auth_server_metadata_url": "https://auth.example.com/.well-known/oauth-authorization-server",
+        "scopes": ["read:tools", "write:tools"],
+    }
+
+    # Update client_id while keeping stored client_secret via {"$secret": True}
+    updated = await api.put(
+        "/api/mcp/oauth-srv",
+        json={
+            "scope": "user",
+            "server": {
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "oauth": {
+                    "client_id": "web-client-2",
+                    "client_secret": {"$secret": True},
+                    "callback_port": 9001,
+                    "scopes": ["read:tools"],
+                },
+            },
+        },
+    )
+    assert updated.status == 200, await updated.text()
+    up_raw = await updated.text()
+    assert "super-secret-oauth-val" not in up_raw
+    up_entry = _named(json.loads(up_raw), "oauth-srv", "user")
+    assert up_entry["oauth_config"]["client_id"] == "web-client-2"
+    assert up_entry["oauth_config"]["client_secret_set"] is True
+    assert up_entry["oauth_config"]["callback_port"] == 9001
+    assert up_entry["oauth_config"]["scopes"] == ["read:tools"]
+
+    # Clearing OAuth with null removes it cleanly
+    cleared = await api.put(
+        "/api/mcp/oauth-srv",
+        json={
+            "scope": "user",
+            "server": {
+                "transport": "http",
+                "url": "https://mcp.example.com/mcp",
+                "oauth": None,
+            },
+        },
+    )
+    assert cleared.status == 200
+    clr_entry = _named(await cleared.json(), "oauth-srv", "user")
+    assert clr_entry["oauth"] == {"configured": False, "authenticated": None}
+    assert clr_entry["oauth_config"] is None
