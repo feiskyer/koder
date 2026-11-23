@@ -93,19 +93,27 @@ def test_cancelled_actual_sdk_refresh_keeps_lease_until_worker_and_abandoned_cor
     from koder_agent.auth.copilot_native import native_call, wait_native_idle
 
     state = native_environment
-    (state.cache / "api-key.json").write_text(json.dumps({**state.info, "expires_at": 1}))
+    authenticator = importlib.import_module("litellm.llms.github_copilot.authenticator")
+    uses_legacy_api_key_file = hasattr(authenticator, "DEFAULT_GITHUB_API_KEY_URL")
+    if uses_legacy_api_key_file:
+        (state.cache / "api-key.json").write_text(json.dumps({**state.info, "expires_at": 1}))
+        expected_auth_url = "https://issuer.invalid/copilot-token"
+    else:
+        cache_obj = getattr(authenticator, "_COPILOT_API_BASE_CACHE", None)
+        if cache_obj is not None and hasattr(cache_obj, "cache_dict"):
+            monkeypatch.setattr(cache_obj, "cache_dict", {})
+        expected_auth_url = authenticator.DEFAULT_GITHUB_COPILOT_USER_URL
     started, release = threading.Event(), threading.Event()
     auth_requests, model_requests, returned_coroutines = [], [], []
 
     class TokenClient:
         def get(self, url, *, headers):
-            assert url == "https://issuer.invalid/copilot-token"
+            assert url == expected_auth_url
             auth_requests.append(url)
             started.set()
             assert release.wait(5), "test did not release its owned token worker"
             return httpx.Response(200, json=state.info, request=httpx.Request("GET", url))
 
-    authenticator = importlib.import_module("litellm.llms.github_copilot.authenticator")
     monkeypatch.setattr(authenticator, "get_httpx_client", lambda: TokenClient())
     main = importlib.import_module("litellm.main")
     original = main.openai_chat_completions.acompletion
@@ -143,7 +151,8 @@ def test_cancelled_actual_sdk_refresh_keeps_lease_until_worker_and_abandoned_cor
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 1)
             await assert_busy(state.source)
-            assert json.loads((state.cache / "api-key.json").read_text())["expires_at"] == 1
+            if uses_legacy_api_key_file:
+                assert json.loads((state.cache / "api-key.json").read_text())["expires_at"] == 1
         finally:
             release.set()
             if not task.done():

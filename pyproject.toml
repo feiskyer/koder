@@ -17,7 +17,7 @@ keywords = [
 dependencies = [
     "openai-agents[litellm]>=0.24.0,<0.25",
     "mcp>=1.30.0,<3",
-    "litellm==1.106.6",
+    "litellm>=1.110.2",
     "tiktoken>=0.14.0",
     "boto3>=1.43.122",
     "requests>=2.34.2",
@@ -87,11 +87,6 @@ default-groups = ["dev", "default-runtime"]
 conflicts = [
     [{group = "default-runtime"}, {extra = "blaxel"}],
     [{group = "default-runtime"}, {extra = "daytona"}],
-]
-# Temporary SDK 3 compatibility override; remove when a stable LiteLLM allows OpenAI 3.
-# https://github.com/BerriAI/litellm/pull/44927
-override-dependencies = [
-    { package = { name = "litellm", version = "1.106.6" }, dependencies = ["openai>=2.20.0,<4"] },
 ]
 
 [dependency-groups]

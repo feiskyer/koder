@@ -114,7 +114,6 @@ def test_unchanged_versions_preserve_exact_file(project, pypi):
     upgrade_dependency.update_pyproject()
 
     assert project.read_text() == source
-    assert not any("/litellm/" in call.args[0] for call in get.call_args_list)
 
 
 def test_scoped_override_holds_litellm_while_other_packages_upgrade(project, pypi, capsys):

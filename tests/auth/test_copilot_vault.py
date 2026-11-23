@@ -74,7 +74,10 @@ async def test_path_resolution_matches_sdk_without_initializing_it(tmp_path, mon
     native = Authenticator()  # HOME belongs to scripts/test.sh's disposable test profile.
     assert defaults.token_dir == Path(native.token_dir).resolve()
     assert defaults.access_token_file == Path(native.access_token_file).resolve()
-    assert defaults.api_key_file == Path(native.api_key_file).resolve()
+    if hasattr(native, "api_key_file"):
+        assert defaults.api_key_file == Path(native.api_key_file).resolve()
+    else:
+        assert defaults.api_key_file == defaults.token_dir / "api-key.json"
     directory = tmp_path / "not-created"
     absolute_api = tmp_path / "external-api.json"
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(directory))
@@ -85,7 +88,10 @@ async def test_path_resolution_matches_sdk_without_initializing_it(tmp_path, mon
     native = Authenticator()  # Its mkdir is confined to this test's owned directory.
     assert paths.token_dir == Path(native.token_dir)
     assert paths.access_token_file == Path(native.access_token_file)
-    assert paths.api_key_file == Path(native.api_key_file) == absolute_api
+    if hasattr(native, "api_key_file"):
+        assert paths.api_key_file == Path(native.api_key_file) == absolute_api
+    else:
+        assert paths.api_key_file == absolute_api
 
 
 async def test_pair_roundtrip_preserves_native_fields_v1_format_and_frozen_exchange(
