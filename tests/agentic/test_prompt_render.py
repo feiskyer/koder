@@ -1079,7 +1079,8 @@ async def test_x10_litellm_bodies_carry_the_breakpoint_only_on_chat_completions(
     url, body = await litellm_request(monkeypatch, model, bridged, **call)
     assert url.path.endswith("/v1/responses")
     assert body["prompt_cache_key"] == KEY
-    assert body["input"][0]["content"][0] == {"type": "input_text", "text": CONTEXT}
+    user_input = next(item for item in body["input"] if item.get("role") == "user")
+    assert user_input["content"][0] == {"type": "input_text", "text": CONTEXT}
     assert "prompt_cache_options" not in body
     assert marker_count(body, "prompt_cache_breakpoint") == 0
 

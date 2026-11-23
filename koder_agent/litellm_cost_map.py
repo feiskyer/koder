@@ -66,7 +66,7 @@ def _mcp1_gateway_compatibility_needed() -> bool:
 
 
 def _configure_mcp1_responses_gateway() -> None:
-    """Avoid LiteLLM 1.106.6's unused MCP 2 imports on ordinary Responses calls."""
+    """Avoid LiteLLM's unused MCP 2 imports on ordinary Responses calls."""
     responses = importlib.import_module("litellm.responses.main")
     original = getattr(responses, "_responses_try_dispatch_mcp_gateway", None)
     if original is None or getattr(original, "_koder_mcp1_guard", False):

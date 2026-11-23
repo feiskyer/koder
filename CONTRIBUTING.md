@@ -74,12 +74,6 @@ We use automated tooling to maintain consistent code quality:
 
 ### Isolated Test Validation
 
-The current lock uses a version-scoped uv override for LiteLLM 1.106.6's
-OpenAI dependency so Agents SDK 0.24 can use OpenAI 3. Use `uv sync --locked`
-from this checkout; ordinary package installs do not inherit the override.
-`uv pip check` still reports LiteLLM's original `openai<3` metadata conflict.
-Remove the override when a stable LiteLLM release declares OpenAI 3 support.
-
 Run primary unit and non-E2E integration tests against the Python/dependencies
 behind your installed `koder` command, not a historical locked environment:
 

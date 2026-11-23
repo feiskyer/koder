@@ -143,9 +143,10 @@ def prepare_environment(
         "LITELLM_LOCAL_MODEL_COST_MAP": "True",
     }
     if route.copilot:
-        # The Copilot provider takes its endpoint from the SDK token cache.
+        # The Copilot provider takes its token/endpoint from the SDK token cache.
         tokens = root / "copilot-tokens"
         tokens.mkdir()
+        (tokens / "access-token").write_text("synthetic-copilot-token", encoding="utf-8")
         (tokens / "api-key.json").write_text(
             json.dumps(
                 {
@@ -157,6 +158,7 @@ def prepare_environment(
             encoding="utf-8",
         )
         environment["GITHUB_COPILOT_TOKEN_DIR"] = str(tokens)
+        environment["GITHUB_COPILOT_API_BASE"] = server.root_url
     else:
         environment["KODER_BASE_URL"] = server.root_url + route.url_suffix
     if declare_endpoint and route.endpoint_protocol:

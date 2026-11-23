@@ -92,7 +92,16 @@ def _publish_cache(authenticator, access_token: str, api_key_info: dict) -> None
     from .copilot_native import require_legacy_copilot
 
     access_path = Path(authenticator.access_token_file)
-    api_path = Path(authenticator.api_key_file)
+    api_path = Path(
+        getattr(
+            authenticator,
+            "api_key_file",
+            os.path.join(
+                authenticator.token_dir,
+                os.getenv("GITHUB_COPILOT_API_KEY_FILE", "api-key.json"),
+            ),
+        )
+    )
     if access_path.resolve() == api_path.resolve():
         raise CopilotLoginError("GitHub Copilot cache paths must be distinct")
     paths = (access_path, api_path)
@@ -121,11 +130,14 @@ class CopilotCredentials:
 
 
 def _login_endpoints(sdk, exchange_url):
+    default_api_key_url = getattr(
+        sdk, "DEFAULT_GITHUB_API_KEY_URL", "https://api.github.com/copilot_internal/v2/token"
+    )
     return (
         os.getenv("GITHUB_COPILOT_CLIENT_ID", sdk.DEFAULT_GITHUB_CLIENT_ID),
         os.getenv("GITHUB_COPILOT_DEVICE_CODE_URL", sdk.DEFAULT_GITHUB_DEVICE_CODE_URL),
         os.getenv("GITHUB_COPILOT_ACCESS_TOKEN_URL", sdk.DEFAULT_GITHUB_ACCESS_TOKEN_URL),
-        exchange_url or os.getenv("GITHUB_COPILOT_API_KEY_URL", sdk.DEFAULT_GITHUB_API_KEY_URL),
+        exchange_url or os.getenv("GITHUB_COPILOT_API_KEY_URL", default_api_key_url),
     )
 
 
