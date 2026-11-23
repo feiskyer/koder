@@ -1,7 +1,7 @@
 // Provider OAuth sign-in and the credential Vault.
 // Tokens and Vault values are never returned by the server or shown here.
 
-import { Check, Copy, ExternalLink, Plus, RefreshCw } from "lucide-react";
+import { Check, Copy, ExternalLink, Lock, Plus, RefreshCw, Unlock } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parseTime, shortPath } from "../../core/format";
 import { ApiError, errorText, http, withQuery } from "../../core/http";
@@ -59,7 +59,19 @@ const m = defineMessages(
     keyEnvHint: "Configured via `${env}` or config.yaml under Models.",
     copilotReplaceHint: "Stored in LiteLLM cache. Sign in again to replace it.",
     terminalVaultHint: "This provider's credential is stored in the Vault. Run this command in a terminal:",
-    terminalCodeHint: "This provider requires pasting an authorization code in a terminal:",
+    terminalCodeHint: "Sign in with a pasted authorization code here, or run in a terminal:",
+    signInWithCode: "Sign in with code",
+    codeTitle: "Paste authorization code",
+    codeHint: "Open the sign-in page, approve access, then paste the code (or redirect URL) below:",
+    codePlaceholder: "Paste authorization code or code#state…",
+    codeSubmit: "Complete sign-in",
+    vaultUnlockTitle: "Unlock passphrase Vault for this session",
+    vaultUnlockHint: "Passphrase stays in memory only (auto-locks after 15 min idle) and is never saved to disk.",
+    vaultPassphrasePlaceholder: "Enter Vault passphrase…",
+    vaultUnlock: "Unlock",
+    vaultLock: "Lock",
+    vaultUnlockedToast: "Vault unlocked for this session.",
+    vaultLockedToast: "Vault locked.",
     browserTitle: "Finish sign-in in your browser",
     browserHint: "Open the sign-in page below. After you approve, your browser redirects to `{callback}` on the machine running Koder.",
     openSignIn: "Open sign-in page",
@@ -140,7 +152,19 @@ const m = defineMessages(
     keyEnvHint: "通过 `${env}` 或“模型”页面中的 config.yaml 配置。",
     copilotReplaceHint: "保存在 LiteLLM 缓存中。如需更换，请重新登录。",
     terminalVaultHint: "该供应商的凭据保存在保险库中，请在终端运行以下命令：",
-    terminalCodeHint: "该供应商需要在终端中粘贴授权码完成登录：",
+    terminalCodeHint: "可直接在网页粘贴授权码登录，或在终端运行：",
+    signInWithCode: "授权码登录",
+    codeTitle: "粘贴授权码完成登录",
+    codeHint: "打开登录页面完成授权后，将页面显示的授权码（或完整回调 URL）粘贴到下方：",
+    codePlaceholder: "粘贴授权码或 code#state…",
+    codeSubmit: "完成登录",
+    vaultUnlockTitle: "在当前会话解锁口令保险库",
+    vaultUnlockHint: "口令仅驻留内存（闲置 15 分钟自动锁定），绝不落盘或回传。",
+    vaultPassphrasePlaceholder: "输入保险库口令…",
+    vaultUnlock: "解锁",
+    vaultLock: "锁定",
+    vaultUnlockedToast: "保险库已在当前会话解锁。",
+    vaultLockedToast: "保险库已锁定。",
     browserTitle: "在浏览器中完成登录",
     browserHint: "打开下方登录页面并授权。完成后浏览器会跳转至运行 Koder 的本机地址 `{callback}`。",
     openSignIn: "打开登录页面",
@@ -191,13 +215,14 @@ const m = defineMessages(
 interface LoginState {
   login_id: string;
   provider: string;
-  flow: "browser" | "device";
+  flow: "browser" | "device" | "code";
   state: "pending" | "done" | "expired" | "failed";
   error: string | null;
   expires_in: number;
   authorize_url?: string | null;
   callback_local?: boolean;
   callback_url?: string | null;
+  manual_code?: boolean;
   user_code?: string | null;
   verification_url?: string | null;
 }
@@ -247,6 +272,7 @@ interface VaultData {
   state: "missing" | "locked" | "unlocked";
   entries: VaultEntry[] | null;
   terminal_only: boolean;
+  web_unlocked?: boolean;
   command: string;
   error: string | null;
 }
@@ -328,13 +354,18 @@ function CommandStrip({ command }: { command: string }) {
 
 function ActiveLoginPanel({
   login,
+  onCompleteCode,
   onCancel,
   onDismiss,
 }: {
   login: LoginState;
+  onCompleteCode?: (code: string) => Promise<void>;
   onCancel: () => Promise<void>;
   onDismiss: () => void;
 }) {
+  const [pastedCode, setPastedCode] = useState("");
+  const [submittingCode, setSubmittingCode] = useState(false);
+
   if (login.state !== "pending") {
     return (
       <div className="sys-panel" data-tone="warn">
@@ -353,10 +384,74 @@ function ActiveLoginPanel({
     <div className="sys-panel" data-tone="live">
       <div className="sys-panel-head">
         <span className="sys-panel-title">
-          {login.flow === "device" ? m("deviceTitle") : m("browserTitle")}
+          {login.flow === "device"
+            ? m("deviceTitle")
+            : login.flow === "code"
+              ? m("codeTitle")
+              : m("browserTitle")}
         </span>
         <span className="mono num">{m("waiting", { seconds: login.expires_in })}</span>
       </div>
+
+      {login.flow === "code" && (
+        <>
+          <p>{m("codeHint")}</p>
+          <div className="sys-panel-actions">
+            {login.authorize_url && (
+              <a
+                className="btn btn-primary sys-btn-link"
+                href={login.authorize_url}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <ExternalLink size={14} aria-hidden />
+                {m("openSignIn")}
+              </a>
+            )}
+            {login.authorize_url && (
+              <Button kind="quiet" onClick={() => void copyText(login.authorize_url!)}>
+                <Copy size={14} aria-hidden />
+                {m("copyLink")}
+              </Button>
+            )}
+          </div>
+          <form
+            className="sys-code-form"
+            onSubmit={async (event) => {
+              event.preventDefault();
+              if (!pastedCode.trim() || !onCompleteCode || submittingCode) return;
+              setSubmittingCode(true);
+              try {
+                await onCompleteCode(pastedCode.trim());
+                setPastedCode("");
+              } finally {
+                setSubmittingCode(false);
+              }
+            }}
+          >
+            <input
+              type="text"
+              className="mono"
+              value={pastedCode}
+              autoComplete="off"
+              placeholder={m("codePlaceholder")}
+              aria-label={m("codeTitle")}
+              onChange={(event) => setPastedCode(event.target.value)}
+            />
+            <Button
+              kind="decide"
+              type="submit"
+              busy={submittingCode}
+              disabled={!pastedCode.trim() || submittingCode}
+            >
+              {m("codeSubmit")}
+            </Button>
+            <Button kind="quiet" onClick={onCancel}>
+              {m("cancel")}
+            </Button>
+          </form>
+        </>
+      )}
 
       {login.flow === "browser" && (
         <>
@@ -525,6 +620,8 @@ export function Accounts({ home }: { home?: string }) {
   const [vaultDialog, setVaultDialog] = useState<
     { mode: "add" } | { mode: "replace"; entry: VaultEntry } | null
   >(null);
+  const [passphrase, setPassphrase] = useState("");
+  const [unlockingVault, setUnlockingVault] = useState(false);
 
   // Sync any pending logins reported by the gateway when accounts refresh.
   useEffect(() => {
@@ -618,6 +715,48 @@ export function Accounts({ home }: { home?: string }) {
       );
       setLogins((prev) => ({ ...prev, [entry.id]: started }));
     });
+  };
+
+  const startCodeLogin = async (entry: ProviderEntry) => {
+    await attempt(async () => {
+      const started = await http.post<LoginState>(
+        `/api/accounts/${encodeURIComponent(entry.id)}/code-login`,
+      );
+      setLogins((prev) => ({ ...prev, [entry.id]: started }));
+    });
+  };
+
+  const completeCodeLogin = async (login: LoginState, code: string) => {
+    const ok = await attempt(async () => {
+      await http.post(`/api/accounts/login/${encodeURIComponent(login.login_id)}/code`, { code });
+      setLogins((prev) => {
+        const next = { ...prev };
+        delete next[login.provider];
+        return next;
+      });
+    }, m("signedIn", { name: providersRef.current.find((p) => p.id === login.provider)?.name ?? login.provider }));
+    if (ok) await accounts.reload();
+  };
+
+  const unlockVault = async () => {
+    if (!passphrase || unlockingVault) return;
+    setUnlockingVault(true);
+    try {
+      const ok = await attempt(async () => {
+        await http.post("/api/accounts/vault/unlock", { passphrase });
+        setPassphrase("");
+      }, m("vaultUnlockedToast"));
+      if (ok) await vault.reload();
+    } finally {
+      setUnlockingVault(false);
+    }
+  };
+
+  const lockVault = async () => {
+    const ok = await attempt(async () => {
+      await http.post("/api/accounts/vault/lock", {});
+    }, m("vaultLockedToast"));
+    if (ok) await vault.reload();
   };
 
   const cancelLogin = async (login: LoginState) => {
@@ -716,6 +855,11 @@ export function Accounts({ home }: { home?: string }) {
                   entry.flow !== "key" &&
                   !entry.terminal_only &&
                   (!activeLogin || activeLogin.state !== "pending");
+                const canCodeSignIn =
+                  entry.flow === "browser" &&
+                  entry.terminal_only &&
+                  !entry.vault &&
+                  (!activeLogin || activeLogin.state !== "pending");
 
                 return (
                   <div className="item sys-item" key={entry.id}>
@@ -761,6 +905,7 @@ export function Accounts({ home }: { home?: string }) {
                       {activeLogin && (
                         <ActiveLoginPanel
                           login={activeLogin}
+                          onCompleteCode={(code) => completeCodeLogin(activeLogin, code)}
                           onCancel={() => cancelLogin(activeLogin)}
                           onDismiss={() =>
                             setLogins((prev) => {
@@ -777,6 +922,11 @@ export function Accounts({ home }: { home?: string }) {
                       {canSignIn && (
                         <Button kind="plain" onClick={() => startLogin(entry)}>
                           {entry.stored ? m("signInAgain") : m("signIn")}
+                        </Button>
+                      )}
+                      {canCodeSignIn && (
+                        <Button kind="plain" onClick={() => startCodeLogin(entry)}>
+                          {entry.stored ? m("signInAgain") : m("signInWithCode")}
                         </Button>
                       )}
                       {entry.stored && entry.can_sign_out && (
@@ -797,10 +947,18 @@ export function Accounts({ home }: { home?: string }) {
           note={inlineCode(m("vaultNote"))}
           actions={
             vaultWritable ? (
-              <Button kind="plain" onClick={() => setVaultDialog({ mode: "add" })}>
-                <Plus size={14} aria-hidden />
-                {m("addEntry")}
-              </Button>
+              <div className="sys-panel-actions">
+                {vaultData?.web_unlocked && (
+                  <Button kind="quiet" onClick={() => void lockVault()}>
+                    <Lock size={14} aria-hidden />
+                    {m("vaultLock")}
+                  </Button>
+                )}
+                <Button kind="plain" onClick={() => setVaultDialog({ mode: "add" })}>
+                  <Plus size={14} aria-hidden />
+                  {m("addEntry")}
+                </Button>
+              </div>
             ) : undefined
           }
         >
@@ -844,6 +1002,41 @@ export function Accounts({ home }: { home?: string }) {
                     )}
                   </div>
                   {vaultData.error && <p className="inline-error">{vaultData.error}</p>}
+                  {vaultData.configured &&
+                    vaultData.backend === "passphrase" &&
+                    vaultData.state === "locked" && (
+                      <div className="sys-panel" data-tone="live">
+                        <div className="sys-panel-head">
+                          <span className="sys-panel-title">{m("vaultUnlockTitle")}</span>
+                        </div>
+                        <p>{m("vaultUnlockHint")}</p>
+                        <form
+                          className="sys-code-form"
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            void unlockVault();
+                          }}
+                        >
+                          <input
+                            type="password"
+                            value={passphrase}
+                            autoComplete="off"
+                            placeholder={m("vaultPassphrasePlaceholder")}
+                            aria-label={m("vaultUnlockTitle")}
+                            onChange={(event) => setPassphrase(event.target.value)}
+                          />
+                          <Button
+                            kind="decide"
+                            type="submit"
+                            busy={unlockingVault}
+                            disabled={!passphrase || unlockingVault}
+                          >
+                            <Unlock size={13} aria-hidden />
+                            {m("vaultUnlock")}
+                          </Button>
+                        </form>
+                      </div>
+                    )}
                   {(!vaultData.configured || vaultData.terminal_only) && (
                     <div className="sys-panel">
                       <p>

@@ -153,3 +153,23 @@
   background: var(--cinnabar-wash);
   color: var(--cinnabar-ink);
 }
+
+.ext-oauth-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-2);
+  background: var(--paper-2);
+}
+
+.ext-secret-keep {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ext-secret-keep > :first-child {
+  flex: 1;
+}

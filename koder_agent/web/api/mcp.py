@@ -212,6 +212,72 @@ def _pairs(value: Any, label: str) -> dict[str, Any]:
     return pairs
 
 
+def _oauth_input(value: Any) -> dict[str, Any] | None:
+    """Validate structured OAuth fields; ``None`` clears OAuth config."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ApiError(400, "`oauth` must be an object or null.")
+    out: dict[str, Any] = {}
+
+    raw_cid = value.get("client_id", value.get("clientId"))
+    if raw_cid is not None:
+        if not isinstance(raw_cid, str) or len(raw_cid) > 512 or _CONTROL.search(raw_cid):
+            raise ApiError(400, "`oauth.client_id` must be single-line text.")
+        if raw_cid.strip():
+            out["clientId"] = raw_cid.strip()
+
+    if "client_secret" in value or "clientSecret" in value:
+        raw_secret = value.get("client_secret", value.get("clientSecret"))
+        if isinstance(raw_secret, dict) and raw_secret.get("$secret") is True:
+            out["clientSecret"] = _KEEP
+        elif raw_secret is None or raw_secret == "":
+            pass
+        elif (
+            isinstance(raw_secret, str)
+            and len(raw_secret) <= MAX_VALUE_CHARS
+            and not _CONTROL.search(raw_secret)
+        ):
+            out["clientSecret"] = raw_secret
+        else:
+            raise ApiError(400, "`oauth.client_secret` must be single-line text.")
+
+    raw_port = value.get("callback_port", value.get("callbackPort"))
+    if raw_port is not None and raw_port != "":
+        if isinstance(raw_port, bool):
+            raise ApiError(400, "`oauth.callback_port` must be an integer between 1 and 65535.")
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError) as error:
+            raise ApiError(
+                400, "`oauth.callback_port` must be an integer between 1 and 65535."
+            ) from error
+        if not 1 <= port <= 65535:
+            raise ApiError(400, "`oauth.callback_port` must be between 1 and 65535.")
+        out["callbackPort"] = port
+
+    raw_meta = value.get("auth_server_metadata_url", value.get("authServerMetadataUrl"))
+    if raw_meta is not None:
+        if not isinstance(raw_meta, str) or len(raw_meta) > 4096 or _CONTROL.search(raw_meta):
+            raise ApiError(400, "`oauth.auth_server_metadata_url` must be a valid URL.")
+        cleaned_meta = raw_meta.strip()
+        if cleaned_meta:
+            if not cleaned_meta.startswith(("https://", "http://")):
+                raise ApiError(
+                    400, "`oauth.auth_server_metadata_url` must start with http:// or https://."
+                )
+            out["authServerMetadataUrl"] = cleaned_meta
+
+    if "scopes" in value and value["scopes"] is not None:
+        scopes = [
+            item.strip() for item in _strings(value["scopes"], "oauth.scopes") if item.strip()
+        ]
+        if scopes:
+            out["scopes"] = list(dict.fromkeys(scopes))
+
+    return out or None
+
+
 def _changes(server: dict[str, Any]) -> dict[str, Any]:
     """The fields a request names, validated, under the runtime's own field names."""
     fields: dict[str, Any] = {}
@@ -228,6 +294,8 @@ def _changes(server: dict[str, Any]) -> dict[str, Any]:
         fields["env_vars"] = _pairs(server["env"], "env")
     if "headers" in server:
         fields["headers"] = _pairs(server["headers"], "headers")
+    if "oauth" in server:
+        fields["oauth"] = _oauth_input(server["oauth"])
     if "cache_tools_list" in server:
         if not isinstance(server["cache_tools_list"], bool):
             raise ApiError(400, "`cache_tools_list` must be true or false.")
@@ -241,7 +309,7 @@ def _changes(server: dict[str, Any]) -> dict[str, Any]:
 
 
 def _with_kept(values: dict[str, Any], stored: Any = None) -> dict[str, Any]:
-    """``values`` with every kept variable and header filled in from ``stored``."""
+    """``values`` with every kept variable, header, and OAuth secret filled in from ``stored``."""
     for field, label in (("env_vars", "env"), ("headers", "headers")):
         before = getattr(stored, field, None) or {}
         filled = {}
@@ -252,6 +320,13 @@ def _with_kept(values: dict[str, Any], stored: Any = None) -> dict[str, Any]:
                 value = before[name]
             filled[name] = value
         values[field] = filled
+    oauth = values.get("oauth")
+    if isinstance(oauth, dict) and oauth.get("clientSecret") is _KEEP:
+        before_oauth = getattr(stored, "oauth", None) or {}
+        stored_secret = before_oauth.get("clientSecret") or before_oauth.get("client_secret")
+        if not stored_secret:
+            raise ApiError(400, "`oauth.client_secret` has no stored value to keep.")
+        values["oauth"] = {**oauth, "clientSecret": stored_secret}
     return values
 
 
@@ -360,6 +435,22 @@ def _oauth(written: Any, resolved: Any) -> dict[str, Any]:
     return {"configured": configured, "authenticated": _signed_in(resolved) if known else None}
 
 
+def _oauth_config(written: Any) -> dict[str, Any] | None:
+    """Non-secret OAuth fields for the editor form; ``clientSecret`` never leaves the gateway."""
+    raw = getattr(written, "oauth", None)
+    if not isinstance(raw, dict) or not raw:
+        return None
+    return {
+        "client_id": raw.get("clientId") or raw.get("client_id") or None,
+        "client_secret_set": bool(raw.get("clientSecret") or raw.get("client_secret")),
+        "callback_port": raw.get("callbackPort") or raw.get("callback_port") or None,
+        "auth_server_metadata_url": (
+            raw.get("authServerMetadataUrl") or raw.get("auth_server_metadata_url") or None
+        ),
+        "scopes": list(raw.get("scopes") or []),
+    }
+
+
 def _blank(name: str, scope: str, directory: str | None, source: str) -> dict[str, Any]:
     """The shape of every server entry, for a definition nothing can be read from."""
     return {
@@ -378,6 +469,7 @@ def _blank(name: str, scope: str, directory: str | None, source: str) -> dict[st
         "blocked_tools": [],
         "execution": None,
         "oauth": {"configured": False, "authenticated": None},
+        "oauth_config": None,
         "source": source,
         "directory": directory,
         "editable": False,
@@ -412,6 +504,7 @@ def _entry(
         "blocked_tools": list(written.blocked_tools or []),
         "execution": _execution(written.execution),
         "oauth": _oauth(written, resolved),
+        "oauth_config": _oauth_config(written),
         # A workspace launch has no command, URL or variables for a form to hold.
         "editable": getattr(written.execution, "location", None) != "workspace",
     }

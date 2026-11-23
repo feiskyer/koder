@@ -740,3 +740,65 @@ async def test_a_keychain_that_refuses_leaves_the_vault_locked(api, keychain, mo
     assert status["state"] == "locked" and status["entries"] is None
     assert status["terminal_only"] is True and "Keychain" in status["error"]
     assert added.status == 409 and "Keychain" in (await added.json())["error"]
+
+
+@pytest.mark.asyncio
+async def test_manual_code_paste_sign_in_completes_for_claude(api, tokens, provider):
+    started = await api.post("/api/accounts/claude/code-login")
+    assert started.status == 200, await started.text()
+    login = await started.json()
+    assert login["flow"] == "code" and login["manual_code"] is True
+    assert login["authorize_url"] == "https://auth.example.invalid/authorize?state=expected-state"
+    assert "pkce-verifier" not in json.dumps(login)
+
+    # Submitting a full callback URL extracts the code and completes sign-in
+    done = await api.post(
+        f"/api/accounts/login/{login['login_id']}/code",
+        json={"code": "https://console.anthropic.com/oauth/code/callback?code=pasted-123"},
+    )
+    assert done.status == 200, await done.text()
+    finished = await done.json()
+    assert finished["state"] == "done" and finished["authorize_url"] is None
+    assert provider.exchanged == [("pasted-123", "pkce-verifier")]
+    assert not any(secret in json.dumps([login, finished]) for secret in SECRETS)
+
+
+@pytest.mark.asyncio
+async def test_passphrase_vault_unlock_manage_and_lock_in_web(api, keychain):
+    passphrase = keychain.UnlockSource.passphrase
+    await _seed_vault(
+        keychain, {"github/work": "vault-secret-value"}, passphrase(b"my-secret-pass")
+    )
+
+    # Wrong passphrase returns 401 and leaves vault locked
+    wrong = await api.post("/api/accounts/vault/unlock", json={"passphrase": "wrong-pass"})
+    assert wrong.status == 401
+
+    # Correct passphrase unlocks for the gateway session without returning secret values
+    unlocked = await api.post("/api/accounts/vault/unlock", json={"passphrase": "my-secret-pass"})
+    assert unlocked.status == 200, await unlocked.text()
+    unlocked_text = await unlocked.text()
+    assert "vault-secret-value" not in unlocked_text and "my-secret-pass" not in unlocked_text
+    unlocked_data = json.loads(unlocked_text)
+    assert unlocked_data["state"] == "unlocked" and unlocked_data["web_unlocked"] is True
+    assert unlocked_data["terminal_only"] is False
+    assert unlocked_data["entries"] == [
+        {"name": "github/work", "uri": "vault://github/work", "revision": 1}
+    ]
+
+    # Add and delete work seamlessly while unlocked in Web
+    added = await api.post("/api/accounts/vault", json={"name": "npm", "value": "npm-token-val"})
+    assert added.status == 200, await added.text()
+    assert await _vault_value(keychain, "npm", passphrase(b"my-secret-pass")) == "npm-token-val"
+
+    deleted = await api.delete("/api/accounts/vault/npm")
+    assert deleted.status == 200
+
+    # Locking immediately clears memory and returns to locked state
+    locked = await api.post("/api/accounts/vault/lock", json={})
+    assert locked.status == 200
+    locked_data = await locked.json()
+    assert locked_data["state"] == "locked" and locked_data["terminal_only"] is True
+    assert locked_data["entries"] is None
+    refused = await api.post("/api/accounts/vault", json={"name": "again", "value": "x"})
+    assert refused.status == 409
