@@ -19,10 +19,16 @@ from litellm.litellm_core_utils.core_helpers import (  # noqa: E402
     safe_deep_copy,
 )
 from litellm.llms.custom_llm import CustomLLM  # noqa: E402
-from litellm.router_utils.add_retry_fallback_headers import (  # noqa: E402
-    add_fallback_headers_to_response,
-)
 from litellm.utils import custom_llm_setup  # noqa: E402
+
+try:
+    from litellm.litellm_core_utils.add_retry_fallback_headers import (  # noqa: E402
+        add_fallback_headers_to_response,
+    )
+except ModuleNotFoundError:  # pragma: no cover - LiteLLM < 1.110 fallback
+    from litellm.router_utils.add_retry_fallback_headers import (  # noqa: E402
+        add_fallback_headers_to_response,
+    )
 
 _PROVIDER = "koder_copilot_vault"
 _MODEL_PREFIX = "model-"

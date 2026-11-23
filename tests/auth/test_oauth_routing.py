@@ -106,6 +106,11 @@ def sdk_state(monkeypatch, unexpected_native_calls):
     monkeypatch.setattr(
         importlib.import_module("litellm.main"), "_complete_custom_openai", forbid_native
     )
+    responses_bridge_mod = importlib.import_module(
+        "litellm.completion_extras.litellm_responses_transformation.handler"
+    )
+    if hasattr(responses_bridge_mod, "responses_api_bridge"):
+        monkeypatch.setattr(responses_bridge_mod.responses_api_bridge, "acompletion", forbid_native)
     return sdk
 
 
@@ -117,7 +122,7 @@ async def test_agent_chatgpt_request_reaches_koder_handler_not_sdk_native_auth(
     monkeypatch.setattr(providers, "_chatgpt_oauth_llm", handler)
     native_calls = []
 
-    def native_config(self, model, api_base, api_key, custom_llm_provider):
+    def native_config(self, model, api_base, api_key, custom_llm_provider, *_args, **_kwargs):
         native_calls.append("config")
         return api_base, api_key, custom_llm_provider
 
@@ -604,7 +609,7 @@ async def test_native_sdk_chatgpt_route_is_unchanged_after_koder_oauth_call(sdk_
     before = set(sdk_state.open_ai_chat_completion_models)
     native_calls = []
 
-    def native_config(self, model, api_base, api_key, custom_llm_provider):
+    def native_config(self, model, api_base, api_key, custom_llm_provider, *_args, **_kwargs):
         native_calls.append("config")
         return api_base, api_key, custom_llm_provider
 
@@ -616,12 +621,22 @@ async def test_native_sdk_chatgpt_route_is_unchanged_after_koder_oauth_call(sdk_
             usage={"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
         )
 
+    async def native_bridge_completion(*_args, **_kwargs):
+        return native_completion(None)
+
     monkeypatch.setattr(
         sdk_state.ChatGPTConfig, "_get_openai_compatible_provider_info", native_config
     )
     monkeypatch.setattr(
         importlib.import_module("litellm.main"), "_complete_custom_openai", native_completion
     )
+    responses_bridge_mod = importlib.import_module(
+        "litellm.completion_extras.litellm_responses_transformation.handler"
+    )
+    if hasattr(responses_bridge_mod, "responses_api_bridge"):
+        monkeypatch.setattr(
+            responses_bridge_mod.responses_api_bridge, "acompletion", native_bridge_completion
+        )
     owned = await oauth_routing.acompletion(
         model="chatgpt/gpt-5.1", messages=[{"role": "user", "content": "hello"}]
     )

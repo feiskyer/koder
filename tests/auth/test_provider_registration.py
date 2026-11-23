@@ -164,9 +164,11 @@ def test_invalid_registry_does_not_partially_publish(registry, field, value):
 
 def test_real_sdk_custom_handler_lookup_preserves_foreign_provider(monkeypatch):
     """Exercise the SDK's actual custom-handler lookup, without transport or auth."""
+    from litellm.llms.custom_llm import CustomLLM
+
     sdk = providers.litellm
     main = importlib.import_module("litellm.main")
-    foreign = object()
+    foreign = CustomLLM()
     monkeypatch.setattr(
         sdk, "custom_provider_map", [{"provider": "independent", "custom_handler": foreign}]
     )
