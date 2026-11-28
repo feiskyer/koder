@@ -119,6 +119,8 @@ class AppleContainerStdioProcess:
         self.pid_file = f"/tmp/.koder-stdio-{uuid.uuid4().hex}.pid"
         self.process = None
         self._queue: asyncio.Queue = asyncio.Queue(32)
+        self._pending: tuple[str, bytes] | None = None
+        self._ended = 0
         self._pumps = []
         self._revoked = asyncio.Event()
         self._reclaim: asyncio.Task | None = None
@@ -142,7 +144,7 @@ class AppleContainerStdioProcess:
             "-c",
             _LAUNCH,
             self.pid_file,
-            *joined(argv, self.quotas),
+            *joined(argv, self.quotas, user=self.user),
         ]
         self.process = await asyncio.create_subprocess_exec(
             self.binary,
@@ -162,8 +164,15 @@ class AppleContainerStdioProcess:
         await self._queue.put(None)
 
     async def read(self, max_bytes):
-        ended = 0
-        while not self._revoked.is_set():
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        if self._revoked.is_set():
+            return None
+        if self._pending is not None:
+            channel, data = self._pending
+            self._pending = (channel, data[max_bytes:]) if len(data) > max_bytes else None
+            return channel, data[:max_bytes]
+        while not self._revoked.is_set() and self._ended < 2:
             getter = asyncio.ensure_future(self._queue.get())
             revoked = asyncio.ensure_future(self._revoked.wait())
             done, _ = await asyncio.wait({getter, revoked}, return_when=asyncio.FIRST_COMPLETED)
@@ -173,10 +182,11 @@ class AppleContainerStdioProcess:
                 return None
             item = getter.result()
             if item is not None:
-                return item[0], item[1][:max_bytes]
-            ended += 1
-            if ended == 2:
-                return None
+                channel, data = item
+                if len(data) > max_bytes:
+                    self._pending = (channel, data[max_bytes:])
+                return channel, data[:max_bytes]
+            self._ended += 1
         return None
 
     async def write(self, value):
@@ -479,22 +489,50 @@ class AppleContainerBackendControl:
             quotas=session._inner.workload_quotas,
         )
 
+    async def prepare_relay_channel(self, workspace):
+        """Launch the guest proxy relay under a dedicated non-root UID outside workload cgroups."""
+        session = await workspace.start()
+        workload_user = str(getattr(self.plan.config, "run_as", None) or "")
+        relay_uid = "10003:10003" if workload_user.startswith("10002") else "10002:10002"
+        return AppleContainerStdioProcess(
+            self.binary,
+            session.state.container_id,
+            cwd="/",
+            user=relay_uid,
+            env={},
+            quotas={},
+        )
+
     async def read_bounded(self, workspace, path, *, user, max_bytes, timeout):
+        from .backend_control import validate_bounded_read_limits
+        from .guest_file_io import (
+            EXIT_NOT_FOUND,
+            EXIT_NOT_REGULAR,
+            EXIT_SYMLINK_OR_ESCAPE,
+            anchor_root_for,
+            read_command,
+        )
+
+        validate_bounded_read_limits(max_bytes, timeout)
         session = await workspace.start()
         inner = session._inner
         target = await inner._validate_path_access(path)
+        root = anchor_root_for(
+            target,
+            inner.state.manifest.root,
+            getattr(inner.state, "extra_path_grants", ()),
+        )
         result = await inner._exec_as(
-            [
-                "sh",
-                "-c",
-                'test -f "$1" && head -c "$2" -- "$1"',
-                "koder-read",
-                str(target),
-                str(max_bytes),
-            ],
+            read_command(root, target, max_bytes=max_bytes),
             timeout=timeout,
             user=getattr(user, "name", user),
         )
+        if result.exit_code == EXIT_NOT_FOUND:
+            from agents.sandbox.errors import WorkspaceReadNotFoundError
+
+            raise WorkspaceReadNotFoundError(path=target)
+        if result.exit_code in (EXIT_SYMLINK_OR_ESCAPE, EXIT_NOT_REGULAR):
+            raise PermissionError(f"refused symlink or non-regular path: {target}")
         if result.exit_code != 0:
             from agents.sandbox.errors import WorkspaceReadNotFoundError
 

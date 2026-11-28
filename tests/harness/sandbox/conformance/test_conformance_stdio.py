@@ -22,10 +22,10 @@ async def read_until(process, channel, expected: bytes, *, deadline: float = 15)
     return bytes(seen)
 
 
-async def drain(process, *, deadline: float = 30):
+async def drain(process, *, deadline: float = 30, max_bytes: int = 65536):
     streams = {"stdout": bytearray(), "stderr": bytearray()}
     async with asyncio.timeout(deadline):
-        while (item := await process.read(65536)) is not None:
+        while (item := await process.read(max_bytes)) is not None:
             streams[item[0]] += item[1]
     return bytes(streams["stdout"]), bytes(streams["stderr"])
 
@@ -52,7 +52,7 @@ async def test_large_binary_input_arrives_intact(sandbox_target):
             process.close_stdin()
 
         writer = asyncio.create_task(feed())
-        stdout, stderr = await drain(process)
+        stdout, stderr = await drain(process, max_bytes=4096)
         await writer
         assert len(stdout) == len(payload) and stdout == payload, "binary stream changed"
         assert stderr == b""

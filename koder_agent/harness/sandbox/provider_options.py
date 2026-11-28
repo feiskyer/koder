@@ -6,7 +6,7 @@ import os
 from dataclasses import fields, is_dataclass
 from typing import Any
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import AliasChoices, TypeAdapter, ValidationError
 
 PROVIDER_ENVIRONMENT_FIELDS = ("env", "envs", "env_vars", "base_envs", "base_env_vars")
 
@@ -50,11 +50,51 @@ def resolve_environment_references(value: Any) -> Any:
     return value
 
 
+def _model_alias_map(options_class) -> dict[str, str]:
+    """Map every public canonical field name and alias to its canonical field name."""
+    mapping: dict[str, str] = {}
+    for name, field_info in options_class.model_fields.items():
+        extra = field_info.json_schema_extra
+        if isinstance(extra, dict) and extra.get("internal"):
+            continue
+        mapping[name] = name
+        if isinstance(field_info.alias, str):
+            mapping[field_info.alias] = name
+        val_alias = field_info.validation_alias
+        if isinstance(val_alias, str):
+            mapping[val_alias] = name
+        elif isinstance(val_alias, AliasChoices):
+            for choice in val_alias.choices:
+                if isinstance(choice, str):
+                    mapping[choice] = name
+    return mapping
+
+
 def build_options(options_class, *, defaults: dict, policy, backend: str):
     raw = {} if policy is None else policy.raw.get("clientOptions", {})
     if not isinstance(raw, dict):
         raise ValueError("sandbox.clientOptions must be an object")
-    values = {**defaults, **resolve_environment_references(raw)}
+    resolved_raw = resolve_environment_references(raw)
+    if hasattr(options_class, "model_fields"):
+        alias_map = _model_alias_map(options_class)
+        normalized_raw: dict[str, Any] = {}
+        unknown_raw: list[str] = []
+        for key, value in resolved_raw.items():
+            canonical = alias_map.get(key)
+            if canonical is None:
+                unknown_raw.append(key)
+                continue
+            if canonical in normalized_raw:
+                raise ValueError(
+                    f"duplicate sandbox clientOptions field for {canonical!r} (via {key!r})"
+                )
+            normalized_raw[canonical] = value
+        if unknown_raw:
+            raise ValueError(
+                "unknown sandbox clientOptions fields: " + ", ".join(sorted(unknown_raw))
+            )
+        resolved_raw = normalized_raw
+    values = {**defaults, **resolved_raw}
     ports = None if policy is None else policy.raw.get("exposedPorts")
     if ports is not None:
         if not isinstance(ports, list) or any(

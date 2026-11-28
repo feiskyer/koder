@@ -1780,7 +1780,7 @@ class SandboxControlRuntime:
             raise ControlDeniedError("sandbox runtime is closing")
         proxy = self._proxies.get(("relay",))
         if proxy is None:
-            proxy = self._proxies[("relay",)] = ProxyServer(self.egress)
+            proxy = self._proxies[("relay",)] = ProxyServer(self.egress, transport="relay")
         try:
             await proxy.start()
         except asyncio.CancelledError:

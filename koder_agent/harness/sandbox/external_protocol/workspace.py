@@ -8,6 +8,7 @@ filesystem operations reach the workspace only through its stdio channel.
 from __future__ import annotations
 
 import shlex
+import shutil
 import tempfile
 import uuid
 from contextlib import AsyncExitStack
@@ -27,6 +28,9 @@ class ExternalWorkspace:
         self.architecture = self.home = ""
         self.mounts: list[dict] = []
         self._stack = AsyncExitStack()
+        self._permissions = None
+        self._export_approver = None
+        self._state_dir: Path | None = None
 
     @property
     def backend_control(self):
@@ -45,6 +49,8 @@ class ExternalWorkspace:
         image: str | None = None,
         preserve_source_path: bool = False,
         vault_unlock_fd: int | None = None,
+        credential_approver=None,
+        export_approver=None,
     ) -> ExternalWorkspace:
         from koder_agent.core.session import EnhancedSQLiteSession
         from koder_agent.harness.permissions.modes import PermissionMode
@@ -59,28 +65,30 @@ class ExternalWorkspace:
 
         host = cls()
         state = Path(tempfile.mkdtemp(prefix="koder-external-"))
+        host._state_dir = state
+        # Register temp dir cleanup FIRST so LIFO closes SQLite handles before rmtree.
+        host._stack.callback(shutil.rmtree, state, ignore_errors=True)
         # The project's sandbox policy (network rules, vault:// bindings) applies.
         overrides = {"enabled": True, "backend": backend, "version": 1}
         if image:
             overrides["clientOptions"] = {"image": image}
         try:
-            # Starting the server is the user's explicit approval to initialize it.
+            # Never install PermissionMode.BYPASS or a global approve->True:
+            # vault scopes need explicit operator confirmation and exports stay gated.
             permissions = PermissionService.default(
                 workspace_root=origin,
-                mode=PermissionMode.BYPASS,
+                mode=PermissionMode.DEFAULT,
                 store=PermissionStore(state / "permissions.json"),
             )
-
-            async def approve(*_args, **_kwargs):
-                return True
-
-            token = set_tool_permission_context(permissions, approver=approve)
-            host._stack.callback(reset_tool_permission_context, token)
+            host._permissions = permissions
+            host._export_approver = export_approver
             controls = SandboxControlRuntime(audit_path=state / "audit.sqlite")
             host._stack.push_async_callback(controls.aclose)
             history = EnhancedSQLiteSession(
                 "external-" + uuid.uuid4().hex[:12], db_path=state / "history.sqlite"
             )
+            if hasattr(history, "close"):
+                host._stack.callback(history.close)
             host.runtime = await ManagedSandbox.from_settings(
                 origin=origin,
                 history=history,
@@ -95,7 +103,12 @@ class ExternalWorkspace:
                 from koder_agent.harness.auth.vault_commands import unlock_vault
 
                 await unlock_vault(controls.vault, descriptor=vault_unlock_fd)
-            await host.runtime.run_config()
+            # Scope credential_approver strictly to startup run_config(); fail closed if None.
+            startup_token = set_tool_permission_context(permissions, approver=credential_approver)
+            try:
+                await host.runtime.run_config()
+            finally:
+                reset_tool_permission_context(startup_token)
             session = await host.runtime.workspace.start()
             host.backend = backend
             host.root = str(session.state.manifest.root)
@@ -171,6 +184,30 @@ class ExternalWorkspace:
                     return bytes(output)
         finally:
             await command.aclose()
+
+    async def export_paths(self, paths: list[str]):
+        """Run an admin-authorized export with a request-scoped approver (never global)."""
+        from koder_agent.tools.permission_context import (
+            reset_tool_permission_context,
+            set_tool_permission_context,
+        )
+
+        if self.runtime is None:
+            raise RuntimeError("this server has no Koder workspace")
+        approver = self._export_approver
+        if approver is None:
+
+            async def _allow_this_export(*_args, **_kwargs):
+                return True
+
+            approver = _allow_this_export
+        if self._permissions is not None:
+            ctx_token = set_tool_permission_context(self._permissions, approver=approver)
+            try:
+                return await self.runtime.export(paths)
+            finally:
+                reset_tool_permission_context(ctx_token)
+        return await self.runtime.export(paths)
 
     async def aclose(self) -> None:
         await self._stack.aclose()

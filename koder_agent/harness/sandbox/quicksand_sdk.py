@@ -27,8 +27,17 @@ from agents.sandbox.session.sandbox_client import BaseSandboxClient, BaseSandbox
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
 from agents.sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from agents.sandbox.types import ExecResult, User
+from pydantic import AliasChoices, Field
 
 from .guest_cgroup import CGROUP_SETUP, cgroup_values, joined
+from .guest_file_io import (
+    EXIT_NOT_FOUND,
+    EXIT_NOT_REGULAR,
+    EXIT_SYMLINK_OR_ESCAPE,
+    anchor_root_for,
+    read_command,
+    write_command,
+)
 
 _SPLIT = ":koder-stderr:"
 
@@ -42,16 +51,31 @@ class QuicksandSandboxClientOptions(BaseSandboxClientOptions):
     # Ubuntu provides python3 for the relay and deadline helper; alpine needs a prepared save.
     image: str = "ubuntu"
     # A Quicksand save directory prepared with python3, tar and CA support.
-    prepared_image: str | None = None
+    prepared_image: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("prepared_image", "preparedImage"),
+    )
     # Exact guest cgroup v2 quotas (cpu, memory_mib, pids) inside the VM sizing.
-    workload_quotas: dict[str, float] = {}
+    workload_quotas: dict[str, float | int] = Field(
+        default_factory=dict,
+        json_schema_extra={"internal": True},
+    )
     cpus: int = 2
-    memory_mib: int = 1024
+    memory_mib: int = Field(
+        default=1024,
+        validation_alias=AliasChoices("memory_mib", "memoryMib"),
+    )
     accel: str = "auto"
-    allow_software_emulation: bool = False
-    boot_timeout_seconds: float = 120.0
+    allow_software_emulation: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("allow_software_emulation", "allowSoftwareEmulation"),
+    )
+    boot_timeout_seconds: float = Field(
+        default=120.0,
+        validation_alias=AliasChoices("boot_timeout_seconds", "bootTimeoutSeconds"),
+    )
     # The owning workspace generation, marked on QEMU and its VM directory.
-    owner: str = ""
+    owner: str = Field(default="", json_schema_extra={"internal": True})
 
 
 class QuicksandSessionState(SandboxSessionState):
@@ -87,6 +111,8 @@ class QuicksandSandboxSession(BaseSandboxSession):
         self.state, self.vm = state, vm
         self._workspace_root_ready = state.workspace_root_ready
         self._save_root: str | None = None
+        self.workload_launcher_path: str | None = None
+        self.relay_launcher_path: str | None = None
 
     async def _after_start(self) -> None:
         await super()._after_start()
@@ -117,11 +143,28 @@ class QuicksandSandboxSession(BaseSandboxSession):
 
     async def run(self, command, *, timeout=None, user=None, stdin: bytes | None = None):
         cwd = str(self.state.manifest.root) if self._workspace_root_ready else None
+        if user == "koder-workload" and self.workload_launcher_path:
+            # Root launcher joins non-delegated cgroup, sets PR_SET_NO_NEW_PRIVS,
+            # and drops irreversibly to koder-workload before exec.
+            argv = [
+                "/usr/bin/python3",
+                "-I",
+                self.workload_launcher_path,
+                *[str(part) for part in command],
+            ]
+            exec_user = None
+        else:
+            argv = (
+                joined(command, self.workload_quotas, user=user)
+                if user
+                else [str(part) for part in command]
+            )
+            exec_user = user
         result = await self.vm.execute(
-            wrap_command(joined(command, self.workload_quotas)),
+            wrap_command(argv),
             timeout=timeout or 300,
             cwd=cwd,
-            user=user,
+            user=exec_user,
             **({"stdin": stdin} if stdin is not None else {}),
         )
         stdout, stderr = unwrap_output(result.stdout)
@@ -129,7 +172,18 @@ class QuicksandSandboxSession(BaseSandboxSession):
 
     async def read(self, path, *, user: str | User | None = None) -> io.IOBase:
         target = await self._validate_path_access(path)
-        result = await self.run(["cat", "--", str(target)], timeout=60, user=_user_name(user))
+        root = anchor_root_for(
+            target,
+            self.state.manifest.root,
+            getattr(self.state, "extra_path_grants", ()),
+        )
+        result = await self.run(read_command(root, target), timeout=60, user=_user_name(user))
+        if result.exit_code == EXIT_NOT_FOUND:
+            from agents.sandbox.errors import WorkspaceReadNotFoundError
+
+            raise WorkspaceReadNotFoundError(path=target)
+        if result.exit_code in (EXIT_SYMLINK_OR_ESCAPE, EXIT_NOT_REGULAR):
+            raise PermissionError(f"refused non-regular or symlink path: {target}")
         if result.exit_code != 0:
             from agents.sandbox.errors import WorkspaceReadNotFoundError
 
@@ -140,18 +194,19 @@ class QuicksandSandboxSession(BaseSandboxSession):
         target = await self._validate_path_access(path, for_write=True)
         payload = data.read()
         payload = payload.encode() if isinstance(payload, str) else payload
+        root = anchor_root_for(
+            target,
+            self.state.manifest.root,
+            getattr(self.state, "extra_path_grants", ()),
+        )
         result = await self.run(
-            [
-                "sh",
-                "-c",
-                'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"',
-                "koder-write",
-                str(target),
-            ],
+            write_command(root, target),
             timeout=60,
             user=_user_name(user),
             stdin=payload,
         )
+        if result.exit_code in (EXIT_SYMLINK_OR_ESCAPE, EXIT_NOT_REGULAR):
+            raise PermissionError(f"refused symlink or non-regular write target: {target}")
         if result.exit_code != 0:
             raise QuicksandError("workspace write failed")
 

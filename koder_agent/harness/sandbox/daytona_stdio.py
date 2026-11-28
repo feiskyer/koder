@@ -23,7 +23,7 @@ _MAX_WIRE_BYTES = 4 * 1024 * 1024
 
 
 class DaytonaStdioProcess:
-    def __init__(self, adapter, session, *, cwd, env):
+    def __init__(self, adapter, session, *, cwd, env, user=None):
         from .daytona_control import WORKLOAD_USER
 
         self.adapter, self.session, self.cwd, self.env = adapter, session, cwd, env
@@ -34,7 +34,7 @@ class DaytonaStdioProcess:
             getattr(self.api._api_client, "_get_session_command_logs_serialize", None)
         ):
             raise BackendControlError("Daytona SDK lacks the required binary log WebSocket API")
-        self.user = User(name=WORKLOAD_USER)
+        self.user = User(name=getattr(user, "name", user) or WORKLOAD_USER)
         self.session_id = "koder-mcp-" + uuid.uuid4().hex
         self.command_id = self.command = self.environment_file = self.ws = None
         self._started = self._dispatched = self._revoked = self._ended = False
