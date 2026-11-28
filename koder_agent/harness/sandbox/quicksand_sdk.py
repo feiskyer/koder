@@ -113,9 +113,26 @@ class QuicksandSandboxSession(BaseSandboxSession):
         self._save_root: str | None = None
         self.workload_launcher_path: str | None = None
         self.relay_launcher_path: str | None = None
+        self.rpc_client = None
 
     async def _after_start(self) -> None:
         await super()._after_start()
+        if self.workload_launcher_path:
+            root = str(self.state.manifest.root)
+            chown_res = await self.vm.execute(
+                shlex.join(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        'mkdir -p -- "$1" && chown -R koder-workload:koder-workload "$1"',
+                        "koder-chown",
+                        root,
+                    ]
+                ),
+                timeout=60,
+            )
+            if chown_res.exit_code != 0:
+                raise QuicksandError("workspace ownership assignment failed after start")
         self._workspace_root_ready = True
 
     async def exec(self, *command, timeout=None, shell=True, user: str | User | None = None):
@@ -155,8 +172,8 @@ class QuicksandSandboxSession(BaseSandboxSession):
             exec_user = None
         else:
             argv = (
-                joined(command, self.workload_quotas, user=user)
-                if user
+                joined(command, self.workload_quotas, user=None)
+                if user in (None, "root", "0", "0:0") and self.workload_quotas and user is not None
                 else [str(part) for part in command]
             )
             exec_user = user
@@ -177,6 +194,14 @@ class QuicksandSandboxSession(BaseSandboxSession):
             self.state.manifest.root,
             getattr(self.state, "extra_path_grants", ()),
         )
+        if self.rpc_client is not None:
+            try:
+                data = await self.rpc_client.read_bounded(root, str(target))
+                return io.BytesIO(data)
+            except FileNotFoundError:
+                from agents.sandbox.errors import WorkspaceReadNotFoundError
+
+                raise WorkspaceReadNotFoundError(path=target) from None
         result = await self.run(read_command(root, target), timeout=60, user=_user_name(user))
         if result.exit_code == EXIT_NOT_FOUND:
             from agents.sandbox.errors import WorkspaceReadNotFoundError
@@ -199,6 +224,9 @@ class QuicksandSandboxSession(BaseSandboxSession):
             self.state.manifest.root,
             getattr(self.state, "extra_path_grants", ()),
         )
+        if self.rpc_client is not None:
+            await self.rpc_client.write_file(root, str(target), payload, user=_user_name(user))
+            return
         result = await self.run(
             write_command(root, target),
             timeout=60,
@@ -215,6 +243,14 @@ class QuicksandSandboxSession(BaseSandboxSession):
 
     async def persist_workspace(self) -> io.IOBase:
         root = str(self.state.manifest.root)
+        if self.rpc_client is not None:
+            sink = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
+            rc = await self.rpc_client.tar_out(root, sink)
+            if rc != 0:
+                sink.close()
+                raise QuicksandError("workspace archive failed")
+            sink.seek(0)
+            return sink
         result = await self.run(["tar", "-cf", "-", "-C", root, "."], timeout=600)
         if result.exit_code != 0:
             raise QuicksandError("workspace archive failed")
@@ -222,8 +258,21 @@ class QuicksandSandboxSession(BaseSandboxSession):
 
     async def hydrate_workspace(self, data: io.IOBase) -> None:
         root = str(self.state.manifest.root)
+        if self.rpc_client is not None:
+            owner_user = "koder-workload" if self.workload_launcher_path else None
+            rc = await self.rpc_client.tar_in(root, data, user=owner_user)
+            if rc != 0:
+                raise QuicksandError("workspace restore failed via RPC")
+            return
+        # Prefer --no-same-owner so tar does not restore foreign UIDs; fall back for BusyBox tar.
+        extract = (
+            'mkdir -p -- "$1" && '
+            '(tar --no-same-owner -xf - -C "$1" 2>/dev/null || tar -xf - -C "$1")'
+        )
+        if self.workload_launcher_path:
+            extract += ' && chown -R koder-workload:koder-workload "$1"'
         result = await self.run(
-            ["sh", "-c", 'mkdir -p -- "$1" && tar -xf - -C "$1"', "koder-hydrate", root],
+            ["sh", "-c", extract, "koder-hydrate", root],
             timeout=600,
             stdin=data.read(),
         )
@@ -231,8 +280,61 @@ class QuicksandSandboxSession(BaseSandboxSession):
             detail = bytes(result.stderr or b"").decode("utf-8", "replace").strip()[-300:]
             raise QuicksandError("workspace restore failed" + (f": {detail}" if detail else ""))
 
+    async def _close_rpc(self) -> None:
+        if self.rpc_client is not None:
+            client, self.rpc_client = self.rpc_client, None
+            with suppress(Exception):
+                await client.aclose()
+
+    async def restore_cow_overlay(self, frozen_overlay: Path) -> None:
+        """Boot a fresh CoW overlay backed by a QMP-frozen qcow2 checkpoint."""
+        frozen_overlay = Path(frozen_overlay)
+        if not frozen_overlay.is_file():
+            raise QuicksandError(f"frozen qcow2 checkpoint missing: {frozen_overlay}")
+        await self._close_rpc()
+        root = tempfile.mkdtemp(
+            prefix="kq-rewind-", dir=None if sys.platform == "win32" else "/tmp"
+        )
+        try:
+            active = Path(root) / "disk.qcow2"
+            qemu_img = shutil.which("qemu-img")
+            if qemu_img:
+                proc = await asyncio.create_subprocess_exec(
+                    qemu_img,
+                    "create",
+                    "-f",
+                    "qcow2",
+                    "-F",
+                    "qcow2",
+                    "-b",
+                    str(frozen_overlay.resolve()),
+                    str(active),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, err = await proc.communicate()
+                if proc.returncode != 0:
+                    raise QuicksandError(
+                        "qemu-img overlay create failed: " + err.decode("utf-8", "replace")[-200:]
+                    )
+            else:
+                shutil.copyfile(frozen_overlay, active)
+            await stop_vm(self.vm)
+            options = QuicksandSandboxClientOptions.model_validate(self.state.run_options)
+            vm = new_vm(options, image=str(active))
+            await vm.start()
+            remember_vm(vm)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        previous, self._save_root, self.vm = self._save_root, root, vm
+        if previous:
+            shutil.rmtree(previous, ignore_errors=True)
+        await self.setup_workload_cgroup()
+
     async def restart_process_domain(self) -> None:
         """Keep the disk but replace every guest process: save, stop, boot the save."""
+        await self._close_rpc()
         root = tempfile.mkdtemp(prefix="kq-seal-", dir=None if sys.platform == "win32" else "/tmp")
         try:
             await self.vm.save("seal", workspace=root)
@@ -251,6 +353,7 @@ class QuicksandSandboxSession(BaseSandboxSession):
         await self.setup_workload_cgroup()
 
     async def close_vm(self) -> None:
+        await self._close_rpc()
         await stop_vm(self.vm)
         if self._save_root:
             shutil.rmtree(self._save_root, ignore_errors=True)
@@ -271,6 +374,9 @@ async def stop_vm(vm) -> None:
     socket = getattr(vm, "koder_control_socket", None)
     if socket:
         shutil.rmtree(Path(socket).parent, ignore_errors=True)
+    ctrl_dir = getattr(vm, "koder_control_dir", None)
+    if ctrl_dir:
+        shutil.rmtree(ctrl_dir, ignore_errors=True)
 
 
 def _user_name(user):
@@ -353,6 +459,177 @@ def vm_directory_prefix(owner: str) -> str:
 
 
 CONTROL_PORT = "io.koder.ctrl.0"
+RELAY_PORT = "io.koder.relay.0"
+RPC_PORT = "io.koder.rpc.0"
+
+
+class QMPClient:
+    """Lightweight async QEMU Machine Protocol client (Unix socket on POSIX, loopback TCP on Windows)."""
+
+    def __init__(self, *, socket_path: str | None = None, tcp_port: int | None = None) -> None:
+        self.socket_path = socket_path
+        self.tcp_port = tcp_port
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+
+    async def __aenter__(self) -> QMPClient:
+        import json as _json
+
+        if self.tcp_port is not None:
+            self._reader, self._writer = await asyncio.open_connection("127.0.0.1", self.tcp_port)
+        elif self.socket_path is not None:
+            self._reader, self._writer = await asyncio.open_unix_connection(self.socket_path)
+        else:
+            raise ValueError("QMPClient requires socket_path or tcp_port")
+        # Consume QMP greeting banner
+        greeting = await asyncio.wait_for(self._reader.readline(), timeout=10)
+        if not greeting:
+            raise ConnectionError("QMP closed before greeting")
+        _json.loads(greeting.decode("utf-8"))
+        await self.execute("qmp_capabilities")
+        return self
+
+    async def execute(self, command: str, arguments: dict | None = None) -> dict:
+        import json as _json
+
+        payload: dict = {"execute": command}
+        if arguments:
+            payload["arguments"] = arguments
+        self._writer.write((_json.dumps(payload) + "\n").encode("utf-8"))
+        await self._writer.drain()
+        while True:
+            line = await asyncio.wait_for(self._reader.readline(), timeout=30)
+            if not line:
+                raise ConnectionError(f"QMP closed during {command}")
+            message = _json.loads(line.decode("utf-8"))
+            if "event" in message:
+                continue
+            if "error" in message:
+                raise QuicksandError(f"QMP {command} failed: {message['error']}")
+            return message.get("return", {})
+
+    async def __aexit__(self, *_exc) -> None:
+        if self._writer is not None:
+            with suppress(Exception):
+                self._writer.close()
+                await self._writer.wait_closed()
+            self._writer = self._reader = None
+
+
+async def qmp_snapshot_overlay(
+    vm,
+    target_path: Path,
+    *,
+    qmp_socket: str | None = None,
+    qmp_port: int | None = None,
+) -> Path:
+    """Freeze active qcow2 overlay online via QMP blockdev-snapshot-sync and copy it."""
+    target_path = Path(target_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    # Flush guest page cache before atomic snapshot pivot
+    with suppress(Exception):
+        await vm.execute("sync", timeout=30)
+    async with QMPClient(
+        socket_path=qmp_socket or getattr(vm, "koder_qmp_socket", None),
+        tcp_port=qmp_port or getattr(vm, "koder_qmp_port", None),
+    ) as qmp:
+        blocks = await qmp.execute("query-block")
+        device = None
+        frozen_file = None
+        for entry in blocks if isinstance(blocks, list) else ():
+            inserted = entry.get("inserted") if isinstance(entry, dict) else None
+            if isinstance(inserted, dict) and inserted.get("file"):
+                device = entry.get("device")
+                frozen_file = inserted.get("file")
+                break
+        if not device or not frozen_file:
+            raise QuicksandError("QMP query-block returned no active block device")
+        new_overlay = Path(frozen_file).with_name(f"overlay-{uuid.uuid4().hex[:8]}.qcow2")
+        await qmp.execute(
+            "blockdev-snapshot-sync",
+            {
+                "device": device,
+                "snapshot-file": str(new_overlay),
+                "format": "qcow2",
+            },
+        )
+    shutil.copyfile(frozen_file, target_path)
+    return target_path
+
+
+def _reserve_loopback_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def build_control_bus_args(
+    owner: str, *, platform: str | None = None
+) -> tuple[list[str], dict[str, object]]:
+    """Build dual-port virtio-serial (relay + rpc) and QMP QEMU args for POSIX or Windows."""
+    import os as _os
+
+    plat = platform or sys.platform
+    temp_root = None if plat == "win32" else "/tmp"
+    directory = tempfile.mkdtemp(prefix=vm_directory_prefix(owner) + "ctrl-", dir=temp_root)
+    if plat == "win32":
+        ctrl_port = _reserve_loopback_port()
+        rpc_port = _reserve_loopback_port()
+        qmp_port = _reserve_loopback_port()
+        rpc_secret = _os.urandom(32)
+        args = [
+            "-device",
+            "virtio-serial-pci",
+            "-chardev",
+            f"socket,id=koderctrl,host=127.0.0.1,port={ctrl_port},server=on,wait=off",
+            "-device",
+            f"virtserialport,chardev=koderctrl,name={CONTROL_PORT}",
+            "-chardev",
+            f"socket,id=koderrpc,host=127.0.0.1,port={rpc_port},server=on,wait=off",
+            "-device",
+            f"virtserialport,chardev=koderrpc,name={RPC_PORT}",
+            "-qmp",
+            f"tcp:127.0.0.1:{qmp_port},server=on,wait=off",
+        ]
+        return args, {
+            "dir": directory,
+            "control_socket": None,
+            "rpc_socket": None,
+            "qmp_socket": None,
+            "control_port": ctrl_port,
+            "rpc_port": rpc_port,
+            "qmp_port": qmp_port,
+            "rpc_secret": rpc_secret,
+        }
+    control_socket = str(Path(directory) / "c.sock")
+    rpc_socket = str(Path(directory) / "rpc.sock")
+    qmp_socket = str(Path(directory) / "qmp.sock")
+    args = [
+        "-device",
+        "virtio-serial-pci",
+        "-chardev",
+        f"socket,id=koderctrl,path={control_socket},server=on,wait=off",
+        "-device",
+        f"virtserialport,chardev=koderctrl,name={CONTROL_PORT}",
+        "-chardev",
+        f"socket,id=koderrpc,path={rpc_socket},server=on,wait=off",
+        "-device",
+        f"virtserialport,chardev=koderrpc,name={RPC_PORT}",
+        "-qmp",
+        f"unix:{qmp_socket},server=on,wait=off",
+    ]
+    return args, {
+        "dir": directory,
+        "control_socket": control_socket,
+        "rpc_socket": rpc_socket,
+        "qmp_socket": qmp_socket,
+        "control_port": None,
+        "rpc_port": None,
+        "qmp_port": None,
+        "rpc_secret": None,
+    }
 
 
 def owner_marker(owner: str) -> str:
@@ -377,22 +654,10 @@ def new_vm(options: QuicksandSandboxClientOptions, *, image: str | None = None):
     from .quicksand_platform import preferred_accelerator
 
     marker = ["-name", owner_marker(options.owner)] if options.owner else []
-    control_bus, control_socket = [], None
+    control_bus: list[str] = []
+    bus_meta: dict[str, str | None] = {}
     if options.owner:
-        # A dedicated virtio-serial port, io.koder.ctrl.0, for the proxy relay; its
-        # host socket lives in an owner-prefixed directory that cleanup reclaims.
-        directory = tempfile.mkdtemp(
-            prefix=vm_directory_prefix(options.owner) + "ctrl-", dir="/tmp"
-        )
-        control_socket = str(Path(directory) / "c.sock")
-        control_bus = [
-            "-device",
-            "virtio-serial-pci",
-            "-chardev",
-            f"socket,id=koderctrl,path={control_socket},server=on,wait=off",
-            "-device",
-            f"virtserialport,chardev=koderctrl,name={CONTROL_PORT}",
-        ]
+        control_bus, bus_meta = build_control_bus_args(options.owner)
     # ``save=`` would auto-save on every stop; a prepared image is booted by path.
     vm = _sandbox_class()(
         image=image or options.prepared_image or options.image,
@@ -404,7 +669,14 @@ def new_vm(options: QuicksandSandboxClientOptions, *, image: str | None = None):
         extra_qemu_args=[*marker, *control_bus] if options.owner else [],
     )
     vm.koder_owner = options.owner
-    vm.koder_control_socket = control_socket
+    vm.koder_control_dir = bus_meta.get("dir")
+    vm.koder_control_socket = bus_meta.get("control_socket")
+    vm.koder_rpc_socket = bus_meta.get("rpc_socket")
+    vm.koder_qmp_socket = bus_meta.get("qmp_socket")
+    vm.koder_control_port = bus_meta.get("control_port")
+    vm.koder_rpc_port = bus_meta.get("rpc_port")
+    vm.koder_qmp_port = bus_meta.get("qmp_port")
+    vm.koder_rpc_secret = bus_meta.get("rpc_secret")
     return vm
 
 

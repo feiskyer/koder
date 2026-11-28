@@ -28,6 +28,14 @@ INVALID_PARAMS, NOT_FOUND, BACKEND = -32602, -32004, -32603
 REPLAY_BYTES = 1024 * 1024
 MAX_HANDLES, SNAPSHOT_BYTES = 64, 32 * 1024 * 1024
 MAX_PENDING_REQUESTS = 32
+MAX_PROCESS_HANDLES = 128
+MAX_CHUNKS_PER_PROCESS = 8192
+MAX_SESSION_REPLAY_BYTES = 8 * 1024 * 1024
+MAX_WRITE_IDS = 4096
+MAX_WRITE_FILE_BYTES = 8 * 1024 * 1024
+MAX_WALK_DEPTH = 64
+MAX_WALK_DIRECTORIES = 4096
+MAX_WALK_ENTRIES = 10_000
 FS_METHODS = {
     "fs/readFile": "readFile",
     "fs/writeFile": "writeFile",
@@ -239,6 +247,8 @@ class CodexSession:
             raise RPCError(INVALID_PARAMS, "processId must be a nonempty string")
         if process_id in self.processes:
             raise RPCError(INVALID_PARAMS, "processId is already in use")
+        if len(self.processes) >= MAX_PROCESS_HANDLES:
+            raise RPCError(BACKEND, "too many process handles in this session")
         if params.get("tty") is not False:
             raise RPCError(INVALID_PARAMS, "only tty:false is supported")
         if params.get("shellSnapshot") is not None:
@@ -312,10 +322,25 @@ class CodexSession:
                         )
                         process.chunks.append((process.seq, kind, value))
                         process.retained += len(value)
-                        while process.retained > REPLAY_BYTES and len(process.chunks) > 1:
+                        while (
+                            process.retained > REPLAY_BYTES
+                            or len(process.chunks) > MAX_CHUNKS_PER_PROCESS
+                        ) and len(process.chunks) > 1:
                             seq, _, evicted = process.chunks.pop(0)
                             process.retained -= len(evicted)
                             process.evicted = seq
+                        # Enforce session-wide 8 MiB replay buffer ceiling across all processes.
+                        while (
+                            sum(p.retained for p in self.processes.values())
+                            > MAX_SESSION_REPLAY_BYTES
+                        ):
+                            candidates = [p for p in self.processes.values() if len(p.chunks) > 1]
+                            if not candidates:
+                                break
+                            victim = max(candidates, key=lambda p: p.retained)
+                            seq, _, evicted = victim.chunks.pop(0)
+                            victim.retained -= len(evicted)
+                            victim.evicted = seq
                         async with process.cond:
                             process.cond.notify_all()
                     elif kind == "stdin_closed":
@@ -395,6 +420,8 @@ class CodexSession:
             if process.writes[write_id] != data:
                 raise RPCError(INVALID_PARAMS, "writeId was reused with different bytes")
             return {"status": "accepted"}
+        if len(process.writes) >= MAX_WRITE_IDS:
+            raise RPCError(BACKEND, "writeId retention limit reached for this process")
         process.writes[write_id] = data
         await process.command.write(data)
         return {"status": "accepted"}
@@ -436,8 +463,45 @@ class CodexSession:
             raise RPCError(INVALID_PARAMS, "followSymlinks must be a boolean")
         return value
 
+    def _protection_context(self) -> dict:
+        from koder_agent.harness.sandbox.policy import (
+            DEFAULT_PROTECTED_PATHS,
+            DEFAULT_SENSITIVE_DENY_WRITE,
+        )
+
+        runtime = getattr(self.host, "runtime", None)
+        policy = getattr(runtime, "policy", None) if runtime is not None else None
+        protected_rel = getattr(policy, "protected_paths", None) or DEFAULT_PROTECTED_PATHS
+        deny_write = getattr(policy, "deny_write", None) or DEFAULT_SENSITIVE_DENY_WRITE
+
+        bases: list[str] = []
+        for candidate in (
+            getattr(self.host, "default_cwd", None),
+            getattr(self.host, "root", None),
+        ):
+            if candidate and str(candidate) not in bases:
+                bases.append(str(candidate))
+        ro_mounts: list[str] = []
+        for mount in getattr(self.host, "mounts", []):
+            if not isinstance(mount, dict):
+                continue
+            if mount.get("mode") == "ro" and mount.get("guestPath"):
+                ro_mounts.append(str(mount["guestPath"]))
+            for preserved in mount.get("preservedPaths") or ():
+                if preserved and str(preserved) not in bases:
+                    bases.append(str(preserved))
+        roots = [base.rstrip("/") + "/" + rel for base in bases for rel in protected_rel]
+        return {
+            "protectedRoots": roots,
+            "protectedGlobs": list(deny_write),
+            "readOnlyMounts": ro_mounts,
+            "snapshotRoots": list(self.snapshot_roots),
+        }
+
     async def _fs(self, op: str, params):
         request = {"op": op}
+        if op in {"writeFile", "createDirectory", "remove", "copy"}:
+            request.update(self._protection_context())
         if op == "copy":
             request["sourcePath"] = file_path(params.get("sourcePath"))
             request["destinationPath"] = file_path(params.get("destinationPath"))
@@ -448,7 +512,7 @@ class CodexSession:
             request["path"] = file_path(params.get("path"))
             request["followSymlinks"] = self._follow_flag(params)
         if op == "writeFile":
-            data = canonical_base64(params.get("dataBase64"), limit=64 * 1024 * 1024)
+            data = canonical_base64(params.get("dataBase64"), limit=MAX_WRITE_FILE_BYTES)
             request["dataBase64"] = base64.b64encode(data).decode()
         for flag in ("recursive", "force"):
             if op in {"createDirectory", "remove"} and flag in params:
@@ -459,9 +523,13 @@ class CodexSession:
             options = params.get("options")
             if not isinstance(options, dict):
                 raise RPCError(INVALID_PARAMS, "options are required")
+            walk_caps = {
+                "maxDepth": MAX_WALK_DEPTH,
+                "maxDirectories": MAX_WALK_DIRECTORIES,
+                "maxEntries": MAX_WALK_ENTRIES,
+            }
             request["options"] = {
-                name: integral(options.get(name), 0, 1_000_000, name)
-                for name in ("maxDepth", "maxDirectories", "maxEntries")
+                name: integral(options.get(name), 0, cap, name) for name, cap in walk_caps.items()
             }
             for name in ("followDirectorySymlinks", "pruneHiddenDirectories"):
                 value = options.get(name, False)

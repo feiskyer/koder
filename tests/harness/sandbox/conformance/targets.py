@@ -175,6 +175,9 @@ class RealTarget:
             }
         if layout.resources:
             overrides["limits"] = {"resources": dict(layout.resources)}
+        raw_ttl = os.environ.get("KODER_CONFORMANCE_TTL_SECONDS")
+        if raw_ttl and raw_ttl.isdigit() and int(raw_ttl) > 0:
+            overrides.setdefault("limits", {})["workspaceTtlSeconds"] = int(raw_ttl)
         if self.options.image:
             overrides["clientOptions"] = {"image": self.options.image}
         return overrides

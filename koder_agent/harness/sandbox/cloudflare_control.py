@@ -54,8 +54,8 @@ _PROCESS_OPEN_TIMEOUT = 20
 def prepare_cloudflare_plan(policy, config, prepared_plan=None):
     if policy.raw.get("runAs") not in (None, WORKLOAD_USER):
         raise BackendControlError("Cloudflare v1 requires the owned workload identity")
-    if config.network.transport in {"proxy", "native"}:
-        raise BackendControlError("Cloudflare controlled bridge currently provides HostToolsOnly")
+    if config.network.transport == "native":
+        raise BackendControlError("Cloudflare controlled bridge has no native L7 network policy")
     if config.limits.require_native_expiry:
         raise BackendControlError("Cloudflare DO alarm expiry is not a hard native absolute TTL")
     if policy.raw.get("exposedPorts") or config.network.gateway_rules:
@@ -64,24 +64,35 @@ def prepare_cloudflare_plan(policy, config, prepared_plan=None):
         )
     if config.limits.resources.pids is not None:
         raise BackendControlError("Cloudflare fixed deployment has no configurable PID limit")
-    if any(binding.kind == "sandbox_env" for binding in config.credentials):
+    steps = (
+        *config.bootstrap,
+        *(step for package in config.capabilities for step in package.setup),
+    )
+    needs_proxy = any(binding.kind == "sandbox_env" for binding in config.credentials) or any(
+        step.kind == "command" and step.network == "proxy" for step in steps
+    )
+    if config.network.transport == "proxy_relay":
+        path = "ForcedProxy"
+    elif config.network.transport == "proxy":
         raise BackendControlError(
-            "Cloudflare HostToolsOnly cannot inject compute phase credentials"
+            "Cloudflare controlled bridge uses proxy_relay (not direct proxy) for ForcedProxy"
         )
-    if any(
-        step.kind == "command" and step.network == "proxy"
-        for step in (
-            *config.bootstrap,
-            *(step for package in config.capabilities for step in package.setup),
+    elif config.network.transport == "auto" and needs_proxy:
+        path = "ForcedProxy"
+    else:
+        path = "HostToolsOnly"
+    if prepared_plan is not None:
+        if prepared_plan.network_path not in {"HostToolsOnly", "ForcedProxy"}:
+            raise BackendControlError("Cloudflare cannot implement the constrained network path")
+        path = prepared_plan.network_path
+    if path == "HostToolsOnly" and needs_proxy:
+        raise BackendControlError(
+            "Cloudflare HostToolsOnly cannot run proxy-networked commands or sandbox_env credentials"
         )
-    ):
-        raise BackendControlError("Cloudflare HostToolsOnly cannot run proxy-networked commands")
-    if prepared_plan is not None and prepared_plan.network_path != "HostToolsOnly":
-        raise BackendControlError("Cloudflare cannot implement the constrained network path")
     plan = (
-        replace(prepared_plan, config=config)
+        replace(prepared_plan, config=config, network_path=path)
         if prepared_plan is not None
-        else ExecutionPlan("cloudflare", sandbox_policy_digest(policy), config, "HostToolsOnly")
+        else ExecutionPlan("cloudflare", sandbox_policy_digest(policy), config, path)
     )
     return plan, CloudflareBackendControl(plan)
 
@@ -122,17 +133,28 @@ class CloudflareStdioProcess:
         self.adapter._check_stamp(self.stamp)
         if self._closed:
             raise BackendControlError("Cloudflare process was closed before launch")
+        body = {
+            "argv": argv,
+            "cwd": self.cwd,
+            "user": self.user,
+            "env": self.env,
+            "timeout": self.timeout,
+            "control": self.stamp,
+        }
+        if self.user == "workload" and getattr(self.adapter, "forced_proxy", False):
+            from urllib.parse import urlsplit
+
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                raw_proxy = self.env.get(key)
+                if raw_proxy:
+                    parsed = urlsplit(raw_proxy)
+                    if parsed.hostname == "127.0.0.1" and parsed.port:
+                        body["relay_port"] = int(parsed.port)
+                        break
         request = self.adapter.http.build_request(
             "POST",
             self.adapter.path("processes"),
-            json={
-                "argv": argv,
-                "cwd": self.cwd,
-                "user": self.user,
-                "env": self.env,
-                "timeout": self.timeout,
-                "control": self.stamp,
-            },
+            json=body,
             headers={"X-Koder-Owner": self.adapter.owner},
             timeout=httpx.Timeout(
                 self.timeout + 10 if self.timeout is not None else None,
@@ -504,7 +526,6 @@ class _ControlledCloudflareClient(CloudflareSandboxClient):
 
 
 class CloudflareBackendControl:
-    client_environment = {}
     execution_identity = BackendExecutionIdentity(WORKLOAD_USER, "root")
 
     def __init__(self, plan):
@@ -512,12 +533,42 @@ class CloudflareBackendControl:
         self.control = self.http = self.options = None
         self._context = self.recovery_context = self.receipt = None
         self.allocation_started = False
+        self.forced_proxy = plan.network_path == "ForcedProxy"
+        self.proxy_relay = self.forced_proxy
+        self.proxy_ca_path = "/tmp/koder-proxy-ca.pem"
+        self.proxy_curl_home = "/tmp/koder-proxy-client"
+        self._proxy_ca: bytes | None = None
+        self._proxy_ca_installed = False
         self.workload_environment = {}
         self._lease_task = self._revoke_task = self._remove_revoker = None
         self._stopping = False
         self._stamp_key = None
         self._stamp_sequence = 0
         self._revocations = set()
+
+    @property
+    def client_environment(self) -> dict[str, str]:
+        if not self.forced_proxy:
+            return {}
+        from .command_environment import forced_proxy_trust_environment
+
+        return forced_proxy_trust_environment(self.proxy_ca_path, curl_home=self.proxy_curl_home)
+
+    async def select_proxy_relay(self, client, options) -> bool:
+        return self.proxy_relay
+
+    async def proxy_host(self, client=None) -> str:
+        return "127.0.0.1"
+
+    def configure_proxy(self, ip, port, public_ca=None) -> None:
+        from pathlib import Path
+
+        if ip != "127.0.0.1" or not 0 < int(port) < 65536 or public_ca is None:
+            raise BackendControlError("Cloudflare relays only to a host loopback proxy")
+        certificate = Path(public_ca).read_bytes()[:65537]
+        if len(certificate) > 65536 or b"PRIVATE KEY" in certificate:
+            raise BackendControlError("proxy CA must be a bounded public certificate")
+        self._proxy_ca = certificate
 
     def _control_stamp(self):
         control = self.control
@@ -549,8 +600,10 @@ class CloudflareBackendControl:
         return "koder-" + hashlib.sha256(owner.encode()).hexdigest()[:32]
 
     def check_required_capabilities(self, *, workspace_stdio=False):
-        if self.plan.network_path != "HostToolsOnly":
-            raise BackendControlError("Cloudflare bridge supports HostToolsOnly")
+        if self.plan.network_path not in {"HostToolsOnly", "ForcedProxy"}:
+            raise BackendControlError(
+                "Cloudflare bridge supports HostToolsOnly or relayed ForcedProxy"
+            )
         if self.plan.config.limits.require_native_expiry:
             raise BackendControlError("Cloudflare alarm expiry is not hard native TTL")
 
@@ -665,7 +718,8 @@ class CloudflareBackendControl:
             if (
                 value.get("protocol") != PROTOCOL
                 or value.get("scheduling") != "default"
-                or value.get("network") != "host_tools"
+                or value.get("network") not in {"host_tools", "relayed_proxy"}
+                or (self.forced_proxy and value.get("relay") is not True)
                 or value.get("stdio") is not True
                 or value.get("expiry") != "durable-object-alarm"
                 or not isinstance(value.get("deployment"), str)
@@ -766,8 +820,11 @@ class CloudflareBackendControl:
             raise BackendControlError("Cloudflare native lease or instance is not running")
         if running:
             runtime = value.get("runtime", {})
+            allowed_net = (
+                {"socketpair-only", "relayed-proxy"} if self.forced_proxy else {"socketpair-only"}
+            )
             if (
-                runtime.get("network") != "socketpair-only"
+                runtime.get("network") not in allowed_net
                 or runtime.get("process_domain") != "cgroup-v2"
                 or runtime.get("seccomp") != "2"
                 or runtime.get("no_new_privs") != "1"
@@ -784,14 +841,56 @@ class CloudflareBackendControl:
         self._validate_receipt(value)
         return value
 
+    async def _install_proxy_ca(self) -> None:
+        import base64
+
+        if not self._proxy_ca:
+            return
+        code = (
+            "import base64, os, sys\n"
+            "def put(path, data):\n"
+            "    os.makedirs(os.path.dirname(path), exist_ok=True)\n"
+            "    try: os.unlink(path)\n"
+            "    except FileNotFoundError: pass\n"
+            "    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)\n"
+            "    with os.fdopen(fd, 'wb') as h: h.write(data)\n"
+            "put(sys.argv[1], base64.b64decode(sys.argv[2]))\n"
+            "put(os.path.join(sys.argv[3], '.curlrc'), ('cacert = \"' + sys.argv[1] + '\"\\n').encode())\n"
+        )
+        process = CloudflareStdioProcess(self, cwd="/", user="root", env={}, timeout=30)
+        try:
+            await process.start(
+                [
+                    "python3",
+                    "-I",
+                    "-c",
+                    code,
+                    self.proxy_ca_path,
+                    base64.b64encode(self._proxy_ca).decode("ascii"),
+                    self.proxy_curl_home,
+                ]
+            )
+            exit_code = await process.wait()
+            if exit_code != 0:
+                raise BackendControlError("Cloudflare proxy CA installation failed")
+            self._proxy_ca_installed = True
+        finally:
+            await process.aclose()
+
     async def verify(self, workspace):
         value = await self._verify_native()
+        if self.forced_proxy and self._proxy_ca and not self._proxy_ca_installed:
+            await self._install_proxy_ca()
         return (
             PolicyEnforcement(
                 "compute network",
                 "backend",
-                "native Internet-off and inherited socketpair-only seccomp; default scheduling",
-                effective="HostToolsOnly",
+                (
+                    "native Internet-off with seccomp USER_NOTIF relay to koder-relay (UID 10002)"
+                    if self.forced_proxy
+                    else "native Internet-off and inherited socketpair-only seccomp; default scheduling"
+                ),
+                effective="ForcedProxy (stdio-relay)" if self.forced_proxy else "HostToolsOnly",
             ),
             PolicyEnforcement(
                 "independent alarm lease",
@@ -865,7 +964,7 @@ class CloudflareBackendControl:
     async def apply_limits(self, new_plan):
         if (
             new_plan.backend != self.plan.backend
-            or new_plan.network_path != "HostToolsOnly"
+            or new_plan.network_path != self.plan.network_path
             or new_plan.config.limits.resources != self.plan.config.limits.resources
         ):
             raise BackendControlError(
@@ -881,6 +980,17 @@ class CloudflareBackendControl:
             cwd=cwd,
             user=_ControlledSession._user(user),
             env=env or self.workload_environment,
+            timeout=None,
+        )
+
+    async def prepare_relay_channel(self, workspace):
+        """Launch GUEST_RELAY under dedicated koder-relay (UID 10002) outside workload cgroup."""
+        await workspace.start()
+        return CloudflareStdioProcess(
+            self,
+            cwd="/",
+            user="relay",
+            env={},
             timeout=None,
         )
 

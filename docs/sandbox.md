@@ -460,9 +460,11 @@ Blaxel relay automatically whenever a forced proxy is requested or implied
 proxied SETUP steps or Git sources); their native egress stays closed, and only
 the public CA is installed (validated with the provider stand-ins, not live
 accounts). E2B still uses a direct route when `proxyRoute` is set. Cloudflare's
-compute is Internet-off with a socketpair-only seccomp filter, so it cannot host
-the guest relay and stays HostToolsOnly.
-route. `/sandbox network` reports `ForcedProxy (stdio-relay)` or
+compute is Internet-off (`enableInternet: false`), defaulting to `HostToolsOnly`
+with a socketpair-only seccomp filter and also supporting `ForcedProxy` over
+`proxy_relay` via an isolated `koder-relay` (UID 10002) and seccomp user
+notification (`SECCOMP_RET_USER_NOTIF` / `SECCOMP_IOCTL_NOTIF_ADDFD`).
+`/sandbox network` reports `ForcedProxy (stdio-relay)` or
 `ForcedProxy (direct-tls)`.
 
 Docker can use an existing host route through `sandbox.network.proxyRoute`, with
@@ -801,20 +803,24 @@ the digests, ownership and permissions and refuses a changed image. Availability
 the interpreter to match the hardware architecture (a Rosetta or Windows on Arm
 x64 Python is refused) and HVF, KVM or WHPX acceleration; set
 `clientOptions.allowSoftwareEmulation` to accept TCG explicitly. VMs boot with
-`NetworkMode.NONE`, so a forced proxy uses the stdio relay. Sealing SETUP saves
-the disk and boots that save, which replaces every SETUP process while keeping
-installed files. VM directories live in private `/tmp/kq-*` directories so
+`NetworkMode.NONE`, so a forced proxy uses the stdio relay. Sealing SETUP kills
+the `koder-workload` cgroup v2 process domain in place when supported by the
+guest kernel (falling back to saving the disk and booting that save on older
+kernels), replacing every SETUP process while keeping installed files. VM directories live in private `/tmp/kq-*` directories so
 QEMU's Unix socket paths stay within the platform limit. Each VM's QEMU command line and directory carry its workspace generation, so
 recovering a crashed generation finds, stops and removes exactly its VMs (Quicksand
-also stops QEMU when its Python parent dies); sizing uses `clientOptions.cpus` and `memoryMib`, and
-`limits.resources`, `proxyRoute` and published ports are rejected.
+also stops QEMU when its Python parent dies); sizing uses `clientOptions.cpus` and `memoryMib`
+together with `limits.resources` (enforced via guest cgroup v2 under `koder-workload`), while
+`proxyRoute` and published ports are rejected.
 
-Koder exposes eight backend choices:
+Koder exposes ten backend choices:
 
 | Backend | Use it when | Common requirement |
 |---|---|---|
 | `unix-local` | You want the local backend on macOS. | Requires `/usr/bin/sandbox-exec`; version 1 also requires macOS 27+ and the [optional signed runtime](../koder_agent/harness/sandbox/macos_native/README.md). Unavailable on other hosts where this SDK provides no kernel confinement. |
 | `docker` | You want container-backed local execution. | Python `docker` package and a reachable Docker daemon. |
+| `apple-container` | You want lightweight Linux micro-VMs per container on Apple silicon. | macOS 26+ on Apple silicon and Apple's `container` CLI (`--network none --cap-drop ALL`). |
+| `quicksand` | You want cross-platform QEMU micro-VMs with `NetworkMode.NONE` and virtio-serial control/relay. | Optional `koder[quicksand]` extra (`quicksand_core`) with HVF, KVM, or WHPX (or `allowSoftwareEmulation: true`). |
 | `cloudflare` | You want a Cloudflare-hosted sandbox. | `CLOUDFLARE_SANDBOX_WORKER_URL`, optional `CLOUDFLARE_SANDBOX_API_KEY`. |
 | `e2b` | You want an E2B-hosted sandbox. | `E2B_API_KEY`, optional `KODER_SANDBOX_E2B_TYPE`. |
 | `modal` | You want a Modal-hosted sandbox. | `python -m modal setup` or `modal token new`; optional `KODER_SANDBOX_MODAL_APP_NAME`. |

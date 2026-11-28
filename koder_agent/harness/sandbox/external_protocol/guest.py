@@ -27,7 +27,8 @@ def environment():
   inherit=policy.get("inherit","all")
   env={} if inherit=="none" else {k:v for k,v in os.environ.items() if inherit=="all" or k in CORE}
   if not policy.get("ignoreDefaultExcludes"):
-   env={k:v for k,v in env.items() if not any(w in k.lower() for w in("key","secret","token"))}
+   preserved=set(spec.get("preservedEnv") or ())
+   env={k:v for k,v in env.items() if k in preserved or (isinstance(v,str) and v.startswith("koder-secret-v1.")) or not any(w in k.lower() for w in("key","secret","token"))}
   env={k:v for k,v in env.items() if not match(k,policy.get("exclude",[]))}
   env.update(policy.get("set") or {})
   if policy.get("includeOnly"):env={k:v for k,v in env.items() if match(k,policy["includeOnly"])}
@@ -85,10 +86,34 @@ threading.Event().wait()
 """
 
 FS_HELPER = r"""
-import base64,json,os,shutil,stat,sys
+import base64,fnmatch,json,os,shutil,stat,sys
 request=json.loads(sys.stdin.buffer.read());op=request["op"]
+MAX_DIR_ENTRIES=10000
+MAX_COPY_ENTRIES=10000
+MAX_COPY_BYTES=64*1024*1024
 class Failure(Exception):
  def __init__(self,code,kind="error"):self.code,self.kind=code,kind
+def _protected_check(target,for_remove=False):
+ if not target:return
+ roots=request.get("protectedRoots") or []
+ globs=request.get("protectedGlobs") or []
+ ro_mounts=request.get("readOnlyMounts") or []
+ allowed_snap=request.get("snapshotRoots") or []
+ real_parent=os.path.realpath(os.path.dirname(target) or "/")
+ real_target=os.path.join(real_parent,os.path.basename(target)) if os.path.islink(target) else os.path.realpath(target)
+ rt_prefix=real_target.rstrip("/")+"/"
+ for snap in allowed_snap:
+  sr=os.path.realpath(snap)
+  if real_target==sr or real_target.startswith(sr.rstrip("/")+"/"):return
+ for ro in ro_mounts:
+  rr=os.path.realpath(ro)
+  if real_target==rr or real_target.startswith(rr.rstrip("/")+"/") or (for_remove and rr.startswith(rt_prefix)):raise Failure("EROFS","invalid")
+ for root in roots:
+  rr=os.path.realpath(root)
+  if real_target==rr or real_target.startswith(rr.rstrip("/")+"/") or (for_remove and rr.startswith(rt_prefix)):raise Failure("EACCES","invalid")
+ base=os.path.basename(real_target)
+ for pattern in globs:
+  if fnmatch.fnmatchcase(base,pattern):raise Failure("EACCES","invalid")
 def nofollow(path):
  parts=path.split("/");current=""
  for part in parts[1:]:
@@ -113,12 +138,15 @@ def run():
   if info.st_size>8*1024*1024:raise Failure("EFBIG","invalid")
   with open(path,"rb") as stream:return {"dataBase64":b64(stream.read(8*1024*1024+1))}
  if op=="writeFile":
+  _protected_check(path)
   if not follow:nofollow(path)
   if not os.path.isdir(os.path.dirname(path) or "/"):raise Failure("ENOENT","notfound")
+  raw=base64.b64decode(request["dataBase64"])
+  if len(raw)>8*1024*1024:raise Failure("EFBIG","invalid")
   flags=os.O_WRONLY|os.O_CREAT|os.O_TRUNC|(0 if follow else os.O_NOFOLLOW)
   try:fd=os.open(path,flags,0o644)
   except IsADirectoryError:raise Failure("EISDIR","invalid")
-  with os.fdopen(fd,"wb") as stream:stream.write(base64.b64decode(request["dataBase64"]))
+  with os.fdopen(fd,"wb") as stream:stream.write(raw)
   return {}
  if op=="open":
   info=regular(path,True)
@@ -153,17 +181,21 @@ def run():
   return {"path":os.path.realpath(path)}
  if op=="readDirectory":
   if not os.path.isdir(path):raise Failure("ENOENT" if not os.path.lexists(path) else "ENOTDIR","notfound" if not os.path.lexists(path) else "invalid")
+  names=os.listdir(path)
+  if len(names)>MAX_DIR_ENTRIES:raise Failure("EFBIG","invalid")
   entries=[]
-  for name in os.listdir(path):
+  for name in names:
    info=os.lstat(os.path.join(path,name))
    entries.append({"fileName":name,"isDirectory":stat.S_ISDIR(info.st_mode),"isFile":stat.S_ISREG(info.st_mode)})
   return {"entries":entries}
  if op=="createDirectory":
+  _protected_check(path)
   if not follow:nofollow(path)
   if request.get("recursive",True):os.makedirs(path,exist_ok=True)
   else:os.mkdir(path)
   return {}
  if op=="remove":
+  _protected_check(path,for_remove=bool(request.get("recursive")))
   if os.path.normpath(path)=="/":raise Failure("EPERM","invalid")
   if not follow:nofollow(os.path.dirname(path))
   try:info=os.lstat(path)
@@ -177,18 +209,31 @@ def run():
   return {}
  if op=="copy":
   source,target=request["sourcePath"],request["destinationPath"]
+  _protected_check(target)
   info=lst(source)
   real,goal=os.path.realpath(source),os.path.realpath(target)
   if stat.S_ISLNK(info.st_mode) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):raise Failure("EINVAL","invalid")
   if goal==real or goal.startswith(real.rstrip("/")+"/"):raise Failure("EINVAL","invalid")
-  if stat.S_ISREG(info.st_mode):copyfile(source,target);return {}
+  if stat.S_ISREG(info.st_mode):
+   if info.st_size>MAX_COPY_BYTES:raise Failure("EFBIG","invalid")
+   copyfile(source,target);return {}
   if not request.get("recursive"):raise Failure("EISDIR","invalid")
+  total_entries=0;total_bytes=0
+  for top,dirs,files in os.walk(source):
+   relative=os.path.relpath(top,source);base=target if relative=="." else os.path.join(target,relative)
+   _protected_check(base)
+   total_entries+=len(dirs)+len(files)
+   if total_entries>MAX_COPY_ENTRIES:raise Failure("EFBIG","invalid")
+   for name in dirs+files:
+    _protected_check(os.path.join(base,name))
+    item=os.path.join(top,name);st=os.lstat(item);mode=st.st_mode
+    if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):raise Failure("EINVAL","invalid")
+    if stat.S_ISREG(mode):
+     total_bytes+=st.st_size
+     if total_bytes>MAX_COPY_BYTES:raise Failure("EFBIG","invalid")
   for top,dirs,files in os.walk(source):
    relative=os.path.relpath(top,source);base=target if relative=="." else os.path.join(target,relative)
    os.makedirs(base,exist_ok=True);os.chmod(base,stat.S_IMODE(os.lstat(top).st_mode))
-   for name in dirs+files:
-    item=os.path.join(top,name);mode=os.lstat(item).st_mode
-    if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):raise Failure("EINVAL","invalid")
    for name in files:copyfile(os.path.join(top,name),os.path.join(base,name))
   return {}
  if op=="walk":

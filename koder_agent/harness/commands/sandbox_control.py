@@ -940,19 +940,28 @@ async def network_allow(sandbox, args, *, cwd, resolve_policy) -> str:
         if hasattr(sandbox, "_prepare_phase_access"):
             sandbox.phase_access = None
             await sandbox._prepare_phase_access()
-        saved = (
-            persist_allowance(cwd, request, rule, resolve=resolve_policy)
-            if request.save_project
-            else None
-        )
     except (ValueError, PermissionError) as error:
         return f"Network allowance refused: {error}"
+    saved = None
+    save_error = None
+    if request.save_project:
+        try:
+            saved = persist_allowance(cwd, request, rule, resolve=resolve_policy)
+        except (OSError, ValueError, PermissionError) as error:
+            save_error = str(error)
     methods = ",".join(rule.methods or ())
     paths = ", ".join(rule.path_prefixes) if rule.path_prefixes else "any path"
+    suffix = (
+        f"Saved to {saved}."
+        if saved
+        else f"Active for this session, but saving to project settings failed: {save_error}"
+        if save_error
+        else "Session only; use --save-project to persist."
+    )
     return (
         f"Allowed {methods} {request.origin} ({paths}) for {request.phase} as {rule.id} "
         f"(policy revision {control.policy_revision}). Existing proxied connections were closed. "
-        + (f"Saved to {saved}." if saved else "Session only; use --save-project to persist.")
+        + suffix
     )
 
 

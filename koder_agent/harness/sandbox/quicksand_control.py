@@ -49,6 +49,8 @@ def prepare_quicksand_plan(policy, config, prepared_plan):
     network = config.network
     if network.transport == "native" or network.proxy_route is not None:
         raise BackendControlError("Quicksand VMs have no network; use the stdio-relayed proxy")
+    if network.gateway_rules:
+        raise BackendControlError("Quicksand proxy_relay transport does not support gatewayRules")
     limits = config.limits
     if limits.require_native_expiry:
         raise BackendControlError("Quicksand has no native expiry independent of Koder")
@@ -242,6 +244,7 @@ RELAY_USER = "koder-relay"
 WORKLOAD_LAUNCHER_PATH = "/root/koder-control/launch.py"
 RELAY_LAUNCHER_PATH = "/root/koder-control/launch-relay.py"
 PROCESS_DOMAIN_PATH = "/root/koder-control/process_domain.py"
+RPC_DAEMON_PATH = "/root/koder-control/quicksand_rpc.py"
 
 
 def _workload_launcher_source(cgroup_path: str, user: str) -> str:
@@ -313,6 +316,11 @@ class QuicksandBackendControl:
         self._proxy_ca: bytes | None = None
         self._sessions = []
         self._in_place_seal_supported = False
+        self._fast_checkpoints: dict[int, Path] = {}
+
+    @property
+    def prefers_in_place_seal(self) -> bool:
+        return self._in_place_seal_supported
 
     @property
     def client_environment(self) -> dict[str, str]:
@@ -352,7 +360,9 @@ class QuicksandBackendControl:
         if not root.is_absolute() or str(root) == "/":
             raise BackendControlError("workspace root must be an owned absolute guest directory")
         prepared = options.prepared_image or (
-            options.image if options.image.startswith("/") else None
+            options.image
+            if Path(options.image).is_absolute() or options.image.startswith("/")
+            else None
         )
         if prepared is not None:
             from .quicksand_images import ImagePreparationError, verify_prepared_image
@@ -417,7 +427,7 @@ class QuicksandBackendControl:
             timeout=30,
         )
         if acct_res.exit_code != 0:
-            return
+            raise BackendControlError("Quicksand failed to provision workload and relay accounts")
         # 2. Ensure cgroup2 & koder-workload / koder-relay groups exist.
         cg_res = await inner.vm.execute(
             shlex.join(
@@ -431,7 +441,9 @@ class QuicksandBackendControl:
             ),
             timeout=30,
         )
-        # 3. Install /root/koder-control/{process_domain.py,launch.py,launch-relay.py}.
+        # 3. Install /root/koder-control/{process_domain.py,launch.py,launch-relay.py,quicksand_rpc.py}.
+        from .quicksand_rpc import GUEST_RPC_DAEMON, RPC_PORT, QuicksandRpcClient
+
         pd_source = Path(__file__).with_name("process_domain.py").read_text(encoding="utf-8")
         launch_src = _workload_launcher_source(WORKLOAD_CGROUP, WORKLOAD_USER)
         relay_src = _relay_launcher_source(RELAY_CGROUP, RELAY_USER)
@@ -442,6 +454,7 @@ class QuicksandBackendControl:
             "(sys.argv[1], 0o500, sys.argv[2]),"
             "(sys.argv[3], 0o700, sys.argv[4]),"
             "(sys.argv[5], 0o700, sys.argv[6]),"
+            "(sys.argv[7], 0o700, sys.argv[8]),"
             "):\n"
             "    with open(path, 'wb') as h: h.write(base64.b64decode(b64))\n"
             "    os.chmod(path, mode)\n"
@@ -458,14 +471,38 @@ class QuicksandBackendControl:
                 base64.b64encode(launch_src.encode()).decode(),
                 RELAY_LAUNCHER_PATH,
                 base64.b64encode(relay_src.encode()).decode(),
+                RPC_DAEMON_PATH,
+                base64.b64encode(GUEST_RPC_DAEMON.encode()).decode(),
             ],
             timeout=30,
         )
-        if inst.exit_code == 0:
-            inner.workload_launcher_path = WORKLOAD_LAUNCHER_PATH
-            inner.relay_launcher_path = RELAY_LAUNCHER_PATH
+        if inst.exit_code != 0:
+            raise BackendControlError("Quicksand failed to install process-domain launchers")
+        inner.workload_launcher_path = WORKLOAD_LAUNCHER_PATH
+        inner.relay_launcher_path = RELAY_LAUNCHER_PATH
+        # 3b. Best-effort attach binary RPC bus on io.koder.rpc.0 when exposed by QEMU.
+        rpc_sock = getattr(inner.vm, "koder_rpc_socket", None)
+        rpc_port = getattr(inner.vm, "koder_rpc_port", None)
+        rpc_secret = getattr(inner.vm, "koder_rpc_secret", None)
+        if rpc_sock or rpc_port is not None:
+            env_prefix = f"KODER_RPC_SECRET={shlex.quote(rpc_secret.hex())} " if rpc_secret else ""
+            rpc_launch = (
+                f"for d in /sys/class/virtio-ports/*; do "
+                f'[ "$(cat "$d/name" 2>/dev/null)" = {shlex.quote(RPC_PORT)} ] && p=/dev/$(basename "$d") && break; '
+                "done; "
+                f'[ -n "$p" ] && (exec 3<>"$p"; {env_prefix}nohup /usr/bin/python3 -I '
+                f"{shlex.quote(RPC_DAEMON_PATH)} 3 >/dev/null 2>&1 &)"
+            )
+            with suppress(Exception):
+                lr = await inner.vm.execute(shlex.join(["/bin/sh", "-c", rpc_launch]), timeout=15)
+                if lr.exit_code == 0:
+                    client = QuicksandRpcClient(
+                        socket_path=rpc_sock, tcp_port=rpc_port, hmac_secret=rpc_secret
+                    )
+                    await asyncio.wait_for(client.connect(), timeout=5)
+                    inner.rpc_client = client
         # 4. Ensure workspace root is owned by koder-workload.
-        await inner.vm.execute(
+        chown_res = await inner.vm.execute(
             shlex.join(
                 [
                     "/bin/sh",
@@ -477,15 +514,29 @@ class QuicksandBackendControl:
             ),
             timeout=30,
         )
+        if chown_res.exit_code != 0:
+            raise BackendControlError("Quicksand failed to assign workspace ownership")
         # 5. Probe in-place process_domain.preflight for millisecond seal().
-        if cg_res.exit_code == 0 and inst.exit_code == 0:
+        # report_operation() prints JSON and exits 0 even on error, so parse stdout.
+        self._in_place_seal_supported = False
+        if cg_res.exit_code == 0:
             preflight_cmd = shlex.join(
                 ["python3", "-I", "-c", operation_source("preflight", WORKLOAD_CGROUP)]
             )
             pf = await inner.vm.execute(preflight_cmd, timeout=30)
-            self._in_place_seal_supported = pf.exit_code == 0
-        else:
-            self._in_place_seal_supported = False
+            if pf.exit_code == 0:
+                try:
+                    report = json.loads(
+                        pf.stdout.decode("utf-8", "replace")
+                        if isinstance(pf.stdout, (bytes, bytearray))
+                        else str(pf.stdout or "")
+                    )
+                except ValueError:
+                    report = None
+                self._in_place_seal_supported = report == {
+                    "path": WORKLOAD_CGROUP,
+                    "populated": False,
+                }
 
     async def _install_proxy_ca(self, inner) -> None:
         code = (
@@ -636,9 +687,13 @@ class QuicksandBackendControl:
         session = await workspace.start()
         inner = session._inner
         socket_path = getattr(inner.vm, "koder_control_socket", None)
-        if socket_path:
+        tcp_port = getattr(inner.vm, "koder_control_port", None)
+        if socket_path or tcp_port is not None:
             return VirtioSerialChannel(
-                inner.vm, socket_path, launcher_path=inner.relay_launcher_path
+                inner.vm,
+                socket_path,
+                launcher_path=inner.relay_launcher_path,
+                tcp_port=tcp_port,
             )
         return QuicksandStdioProcess(
             inner.vm,
@@ -684,6 +739,150 @@ class QuicksandBackendControl:
 
             raise WorkspaceReadNotFoundError(path=target)
         return result.stdout[:max_bytes]
+
+    async def preparation_environment(self, workspace) -> dict[str, str]:
+        """PreparationEnvironmentBackend: guest OS/arch/python/image fingerprint."""
+        session = await workspace.start()
+        inner = session._inner
+        result = await inner.run(
+            [
+                "python3",
+                "-I",
+                "-c",
+                "import json,platform,sys;print(json.dumps({'os':platform.system().lower(),'arch':platform.machine().lower(),'python':sys.version.split()[0]}))",
+            ],
+            timeout=30,
+        )
+        if result.exit_code != 0:
+            raise BackendControlError("Quicksand preparation environment probe failed")
+        info = json.loads(result.stdout.decode("utf-8", "replace"))
+        info["backend"] = "quicksand"
+        info["image"] = inner.state.image
+        if inner.state.prepared_image:
+            info["prepared_image"] = inner.state.prepared_image
+        return {str(k): str(v) for k, v in info.items() if v}
+
+    async def workspace_metadata(self, session, path: Path, *, user=None) -> tuple[str, int] | None:
+        inner = session._inner
+        target = await inner._validate_path_access(path)
+        code = (
+            "import os,stat,sys\n"
+            "try: st=os.lstat(sys.argv[1])\n"
+            "except FileNotFoundError: sys.exit(44)\n"
+            "k='d' if stat.S_ISDIR(st.st_mode) else 'l' if stat.S_ISLNK(st.st_mode) else '-' if stat.S_ISREG(st.st_mode) else '?'\n"
+            "print(f'{k} {stat.S_IMODE(st.st_mode)}')\n"
+        )
+        res = await inner.run(
+            ["python3", "-I", "-c", code, str(target)],
+            timeout=30,
+            user=getattr(user, "name", user),
+        )
+        if res.exit_code == 44:
+            return None
+        if res.exit_code != 0:
+            raise BackendControlError("Quicksand metadata probe failed")
+        kind, mode_s = res.stdout.decode().strip().split(" ", 1)
+        return kind, int(mode_s) & 0o777
+
+    async def chmod_workspace(self, session, path: Path, mode: int, *, user=None) -> None:
+        inner = session._inner
+        target = await inner._validate_path_access(path, for_write=True)
+        res = await inner.run(
+            [
+                "python3",
+                "-I",
+                "-c",
+                (
+                    "import os,stat,sys; "
+                    "st=os.lstat(sys.argv[1]); "
+                    "sys.exit(45) if stat.S_ISLNK(st.st_mode) else None; "
+                    "os.chmod(sys.argv[1], int(sys.argv[2]))"
+                ),
+                str(target),
+                str(int(mode) & 0o777),
+            ],
+            timeout=30,
+            user=getattr(user, "name", user),
+        )
+        if res.exit_code == 45:
+            raise PermissionError(f"refused chmod on symlink: {target}")
+        if res.exit_code != 0:
+            raise BackendControlError("Quicksand chmod failed")
+
+    async def remove_empty_directory(self, session, path: Path, *, user=None) -> None:
+        inner = session._inner
+        target = await inner._validate_path_access(path, for_write=True)
+        res = await inner.run(
+            ["python3", "-I", "-c", "import os,sys; os.rmdir(sys.argv[1])", str(target)],
+            timeout=30,
+            user=getattr(user, "name", user),
+        )
+        if res.exit_code != 0:
+            raise BackendControlError("Quicksand rmdir failed")
+
+    async def prepare_command_environment(
+        self, session, command: str, values
+    ) -> tuple[str, Path | None]:
+        from agents.sandbox.types import User
+
+        from .command_environment import prepare_command_environment as _prepare_env
+
+        return await _prepare_env(
+            session,
+            command,
+            values,
+            user=User(name=WORKLOAD_USER),
+            directory=Path(".koder-env"),
+            setup_user="root",
+            backend=None,
+        )
+
+    async def cleanup_command_environment(self, session, path: Path | None) -> None:
+        from agents.sandbox.types import User
+
+        from .command_environment import cleanup_environment_file
+
+        await cleanup_environment_file(session, path, user=User(name=WORKLOAD_USER), backend=None)
+
+    async def checkpoint(self, workspace, store):
+        """SetupReplacementControl: persist workspace snapshot before compute replacement."""
+        session = await workspace.start()
+        return await store.checkpoint(session)
+
+    async def replacement_options(self, workspace, options):
+        return options
+
+    async def record_fast_checkpoint(
+        self, workspace, checkpoint_id: int, target_dir: Path
+    ) -> Path | None:
+        """Freeze an online qcow2 CoW overlay via QMP for fast /rewind ... code restore."""
+        from .quicksand_sdk import qmp_snapshot_overlay
+
+        session = await workspace.start()
+        inner = session._inner
+        if not (
+            getattr(inner.vm, "koder_qmp_socket", None) or getattr(inner.vm, "koder_qmp_port", None)
+        ):
+            return None
+        overlay_path = Path(target_dir) / f"checkpoint-{checkpoint_id}.qcow2"
+        frozen = await qmp_snapshot_overlay(inner.vm, overlay_path)
+        self._fast_checkpoints[int(checkpoint_id)] = frozen
+        return frozen
+
+    async def fast_rewind(self, workspace, checkpoint_id: int) -> list[str] | None:
+        """Restore from a QMP-frozen CoW overlay when available; return None to fall back."""
+        frozen = self._fast_checkpoints.get(int(checkpoint_id))
+        if frozen is None or not frozen.is_file():
+            return None
+        session = await workspace.start()
+        inner = session._inner
+        if hasattr(inner, "restore_cow_overlay"):
+            await inner.restore_cow_overlay(frozen)
+            await self._prepare_process_domain(inner, str(session.state.manifest.root))
+            if self.forced_proxy:
+                await self._install_proxy_ca(inner)
+            return [str(frozen.name)]
+        return None
 
     async def _stop_all(self) -> StopResult:
         for inner in self._sessions:
@@ -737,10 +936,26 @@ def owner_processes(owner: str, listing: str) -> list[int]:
 VM_RECORD = "koder-vm.json"
 
 
+def _temp_root() -> Path:
+    import sys
+    import tempfile
+
+    return Path(tempfile.gettempdir()) if sys.platform == "win32" else Path("/tmp")
+
+
 def process_listing() -> str:
     import shutil
     import subprocess
+    import sys
 
+    if sys.platform == "win32":
+        command = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }',
+        ]
+        return subprocess.run(command, capture_output=True, text=True, timeout=10).stdout
     command = [shutil.which("ps") or "/bin/ps", "-axww", "-o", "pid=,command="]
     return subprocess.run(command, capture_output=True, text=True, timeout=10).stdout
 
@@ -749,7 +964,17 @@ def process_start_time(pid: int) -> str | None:
     """The kernel's start time for ``pid``; a reused PID has a different one."""
     import shutil
     import subprocess
+    import sys
 
+    if sys.platform == "win32":
+        command = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CreationDate",
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        return result.stdout.strip() or None if result.returncode == 0 else None
     command = [shutil.which("ps") or "/bin/ps", "-o", "lstart=", "-p", str(pid)]
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     return result.stdout.strip() or None if result.returncode == 0 else None
@@ -772,7 +997,7 @@ def recorded_start_times(owner: str) -> dict[int, str]:
     from .quicksand_sdk import vm_directory_prefix
 
     times: dict[int, str] = {}
-    for directory in Path("/tmp").glob(vm_directory_prefix(owner) + "*"):
+    for directory in _temp_root().glob(vm_directory_prefix(owner) + "*"):
         try:
             record = json.loads((directory / VM_RECORD).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -790,6 +1015,7 @@ async def reclaim_owner_vms(owner: str, *, grace: float = 20.0) -> StopResult:
     import shutil
     import signal
     import subprocess
+    import sys
 
     from .quicksand_sdk import vm_directory_prefix
 
@@ -808,9 +1034,10 @@ async def reclaim_owner_vms(owner: str, *, grace: float = 20.0) -> StopResult:
         ]
         if len(pids) != len(marked):
             return StopResult("unconfirmed", "quicksand-owner-vm-identity-mismatch")
-        for number in (signal.SIGTERM, signal.SIGKILL):
+        signals = (signal.SIGTERM,) if sys.platform == "win32" else (signal.SIGTERM, signal.SIGKILL)
+        for number in signals:
             for pid in pids:
-                with suppress(ProcessLookupError, PermissionError):
+                with suppress(ProcessLookupError, PermissionError, OSError):
                     os.kill(pid, number)
             loop = asyncio.get_running_loop()
             deadline = loop.time() + (grace if number == signal.SIGTERM else 5)
@@ -823,7 +1050,7 @@ async def reclaim_owner_vms(owner: str, *, grace: float = 20.0) -> StopResult:
         return StopResult("unconfirmed", "quicksand-process-list-failed")
     if pids:
         return StopResult("unconfirmed", "quicksand-owner-vm-still-running")
-    for directory in Path("/tmp").glob(vm_directory_prefix(owner) + "*"):
+    for directory in _temp_root().glob(vm_directory_prefix(owner) + "*"):
         if directory.is_dir() and not directory.is_symlink():
             shutil.rmtree(directory, ignore_errors=True)
     return StopResult("confirmed-deleted", "quicksand-owner-vms-absent")
@@ -847,11 +1074,19 @@ class VirtioSerialChannel:
     QEMU chardev socket, so relay frames never share the guest agent's channel.
     """
 
-    def __init__(self, vm, socket_path, *, launcher_path: str | None = None):
+    def __init__(
+        self,
+        vm,
+        socket_path,
+        *,
+        launcher_path: str | None = None,
+        tcp_port: int | None = None,
+    ):
         from .quicksand_sdk import CONTROL_PORT
 
         self.vm, self.socket_path, self.port = vm, socket_path, CONTROL_PORT
         self.launcher_path = launcher_path
+        self.tcp_port = tcp_port
         self.pid_file = f"/run/koder-relay-{uuid.uuid4().hex}.pid"
         self._task: asyncio.Task | None = None
         self._reader = self._writer = None
@@ -870,7 +1105,14 @@ class VirtioSerialChannel:
         deadline = loop.time() + 10
         while True:
             try:
-                self._reader, self._writer = await asyncio.open_unix_connection(self.socket_path)
+                if self.tcp_port is not None:
+                    self._reader, self._writer = await asyncio.open_connection(
+                        "127.0.0.1", self.tcp_port
+                    )
+                else:
+                    self._reader, self._writer = await asyncio.open_unix_connection(
+                        self.socket_path
+                    )
                 return
             except OSError:
                 if loop.time() > deadline or self._task.done():
