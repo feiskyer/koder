@@ -152,3 +152,11 @@ async def test_voice_transcribe_maps_provider_error_to_502(api, monkeypatch):
     )
     assert response.status == 502
     assert "upstream unavailable" in (await response.json())["error"]
+
+
+def test_voice_coerce_text_unwraps_json_text_envelope():
+    from koder_agent.harness.voice.service import _coerce_text
+
+    assert _coerce_text('{"text":"Hello koder\\n","usage":null}').strip() == "Hello koder"
+    assert _coerce_text("plain transcript") == "plain transcript"
+    assert _coerce_text('{"other": 1}') == '{"other": 1}'

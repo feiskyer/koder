@@ -3,29 +3,30 @@ name: Koder Web
 description: Seal, ink and paper. The agent proposes; the developer seals.
 colors:
   paper: "#fcfbf9"
-  paper-2: "#f5f3ef"
-  paper-3: "#ece9e3"
-  rule: "#e2ded6"
-  rule-strong: "#cdc7bc"
+  paper-2: "#f5f2ed"
+  paper-3: "#ebe6de"
+  rule: "#e6e1d8"
+  rule-strong: "#cfc8bc"
   ink: "#1a1816"
-  ink-2: "#57534d"
-  ink-3: "#6f6a63"
+  ink-2: "#544f49"
+  ink-3: "#746e66"
   cinnabar: "#c9301a"
   cinnabar-ink: "#b02a17"
-  cinnabar-wash: "#fbe9e4"
+  cinnabar-wash: "#fbeae5"
   on-cinnabar: "#fffdfb"
   gold: "#8a6212"
   gold-fill: "#b8862b"
+  gold-wash: "#f8efd9"
   add-wash: "#f6ecd0"
   del-wash: "#fbe3dd"
-  lacquer-paper: "#181513"
+  lacquer-paper: "#171412"
   lacquer-paper-2: "#1f1b18"
-  lacquer-rule-strong: "#453d36"
-  lacquer-ink: "#ede7dd"
-  lacquer-ink-2: "#b5ada1"
+  lacquer-rule-strong: "#463e37"
+  lacquer-ink: "#efe9e0"
+  lacquer-ink-2: "#b8b0a4"
   lacquer-cinnabar: "#e2513a"
   lacquer-on-cinnabar: "#1a1412"
-  lacquer-gold: "#d9ab58"
+  lacquer-gold: "#dcb05e"
 typography:
   title:
     fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif"
@@ -210,11 +211,12 @@ use tabular figures. Chinese text is never set in italics.
 
 ## Layout
 
-Three columns on a wide screen: the session list (272px), the session, and a
-side panel (320px, wider while it shows a diff). The session column holds a
-52px header, the transcript, the dock (queue, a pending request, the composer)
-and a 28px status line. Transcript and dock share one centred column of at most
-880px.
+Three columns on a wide screen: the session list (`268px`), the active view
+(Welcome, Session, Inbox, Automations, or 23-section Settings), and an optional
+resizable side panel (`340px` default, wider for code/diff/terminal/browser
+workbenches). The session column holds a `52px` header, the transcript, the dock
+(queue, a pending request card, and the unified composer), and a minimal `26px`
+status line. Transcript and dock share one centred column of at most `880px`.
 
 Spacing uses the 4px scale. Related rows sit 4 to 8px apart, blocks in the
 transcript 12px, a new message from the person gets extra space above it, panel
@@ -226,25 +228,32 @@ becomes a drawer opened from the header. On a coarse pointer, controls grow to
 
 ## Elevation & Depth
 
-The page is flat. Depth is stated with a one-pixel rule and a step of paper
-tone, not with shadow. Only things that float above the page cast one soft
-shadow (`--shadow`): menus, the completion list, dialogs, the palette, the
-"Latest" button.
+The page stays quiet and editorial. Primary separation comes from a one-pixel
+rule and a step of paper tone (`paper` / `paper-2` / `paper-3`). Three soft
+warm-ink elevation tokens govern subtle lift without heaviness: `--shadow-sm`
+for active pills/cards on `paper-2`, `--shadow` for menus, completion popups,
+floating quote/latest pills and drawers, and `--shadow-lg` for modal dialogs and
+the command palette (whose backdrop uses `--backdrop` with a light `4px` blur).
+The composer uses dedicated `--composer-shadow` / `--composer-shadow-focus`
+tokens.
 
 ### Named Rules
 
-- **A line or a tone, not both.** A surface is separated by a rule or by a
-  change of paper tone. Shadow is reserved for what floats.
-- **No glass, no gradient.** Nothing is translucent or blurred, and no fill is a
-  gradient.
+- **A line or a tone, not both.** Surfaces separate by a rule or by a step of
+  paper tone; shadows are kept warm and restrained.
+- **No gradients.** No fill uses a colour gradient; colour stays flat paper,
+  ink, cinnabar and ochre gold.
 
 ## Shapes
 
-Corners are nearly square: 2px on hairline elements, 4px on controls and plates,
-6px on the composer, request card and floating surfaces. The seal and the small
-marks derived from it (message mark, plan step, running pulse) are squares.
-Circles are used only for a session's or an agent's state dot. Icons are Lucide
-at one stroke weight (1.75), 13 to 17px; there are no emoji.
+All geometry follows the four-step radius scale defined in `tokens.css`:
+`--radius-1` (`4px`) for hairlines, badges, segmented items and keyboard caps;
+`--radius-2` (`8px`) for buttons, inputs, menu rows, tabs and plates;
+`--radius-3` (`12px`) for cards, request cards and floating menus; and
+`--radius-4` (`16px`) for the composer hero surface and modal dialogs. Capsule
+radii (`999px`) are reserved for toggles, circular send/stop controls and status
+dots. The seal mark and decision impressions remain square. Icons are Lucide at
+one stroke weight (`1.75`), 13 to 17px; there are no emoji.
 
 ## Components
 
@@ -259,11 +268,37 @@ at one stroke weight (1.75), 13 to 17px; there are no emoji.
 - **Icon** (`.icon-btn`): 30px square, `paper-3` on hover, always with an
   accessible name and a title.
 
-### Chips
+### Composer & Pickers
 
-Header chips state the model and effort, and the permission mode. They are
-buttons that open a menu; choosing sends the same slash command the terminal
-uses. A risky permission mode edges its chip in cinnabar, plan mode in gold.
+The composer (and Welcome prompt card) is a `16px`-radius paper surface with a
+single bottom control row: on the left, `+` (attach images/files, `@` mention,
+`/` command, prompt templates), borderless model/effort/permission pickers, and
+plan-mode toggle; on the right, a circular context-usage ring, voice dictation
+control, and a circular cinnabar send/stop button. A line starting with `!`
+switches the textarea to mono. `@` (files, agents, MCP resources, `@session:`)
+and `/` (commands, skills, MCP prompts) share the same CLI-backed completion
+popup above the composer.
+
+### Side panel & Workbenches
+
+The side panel groups workspace tools into pill tabs: `Plan` (plan steps +
+trajectory/timing ledger), `Review` (git changes with Working Tree / Staged /
+Branch / Last turn scopes, staging, commit & PR drafts with AI generation),
+`Files` (tree + line-jumpable viewer), `Agents` (Subagents live transcript &
+follow-up, Background Tasks stream & stop, Team roster & task board), `Terminal`
+(PTY), and `Browser` (embedded preview).
+
+### Inbox, Automations & Settings
+
+- **Inbox (`/inbox`)**: Chronological activity stream aggregating waiting
+  approvals, running sessions, unread replies, and automation runs, linked from
+  the sidebar with a live attention badge.
+- **Automations (`/automations`)**: Scheduled job list, run logs, and template
+  starters.
+- **Settings (`/settings/*`)**: 23 grouped sections covering all CLI
+  `config.yaml` / `settings.json` fields, MCP OAuth forms, manual OAuth
+  code-paste sign-in, in-memory passphrase Vault unlock/lock, and the CLI
+  console fallback.
 
 ### Plates
 
@@ -273,18 +308,12 @@ machine's text below. The caption reads verb, subject, then facts at the right
 plate with a row per call. A delegating call and its agents are one plate with a
 row per agent. Long output folds after 14 lines.
 
-### Inputs
-
-The composer and other fields are paper with a `rule-strong` edge that turns ink
-on focus. The caret is cinnabar. A line that starts with `!` switches the
-composer to mono.
-
 ### Navigation
 
 The session list groups sessions by project. A row shows a state mark, the
 title, the time, and what is happening when something is. The current row is a
-ruled paper box. A session that needs a decision shows the empty seal frame and
-"Needs you" in cinnabar.
+ruled paper card with a left cinnabar seal bar. A session that needs a decision
+shows the empty seal frame and "Needs you" in cinnabar.
 
 ### The seal
 
@@ -296,7 +325,7 @@ ruled paper box. A session that needs a decision shows the empty seal frame and
 - **Impressions**: allow (check), this session, always, deny (cross, in ink).
   One line in the transcript records each decision under its impression.
 - **Press**: answering scales the seal in over 170ms. It is the interface's one
-  authored motion; everything else is a 120 to 180ms state change.
+  authored motion; everything else is a 130 to 200ms state change.
 
 The seal is drawn on a 27-unit square with a corner radius of 2. The K is 19
 high: a bar 3.5 wide, a cut of 1.2, then a chevron whose arms rise at about 48
@@ -308,11 +337,13 @@ files for use anywhere else are in `docs/assets/`: `koder-mark.svg`, and
 
 ### The request card
 
-A pending approval takes the composer's seat: a cinnabar-edged card with the
-action, the reason, the exact command or a diff computed from before and after,
-the question, and the runtime's own answers with their keys. The highlighted
-answer has a cinnabar wash; "no" highlights in ink. The card is bounded in
-height so the transcript stays readable.
+A pending approval, user question, MCP elicitation, secret prompt, or Markdown
+plan review takes the composer's seat: a cinnabar-edged `12px`-radius card with
+the action, reason, exact command or diff, and keyboard-reachable answers. Plan
+review splits the Markdown plan into annotatable sections with inline comment
+chips and a one-click revision submission. The highlighted answer has a cinnabar
+wash; "no" highlights in ink. The card is bounded in height so the transcript
+stays readable.
 
 ### The turn account
 
@@ -336,8 +367,8 @@ cost, followed by a hairline to the column edge.
 
 - Fill a surface or button with ink.
 - Use green, blue or violet, including for links, success, diffs or syntax.
-- Add gradients, glass, coloured side stripes, or shadows on things that do not
-  float.
+- Add gradients, coloured side stripes on cards, or heavy shadows on flat
+  inline containers.
 - Nest a bordered box inside a bordered box to group content; use a rule.
 - Use an emoji or a second icon style.
 - Put uppercase tracked labels above headings.
