@@ -556,6 +556,25 @@ class E2BBackendControl:
         self.control.recheck(admission)
         return E2BStdioProcess(self, session, cwd=str(path), env=dict(env or {}))
 
+    async def prepare_relay_channel(self, workspace):
+        """Launch the guest proxy relay as dedicated koder-relay outside workload cgroups."""
+        from .e2b_stdio import E2BStdioProcess
+
+        admission = self.control.capture()
+        session = await workspace.start()
+        await self._verified_info(session)
+        self.control.recheck(admission)
+        return E2BStdioProcess(
+            self,
+            session,
+            cwd="/",
+            env={},
+            user="koder-relay",
+            launcher_path=getattr(
+                self, "relay_launcher_path", "/root/koder-control/launch-relay.py"
+            ),
+        )
+
     def configure(self, client, options, manifest):
         from agents.sandbox.entries import Dir, File, LocalDir, LocalFile
 
@@ -1059,11 +1078,22 @@ class E2BBackendControl:
             "os.setgroups([]);os.setgid(account.pw_gid);os.setuid(account.pw_uid)\n"
             "os.execvp(sys.argv[1],sys.argv[1:])\n"
         )
+        relay_launcher = (
+            "import ctypes,os,pwd,sys\n"
+            "account=pwd.getpwnam('koder-relay')\n"
+            "if account.pw_uid == 0: raise RuntimeError('root relay forbidden')\n"
+            "if ctypes.CDLL(None,use_errno=True).prctl(38,1,0,0,0): raise OSError('no_new_privs')\n"
+            "os.setgroups([]);os.setgid(account.pw_gid);os.setuid(account.pw_uid)\n"
+            "os.environ['HOME']='/nonexistent'\n"
+            "os.execvp(sys.argv[1],sys.argv[1:])\n"
+        )
+        self.relay_launcher_path = "/root/koder-control/launch-relay.py"
         code = (
             "from pathlib import Path;import pwd,subprocess;"
             f"name={WORKLOAD_USER!r};"
             "exec(\"try:pwd.getpwnam(name)\\nexcept KeyError:subprocess.run(['/usr/sbin/useradd','--create-home','--shell','/bin/sh',name],check=True)\");"
-            "uid=pwd.getpwnam(name).pw_uid;assert uid != 0;"
+            "exec(\"try:pwd.getpwnam('koder-relay')\\nexcept KeyError:subprocess.run(['/usr/sbin/useradd','--system','--shell','/sbin/nologin','--home-dir','/nonexistent','koder-relay'],check=True)\");"
+            "uid=pwd.getpwnam(name).pw_uid;ruid=pwd.getpwnam('koder-relay').pw_uid;assert uid != 0 and ruid != 0 and ruid != uid;"
             "exec(\"for status in Path('/proc').glob('[0-9]*/status'):\\n"
             " try: lines=status.read_bytes().splitlines()\\n"
             " except FileNotFoundError: continue\\n"
@@ -1079,7 +1109,8 @@ class E2BBackendControl:
         await self._root_command(
             "from pathlib import Path;"
             f"p=Path({self.launcher_path!r});p.parent.mkdir(mode=0o700,exist_ok=True);"
-            f"p.write_text({launcher!r});p.chmod(0o700)"
+            f"p.write_text({launcher!r});p.chmod(0o700);"
+            f"r=Path({self.relay_launcher_path!r});r.write_text({relay_launcher!r});r.chmod(0o700)"
         )
 
     async def command_running(self, workspace, process_id):

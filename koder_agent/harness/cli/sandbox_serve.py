@@ -29,6 +29,15 @@ def add_sandbox_arguments(subparsers) -> None:
     serve.add_argument("--cwd", help="Project directory to copy into the workspace")
     serve.add_argument("--token-file", help="Write the bearer token to this new file (0600)")
     serve.add_argument("--token-fd", type=int, help="Write the bearer token to this descriptor")
+    serve.add_argument(
+        "--export-token-file",
+        help="Write the separate admin export token to this new file (0600)",
+    )
+    serve.add_argument(
+        "--export-token-fd",
+        type=int,
+        help="Write the separate admin export token to this descriptor",
+    )
     serve.add_argument("--vault-unlock-fd", type=int, help="Vault passphrase descriptor")
     serve.add_argument(
         "--preserve-source-path",
@@ -55,6 +64,10 @@ def add_sandbox_arguments(subparsers) -> None:
         client.add_argument("--url", required=True, help="Server URL, e.g. http://127.0.0.1:8688")
         client.add_argument("--token-file", help="File holding the server's bearer token")
         if name == "export":
+            client.add_argument(
+                "--export-token-file",
+                help="File holding the server's separate export token",
+            )
             client.add_argument("paths", nargs="+", help="Workspace-relative paths")
     add_prepare_arguments(actions)
 
@@ -122,12 +135,18 @@ async def handle_sandbox_command(args) -> int:
         print(error, file=sys.stderr)
         return 2
     token = None if args.allow_unauthenticated_loopback else secrets.token_urlsafe(32)
+    export_token = None if args.allow_unauthenticated_loopback else secrets.token_urlsafe(32)
     try:
         if token is not None and args.token_file:
             _write_token(args.token_file, token)
         if token is not None and args.token_fd is not None:
             with os.fdopen(args.token_fd, "w", encoding="utf-8") as stream:
                 stream.write(token + "\n")
+        if export_token is not None and getattr(args, "export_token_file", None):
+            _write_token(args.export_token_file, export_token)
+        if export_token is not None and getattr(args, "export_token_fd", None) is not None:
+            with os.fdopen(args.export_token_fd, "w", encoding="utf-8") as stream:
+                stream.write(export_token + "\n")
     except OSError as error:
         print(f"cannot deliver the bearer token: {error.strerror}", file=sys.stderr)
         return 2
@@ -141,7 +160,13 @@ async def handle_sandbox_command(args) -> int:
     )
     runner = None
     try:
-        _server, runner, site = await serve(host, listen_host=listen_host, port=port, token=token)
+        _server, runner, site = await serve(
+            host,
+            listen_host=listen_host,
+            port=port,
+            token=token,
+            export_token=export_token,
+        )
         bound = site._server.sockets[0].getsockname()[1]
         authority = f"[{listen_host}]" if ":" in listen_host else listen_host
         print(f"External Sandbox server: http://{authority}:{bound}", flush=True)
@@ -208,7 +233,11 @@ async def _client(args) -> int:
         print("--url must be the server's loopback http:// origin", file=sys.stderr)
         return 2
     headers = {}
-    if args.token_file:
+    if args.sandbox_action == "export":
+        token_path = getattr(args, "export_token_file", None) or args.token_file
+        if token_path:
+            headers["X-Koder-Export-Token"] = Path(token_path).read_text().strip()
+    elif args.token_file:
         headers["Authorization"] = "Bearer " + Path(args.token_file).read_text().strip()
     async with httpx.AsyncClient(trust_env=False, timeout=300) as client:
         if args.sandbox_action == "changes":

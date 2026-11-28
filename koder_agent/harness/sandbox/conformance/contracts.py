@@ -99,6 +99,55 @@ def contracts_for(profiles: Iterable[str]) -> tuple[str, ...]:
     return tuple(key for key, contract in CONTRACTS.items() if contract.profile in selected)
 
 
+def resolve_git_sha() -> str | None:
+    """Return the repository HEAD commit SHA if available, else None."""
+    import subprocess
+    from pathlib import Path
+
+    try:
+        root = Path(__file__).resolve().parents[4]
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = result.stdout.strip()
+    return sha if result.returncode == 0 and sha else None
+
+
+def conformance_validation_tier(backend: str, reports_dir=None) -> str | None:
+    """Return a dynamic validation tier when a full conforming report exists for ``backend``."""
+    import json
+    import os
+    from pathlib import Path
+
+    raw_dir = reports_dir or os.environ.get("KODER_SANDBOX_CONFORMANCE_DIR")
+    if not raw_dir:
+        return None
+    directory = Path(raw_dir)
+    if not directory.is_dir():
+        return None
+    for path in sorted(directory.glob("*.json"), reverse=True):
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(report, dict)
+            and report.get("schema") == REPORT_SCHEMA
+            and report.get("backend") == backend
+            and report.get("conforms") is True
+            and report.get("partial_run") is False
+        ):
+            return "conformance-verified"
+    return None
+
+
 def build_report(
     *,
     backend: str,
@@ -110,6 +159,7 @@ def build_report(
     started_at: str,
     finished_at: str,
     target: Mapping[str, object] | None = None,
+    git_sha: str | None = None,
 ) -> dict:
     profiles = tuple(profiles)
     required = contracts_for(profiles)
@@ -136,6 +186,7 @@ def build_report(
     )
     return {
         "schema": REPORT_SCHEMA,
+        "git_sha": git_sha if git_sha is not None else resolve_git_sha(),
         "backend": backend,
         "profiles": list(profiles),
         "conforms": exit_code == 0

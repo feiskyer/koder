@@ -440,6 +440,23 @@ class BlaxelBackendControl:
         self.control.recheck(admission)
         return BlaxelStdioProcess(self, session, cwd=str(path), env=dict(env or {}))
 
+    async def prepare_relay_channel(self, workspace):
+        """Launch the guest proxy relay as dedicated koder-relay outside workload cgroups."""
+        from .blaxel_stdio import BlaxelStdioProcess
+
+        admission = self.control.capture()
+        session = await workspace.start()
+        await self.verify_session(session)
+        self.control.recheck(admission)
+        return BlaxelStdioProcess(
+            self,
+            session,
+            cwd="/",
+            env={},
+            user="koder-relay",
+            launcher_path=getattr(self, "relay_launcher_path", _CONTROL_ROOT + "/launch-relay.py"),
+        )
+
     def configure(self, client, options, manifest):
         self.check_required_capabilities()
         if any(
@@ -842,13 +859,26 @@ class BlaxelBackendControl:
             f"os.environ.update({self.workload_environment!r});os.environ['HOME']=u.pw_dir\n"
             "os.execvp(sys.argv[1],sys.argv[1:])\n"
         )
+        relay_launcher = (
+            "import ctypes,os,pwd,sys\n"
+            "u=pwd.getpwnam('koder-relay')\n"
+            "assert os.geteuid()==0 and u.pw_uid!=0\n"
+            "assert ctypes.CDLL(None,use_errno=True).prctl(38,1,0,0,0)==0\n"
+            "os.setgroups([]);os.setgid(u.pw_gid);os.setuid(u.pw_uid)\n"
+            f"os.environ.clear();os.environ.update({_CONTROL_ENV!r});os.environ['HOME']='/nonexistent'\n"
+            "os.execvp(sys.argv[1],sys.argv[1:])\n"
+        )
+        self.relay_launcher_path = _CONTROL_ROOT + "/launch-relay.py"
         await self._root_command(
             "import os,pwd,subprocess\nfrom pathlib import Path\n"
             "assert os.geteuid()==0\n"
             f"try: pwd.getpwnam({WORKLOAD_USER!r})\n"
             f"except KeyError: subprocess.run(['useradd','--create-home','--shell','/bin/sh',{WORKLOAD_USER!r}],check=True)\n"
-            f"assert pwd.getpwnam({WORKLOAD_USER!r}).pw_uid!=0\n"
+            "try: pwd.getpwnam('koder-relay')\n"
+            "except KeyError: subprocess.run(['useradd','--system','--shell','/sbin/nologin','--home-dir','/nonexistent','koder-relay'],check=True)\n"
+            f"assert pwd.getpwnam({WORKLOAD_USER!r}).pw_uid!=0 and pwd.getpwnam('koder-relay').pw_uid!=0\n"
             f"p=Path({self.launcher_path!r});p.parent.mkdir(mode=0o700,exist_ok=True);p.write_text({launcher!r});p.chmod(0o700)\n"
+            f"r=Path({self.relay_launcher_path!r});r.write_text({relay_launcher!r});r.chmod(0o700)\n"
         )
         probe = await self._exec(
             self.user_argv(

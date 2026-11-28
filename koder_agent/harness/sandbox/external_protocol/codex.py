@@ -27,6 +27,7 @@ NOT_INITIALIZED, INVALID_ENVELOPE, UNSUPPORTED = -32002, -32600, -32601
 INVALID_PARAMS, NOT_FOUND, BACKEND = -32602, -32004, -32603
 REPLAY_BYTES = 1024 * 1024
 MAX_HANDLES, SNAPSHOT_BYTES = 64, 32 * 1024 * 1024
+MAX_PENDING_REQUESTS = 32
 FS_METHODS = {
     "fs/readFile": "readFile",
     "fs/writeFile": "writeFile",
@@ -61,7 +62,7 @@ class _Process:
     closed: bool = False
     stdin_open: bool = True
     writes: dict = field(default_factory=dict)
-    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    cond: asyncio.Condition = field(default_factory=asyncio.Condition)
     task: asyncio.Task | None = None
 
 
@@ -101,6 +102,8 @@ class CodexSession:
             f"/tmp/.koder-external/{self.session_id}",
         ]
         self._send_lock = asyncio.Lock()
+        self._open_lock = asyncio.Lock()
+        self._rpc_tasks: set[asyncio.Task] = set()
 
     async def send(self, value) -> None:
         async with self._send_lock:
@@ -125,7 +128,19 @@ class CodexSession:
                     return
                 if not isinstance(envelope, dict):
                     return
-                await self._dispatch(envelope)
+                if not self.ready:
+                    await self._dispatch(envelope)
+                    continue
+                if len(self._rpc_tasks) >= MAX_PENDING_REQUESTS:
+                    request_id = envelope.get("id")
+                    if "id" in envelope and request_id is not None:
+                        await self._error(
+                            request_id, RPCError(BACKEND, "too many concurrent requests")
+                        )
+                    continue
+                task = asyncio.create_task(self._dispatch(envelope), name="codex-rpc")
+                self._rpc_tasks.add(task)
+                task.add_done_callback(self._rpc_tasks.discard)
         finally:
             await self.close()
 
@@ -264,6 +279,9 @@ class CodexSession:
             process.command = await self.server.launch(spec)
         except GuestStartError:
             process.command = None
+        except asyncio.CancelledError:
+            self.processes.pop(process_id, None)
+            raise
 
         def begin():
             process.task = asyncio.create_task(self._follow(process), name="codex-process")
@@ -298,7 +316,8 @@ class CodexSession:
                             seq, _, evicted = process.chunks.pop(0)
                             process.retained -= len(evicted)
                             process.evicted = seq
-                        process.changed.set()
+                        async with process.cond:
+                            process.cond.notify_all()
                     elif kind == "stdin_closed":
                         process.stdin_open = False
                     elif kind == "exit":
@@ -319,7 +338,8 @@ class CodexSession:
             await self._notify(process, "process/closed")
         finally:
             process.exited = True
-            process.changed.set()
+            async with process.cond:
+                process.cond.notify_all()
             if command is not None:
                 await self.server.release(command)
 
@@ -335,9 +355,10 @@ class CodexSession:
         limit = integral(params.get("maxBytes", 1 << 20), 0, 16 << 20, "maxBytes")
         wait = integral(params.get("waitMs", 0), 0, 30000, "waitMs")
         if wait and not process.closed and not any(seq > after for seq, _, _ in process.chunks):
-            process.changed.clear()
             with suppress(TimeoutError):
-                await asyncio.wait_for(process.changed.wait(), wait / 1000)
+                async with process.cond:
+                    if not process.closed and not any(seq > after for seq, _, _ in process.chunks):
+                        await asyncio.wait_for(process.cond.wait(), wait / 1000)
         chunks, size = [], 0
         for seq, stream, data in process.chunks:
             if seq <= after:
@@ -473,21 +494,22 @@ class CodexSession:
     async def _open(self, params):
         handle = self._handle(params)
         path = file_path(params.get("path"))
-        if handle in self.handles:
-            raise RPCError(INVALID_PARAMS, "handleId is already open")
-        if len(self.handles) >= MAX_HANDLES:
-            raise RPCError(INVALID_PARAMS, "too many open handles")
-        used = sum(size for _, size in self.handles.values())
-        result = await self._guest(
-            {
-                "op": "open",
-                "path": path,
-                "roots": self.snapshot_roots,
-                "name": hashlib.sha256(handle.encode()).hexdigest(),
-                "remaining": SNAPSHOT_BYTES - used,
-            }
-        )
-        self.handles[handle] = (result["snapshot"], result["size"])
+        async with self._open_lock:
+            if handle in self.handles:
+                raise RPCError(INVALID_PARAMS, "handleId is already open")
+            if len(self.handles) >= MAX_HANDLES:
+                raise RPCError(INVALID_PARAMS, "too many open handles")
+            used = sum(size for _, size in self.handles.values())
+            result = await self._guest(
+                {
+                    "op": "open",
+                    "path": path,
+                    "roots": self.snapshot_roots,
+                    "name": hashlib.sha256(handle.encode()).hexdigest(),
+                    "remaining": SNAPSHOT_BYTES - used,
+                }
+            )
+            self.handles[handle] = (result["snapshot"], result["size"])
         return {"handleId": handle}
 
     async def _readblock(self, params):
@@ -513,6 +535,11 @@ class CodexSession:
         return {}
 
     async def close(self) -> None:
+        tasks = list(self._rpc_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         # Hand every command to owned cleanup first, so a cancelled handler leaks none.
         for process in self.processes.values():
             if process.command is not None:

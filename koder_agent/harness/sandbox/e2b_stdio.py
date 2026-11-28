@@ -19,9 +19,11 @@ from koder_agent.utils.async_tasks import await_owned_task
 from .backend_control import BackendControlError
 from .command_environment import cleanup_environment_file, prepare_command_environment
 
+_MAX_FRAME_BYTES = 1024 * 1024
+
 
 class E2BStdioProcess:
-    def __init__(self, adapter, session, *, cwd, env):
+    def __init__(self, adapter, session, *, cwd, env, user=None, launcher_path=None):
         from .e2b_control import WORKLOAD_USER
 
         self.adapter, self.session = adapter, session
@@ -31,7 +33,8 @@ class E2BStdioProcess:
         if self.commands._envd_version < ENVD_ENVD_CLOSE:
             raise BackendControlError("E2B envd does not support native stdin EOF")
         self.cwd, self.env = cwd, env
-        self.user = User(name=WORKLOAD_USER)
+        self.user = User(name=getattr(user, "name", user) or WORKLOAD_USER)
+        self.launcher_path = launcher_path or adapter.launcher_path
         self.pid = self.events = self.environment_file = None
         self._started = self._revoked = False
         self._reader = self._stdin_close = None
@@ -41,6 +44,7 @@ class E2BStdioProcess:
         self._end = asyncio.Event()
         self._exit_code = None
         self._error = None
+        self._pending: tuple[str, bytes] | None = None
 
     def _check(self):
         if self._revoked or self.adapter.control is not self.control:
@@ -78,7 +82,7 @@ class E2BStdioProcess:
                 process_pb.StartRequest(
                     process=process_pb.ProcessConfig(
                         cmd="/usr/bin/python3",
-                        args=["-I", self.adapter.launcher_path, "/bin/sh", "-c", command],
+                        args=["-I", self.launcher_path, "/bin/sh", "-c", command],
                         cwd=self.cwd,
                         envs=dict(_CONTROL_ENV),
                     ),
@@ -111,7 +115,13 @@ class E2BStdioProcess:
             self._requests.discard(task)
 
     async def _read(self, max_bytes):
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
         self._check()
+        if self._pending is not None:
+            channel, chunk = self._pending
+            self._pending = (channel, chunk[max_bytes:]) if len(chunk) > max_bytes else None
+            return channel, chunk[:max_bytes]
         if self._end.is_set() and self._error is None:
             return None
         self._reader = asyncio.current_task()
@@ -126,8 +136,11 @@ class E2BStdioProcess:
                                 "stdout",
                                 "stderr",
                             }:
-                                if len(chunk) > max_bytes:
+                                if len(chunk) > _MAX_FRAME_BYTES:
                                     raise ValueError("E2B stdio output frame exceeds its limit")
+                                if len(chunk) > max_bytes:
+                                    self._pending = (channel, chunk[max_bytes:])
+                                    return channel, chunk[:max_bytes]
                                 return channel, chunk
                             case _:
                                 raise ValueError("E2B stdio received a non-byte-stream output")

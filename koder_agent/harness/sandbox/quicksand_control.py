@@ -44,6 +44,8 @@ _FRAMER = (
 
 
 def prepare_quicksand_plan(policy, config, prepared_plan):
+    if policy.raw.get("runAs") not in (None, WORKLOAD_USER):
+        raise BackendControlError(f"Quicksand workspaces run only as {WORKLOAD_USER}")
     network = config.network
     if network.transport == "native" or network.proxy_route is not None:
         raise BackendControlError("Quicksand VMs have no network; use the stdio-relayed proxy")
@@ -85,11 +87,17 @@ def prepare_quicksand_plan(policy, config, prepared_plan):
 class QuicksandStdioProcess:
     """One guest command with separate byte streams, real stdin EOF and PGID kill."""
 
-    def __init__(self, vm, *, cwd, user=None, env=None, quotas=None):
+    def __init__(self, vm, *, cwd, user=None, env=None, quotas=None, launcher_path=None):
         self.vm, self.cwd, self.user, self.env = vm, cwd, user, dict(env or {})
         self.quotas = dict(quotas or {})
-        self._input: asyncio.Queue = asyncio.Queue(64)
-        self._output: asyncio.Queue = asyncio.Queue(64)
+        self.launcher_path = launcher_path
+        self._input_buf: list[bytes] = []
+        self._input_ready = asyncio.Event()
+        self._input_space = asyncio.Event()
+        self._input_space.set()
+        self._stdin_closed = False
+        self._output: asyncio.Queue = asyncio.Queue()
+        self._pending: tuple[str, bytes] | None = None
         self._text, self.pid, self.exit_code = "", None, None
         self._task: asyncio.Task | None = None
         self._done = asyncio.Event()
@@ -97,8 +105,17 @@ class QuicksandStdioProcess:
         self._reclaim: asyncio.Task | None = None
 
     async def _stdin(self):
-        while (chunk := await self._input.get()) is not None:
-            yield chunk
+        while True:
+            if self._input_buf:
+                chunk = self._input_buf.pop(0)
+                if len(self._input_buf) < 64:
+                    self._input_space.set()
+                yield chunk
+                continue
+            if self._stdin_closed or self._revoked.is_set():
+                return
+            self._input_ready.clear()
+            await self._input_ready.wait()
 
     def _on_stdout(self, text: str) -> None:
         self._text += text
@@ -124,9 +141,12 @@ class QuicksandStdioProcess:
         exports = "".join(
             f"export {key}={shlex.quote(value)}; " for key, value in sorted(self.env.items())
         )
-        command = exports + shlex.join(
-            ["exec", "python3", "-I", "-c", _FRAMER, *joined(argv, self.quotas)]
+        inner_argv = (
+            ["/usr/bin/python3", "-I", self.launcher_path, *[str(part) for part in argv]]
+            if self.launcher_path
+            else joined(argv, self.quotas, user=self.user)
         )
+        command = exports + shlex.join(["exec", "python3", "-I", "-c", _FRAMER, *inner_argv])
 
         async def run():
             try:
@@ -149,6 +169,14 @@ class QuicksandStdioProcess:
         self._task = asyncio.create_task(run(), name="quicksand-stdio")
 
     async def read(self, max_bytes):
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        if self._revoked.is_set():
+            return None
+        if self._pending is not None:
+            channel, data = self._pending
+            self._pending = (channel, data[max_bytes:]) if len(data) > max_bytes else None
+            return channel, data[:max_bytes]
         while not self._revoked.is_set():
             getter = asyncio.ensure_future(self._output.get())
             revoked = asyncio.ensure_future(self._revoked.wait())
@@ -158,15 +186,28 @@ class QuicksandStdioProcess:
                 getter.cancel()
                 return None
             item = getter.result()
-            return None if item is None else (item[0], item[1][:max_bytes])
+            if item is None:
+                return None
+            channel, data = item
+            if len(data) > max_bytes:
+                self._pending = (channel, data[max_bytes:])
+            return channel, data[:max_bytes]
         return None
 
     async def write(self, value):
-        await self._input.put(bytes(value))
+        data = bytes(value)
+        while len(self._input_buf) >= 64 and not self._stdin_closed and not self._revoked.is_set():
+            self._input_space.clear()
+            await self._input_space.wait()
+        if self._stdin_closed or self._revoked.is_set():
+            raise ConnectionError("Quicksand stdio stdin is closed")
+        self._input_buf.append(data)
+        self._input_ready.set()
 
     def close_stdin(self):
-        with suppress(asyncio.QueueFull):
-            self._input.put_nowait(None)
+        self._stdin_closed = True
+        self._input_ready.set()
+        self._input_space.set()
 
     def revoke(self):
         """Wake reads now, then kill the guest process group after a short grace."""
@@ -196,9 +237,70 @@ class QuicksandStdioProcess:
             await asyncio.gather(self._task, return_exceptions=True)
 
 
+WORKLOAD_USER = "koder-workload"
+RELAY_USER = "koder-relay"
+WORKLOAD_LAUNCHER_PATH = "/root/koder-control/launch.py"
+RELAY_LAUNCHER_PATH = "/root/koder-control/launch-relay.py"
+PROCESS_DOMAIN_PATH = "/root/koder-control/process_domain.py"
+
+
+def _workload_launcher_source(cgroup_path: str, user: str) -> str:
+    return (
+        "import ctypes, os, pwd, sys\n"
+        "sys.path.insert(0, '/root/koder-control')\n"
+        "import process_domain\n"
+        f"group = {cgroup_path!r}\n"
+        "if os.path.isdir(group):\n"
+        "    process_domain.join(group)\n"
+        "    try:\n"
+        "        mx = open(os.path.join(group, 'pids.max')).read().strip()\n"
+        "        cur = int(open(os.path.join(group, 'pids.current')).read().strip())\n"
+        "        if mx != 'max' and cur > int(mx):\n"
+        "            raise PermissionError('workload pids.max exceeded')\n"
+        "    except FileNotFoundError:\n"
+        "        pass\n"
+        f"u = pwd.getpwnam({user!r})\n"
+        "if u.pw_uid == 0:\n"
+        "    raise PermissionError('workload identity must be non-root')\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "if libc.prctl(38, 1, 0, 0, 0) != 0:\n"
+        "    raise OSError(ctypes.get_errno(), 'PR_SET_NO_NEW_PRIVS failed')\n"
+        "os.setgroups([])\n"
+        "os.setgid(u.pw_gid)\n"
+        "os.setuid(u.pw_uid)\n"
+        "os.environ['HOME'] = u.pw_dir\n"
+        "os.environ['USER'] = u.pw_name\n"
+        "os.execvp(sys.argv[1], sys.argv[1:])\n"
+    )
+
+
+def _relay_launcher_source(relay_cgroup: str, user: str) -> str:
+    return (
+        "import ctypes, os, pwd, sys\n"
+        f"group = {relay_cgroup!r}\n"
+        "try:\n"
+        "    if os.path.isdir(group):\n"
+        "        with open(os.path.join(group, 'cgroup.procs'), 'wb') as h:\n"
+        "            h.write(f'{os.getpid()}\\n'.encode())\n"
+        "except OSError:\n"
+        "    pass\n"
+        f"u = pwd.getpwnam({user!r})\n"
+        "if u.pw_uid == 0:\n"
+        "    raise PermissionError('relay identity must be non-root')\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "if libc.prctl(38, 1, 0, 0, 0) != 0:\n"
+        "    raise OSError(ctypes.get_errno(), 'PR_SET_NO_NEW_PRIVS failed')\n"
+        "os.setgroups([])\n"
+        "os.setgid(u.pw_gid)\n"
+        "os.setuid(u.pw_uid)\n"
+        "os.environ['HOME'] = u.pw_dir or '/nonexistent'\n"
+        "os.execvp(sys.argv[1], sys.argv[1:])\n"
+    )
+
+
 class QuicksandBackendControl:
-    execution_identity = BackendExecutionIdentity()
-    workload_environment: dict[str, str] = {}
+    execution_identity = BackendExecutionIdentity(WORKLOAD_USER, "root")
+    workload_environment: dict[str, str] = {"HOME": "/home/koder-workload"}
 
     def __init__(self, plan: ExecutionPlan):
         self.plan, self.owner = plan, uuid.uuid4().hex
@@ -210,6 +312,7 @@ class QuicksandBackendControl:
         self.proxy_curl_home = "/tmp/koder-proxy-client"
         self._proxy_ca: bytes | None = None
         self._sessions = []
+        self._in_place_seal_supported = False
 
     @property
     def client_environment(self) -> dict[str, str]:
@@ -292,8 +395,97 @@ class QuicksandBackendControl:
             raise BackendControlError(
                 "the Quicksand image needs python3 and tar; use image 'ubuntu' or a prepared image"
             )
+        await self._prepare_process_domain(inner, str(session.state.manifest.root))
         if self.forced_proxy:
             await self._install_proxy_ca(inner)
+
+    async def _root_command(self, inner, source: str, timeout: float = 30):
+        return await inner.vm.execute(
+            shlex.join(["/usr/bin/python3", "-I", "-c", source]),
+            timeout=timeout,
+        )
+
+    async def _prepare_process_domain(self, inner, workspace_root: str) -> None:
+        """Idempotently provision koder-workload/koder-relay, cgroup domain, and launchers."""
+        from .guest_cgroup import CGROUP_SETUP, RELAY_CGROUP, cgroup_values
+        from .process_domain import operation_source
+        from .quicksand_images import ACCOUNTS
+
+        # 1. Idempotently ensure koder-workload & koder-relay exist (even on stock ubuntu).
+        acct_res = await inner.vm.execute(
+            shlex.join(["/bin/sh", "-c", ACCOUNTS, "koder-accounts"]),
+            timeout=30,
+        )
+        if acct_res.exit_code != 0:
+            return
+        # 2. Ensure cgroup2 & koder-workload / koder-relay groups exist.
+        cg_res = await inner.vm.execute(
+            shlex.join(
+                [
+                    "/bin/sh",
+                    "-c",
+                    CGROUP_SETUP,
+                    "koder-cgroup",
+                    *cgroup_values(inner.workload_quotas),
+                ]
+            ),
+            timeout=30,
+        )
+        # 3. Install /root/koder-control/{process_domain.py,launch.py,launch-relay.py}.
+        pd_source = Path(__file__).with_name("process_domain.py").read_text(encoding="utf-8")
+        launch_src = _workload_launcher_source(WORKLOAD_CGROUP, WORKLOAD_USER)
+        relay_src = _relay_launcher_source(RELAY_CGROUP, RELAY_USER)
+        install_code = (
+            "import base64, os, sys\n"
+            "os.makedirs('/root/koder-control', mode=0o700, exist_ok=True)\n"
+            "for path, mode, b64 in ("
+            "(sys.argv[1], 0o500, sys.argv[2]),"
+            "(sys.argv[3], 0o700, sys.argv[4]),"
+            "(sys.argv[5], 0o700, sys.argv[6]),"
+            "):\n"
+            "    with open(path, 'wb') as h: h.write(base64.b64decode(b64))\n"
+            "    os.chmod(path, mode)\n"
+        )
+        inst = await inner.run(
+            [
+                "python3",
+                "-I",
+                "-c",
+                install_code,
+                PROCESS_DOMAIN_PATH,
+                base64.b64encode(pd_source.encode()).decode(),
+                WORKLOAD_LAUNCHER_PATH,
+                base64.b64encode(launch_src.encode()).decode(),
+                RELAY_LAUNCHER_PATH,
+                base64.b64encode(relay_src.encode()).decode(),
+            ],
+            timeout=30,
+        )
+        if inst.exit_code == 0:
+            inner.workload_launcher_path = WORKLOAD_LAUNCHER_PATH
+            inner.relay_launcher_path = RELAY_LAUNCHER_PATH
+        # 4. Ensure workspace root is owned by koder-workload.
+        await inner.vm.execute(
+            shlex.join(
+                [
+                    "/bin/sh",
+                    "-c",
+                    'mkdir -p -- "$1" && chown -R koder-workload:koder-workload "$1"',
+                    "koder-chown",
+                    workspace_root,
+                ]
+            ),
+            timeout=30,
+        )
+        # 5. Probe in-place process_domain.preflight for millisecond seal().
+        if cg_res.exit_code == 0 and inst.exit_code == 0:
+            preflight_cmd = shlex.join(
+                ["python3", "-I", "-c", operation_source("preflight", WORKLOAD_CGROUP)]
+            )
+            pf = await inner.vm.execute(preflight_cmd, timeout=30)
+            self._in_place_seal_supported = pf.exit_code == 0
+        else:
+            self._in_place_seal_supported = False
 
     async def _install_proxy_ca(self, inner) -> None:
         code = (
@@ -393,12 +585,23 @@ class QuicksandBackendControl:
         )
 
     async def seal(self, workspace):
-        """Replace the SETUP process domain: boot a save of the same disk."""
+        """Seal the SETUP process domain: in-place cgroup kill when supported, else VM restart."""
         session = await workspace.start()
         inner = session._inner
-        await inner.restart_process_domain()
-        if self.forced_proxy:
-            await self._install_proxy_ca(inner)
+        if self._in_place_seal_supported:
+            from .process_domain import run_process_domain
+
+            await run_process_domain(
+                lambda cmd, timeout=30: self._root_command(inner, cmd, timeout=timeout),
+                action="seal",
+                path=WORKLOAD_CGROUP,
+                provider="Quicksand",
+            )
+        else:
+            await inner.restart_process_domain()
+            await self._prepare_process_domain(inner, str(session.state.manifest.root))
+            if self.forced_proxy:
+                await self._install_proxy_ca(inner)
         return await self.verify(workspace)
 
     async def apply_limits(self, new_plan: ExecutionPlan) -> None:
@@ -411,42 +614,71 @@ class QuicksandBackendControl:
 
     async def prepare_stdio(self, workspace, *, cwd, user=None, env=None):
         session = await workspace.start()
+        inner = session._inner
         root = PurePosixPath(session.state.manifest.root)
         target = PurePosixPath(cwd)
         target = target if target.is_absolute() else root / target
         if ".." in target.parts or not target.is_relative_to(root):
             raise BackendControlError("workspace stdio cwd must stay inside its owned workspace")
+        user_name = getattr(user, "name", user)
+        use_launcher = inner.workload_launcher_path and user_name in (None, WORKLOAD_USER)
         return QuicksandStdioProcess(
-            session._inner.vm,
+            inner.vm,
             cwd=str(target),
-            user=getattr(user, "name", user),
+            user=None if use_launcher else user_name,
             env=env,
-            quotas=session._inner.workload_quotas,
+            quotas={} if use_launcher else inner.workload_quotas,
+            launcher_path=inner.workload_launcher_path if use_launcher else None,
         )
 
     async def prepare_relay_channel(self, workspace):
-        """The dedicated virtio-serial bus for the proxy relay, when this VM has one."""
+        """The dedicated virtio-serial bus for the proxy relay, running as koder-relay."""
         session = await workspace.start()
         inner = session._inner
         socket_path = getattr(inner.vm, "koder_control_socket", None)
-        return VirtioSerialChannel(inner.vm, socket_path) if socket_path else None
+        if socket_path:
+            return VirtioSerialChannel(
+                inner.vm, socket_path, launcher_path=inner.relay_launcher_path
+            )
+        return QuicksandStdioProcess(
+            inner.vm,
+            cwd="/",
+            user=None if inner.relay_launcher_path else RELAY_USER,
+            env={},
+            quotas={},
+            launcher_path=inner.relay_launcher_path,
+        )
 
     async def read_bounded(self, workspace, path, *, user, max_bytes, timeout):
+        from .backend_control import validate_bounded_read_limits
+        from .guest_file_io import (
+            EXIT_NOT_FOUND,
+            EXIT_NOT_REGULAR,
+            EXIT_SYMLINK_OR_ESCAPE,
+            anchor_root_for,
+            read_command,
+        )
+
+        validate_bounded_read_limits(max_bytes, timeout)
         session = await workspace.start()
         inner = session._inner
         target = await inner._validate_path_access(path)
+        root = anchor_root_for(
+            target,
+            inner.state.manifest.root,
+            getattr(inner.state, "extra_path_grants", ()),
+        )
         result = await inner.run(
-            [
-                "sh",
-                "-c",
-                'test -f "$1" && head -c "$2" -- "$1"',
-                "koder-read",
-                str(target),
-                str(max_bytes),
-            ],
+            read_command(root, target, max_bytes=max_bytes),
             timeout=timeout,
             user=getattr(user, "name", user),
         )
+        if result.exit_code == EXIT_NOT_FOUND:
+            from agents.sandbox.errors import WorkspaceReadNotFoundError
+
+            raise WorkspaceReadNotFoundError(path=target)
+        if result.exit_code in (EXIT_SYMLINK_OR_ESCAPE, EXIT_NOT_REGULAR):
+            raise PermissionError(f"refused symlink or non-regular path: {target}")
         if result.exit_code != 0:
             from agents.sandbox.errors import WorkspaceReadNotFoundError
 
@@ -604,7 +836,7 @@ for d in /sys/class/virtio-ports/*; do [ "$(cat "$d/name")" = "$1" ] && p=/dev/$
 echo $$ > "$2"
 shift 2
 exec 3<>"$p"
-exec "$@" <&3 >&3 2>/dev/null
+exec "$@" <&3 >&3 2>/dev/null 3<&-
 """
 
 
@@ -615,17 +847,23 @@ class VirtioSerialChannel:
     QEMU chardev socket, so relay frames never share the guest agent's channel.
     """
 
-    def __init__(self, vm, socket_path):
+    def __init__(self, vm, socket_path, *, launcher_path: str | None = None):
         from .quicksand_sdk import CONTROL_PORT
 
         self.vm, self.socket_path, self.port = vm, socket_path, CONTROL_PORT
+        self.launcher_path = launcher_path
         self.pid_file = f"/run/koder-relay-{uuid.uuid4().hex}.pid"
         self._task: asyncio.Task | None = None
         self._reader = self._writer = None
 
     async def start(self, argv) -> None:
+        launch_argv = (
+            ["/usr/bin/python3", "-I", self.launcher_path, *[str(part) for part in argv]]
+            if self.launcher_path
+            else list(argv)
+        )
         command = shlex.join(
-            ["/bin/sh", "-c", _CONTROL_LAUNCH, "koder-ctrl", self.port, self.pid_file, *argv]
+            ["/bin/sh", "-c", _CONTROL_LAUNCH, "koder-ctrl", self.port, self.pid_file, *launch_argv]
         )
         self._task = asyncio.create_task(self.vm.execute(command, timeout=86400))
         loop = asyncio.get_running_loop()

@@ -256,8 +256,9 @@ async def test_mounts_report_the_private_copy_and_export_needs_a_token(served, t
     assert json.loads(body)["mounts"] == server.host.mounts
     _, _, body = await call(client, "GET", "/mounts")
     assert json.loads(body) == {"mounts": server.host.mounts}
+    # Execution token alone must be refused on /koder/export (requires separate export token)
     status, _, body = await call(client, "POST", "/koder/export", json={"paths": ["a.txt"]})
-    assert status == 404 and "no Koder workspace" in json.loads(body)["error"]
+    assert status == 403 and "export token" in json.loads(body)["error"]
     assert (await call(client, "GET", "/koder/changes"))[0] == 404
     open_server = ExternalSandboxServer(LocalHost(tmp_path), token=None)
     open_client = TestClient(TestServer(open_server.app()))
@@ -265,7 +266,7 @@ async def test_mounts_report_the_private_copy_and_export_needs_a_token(served, t
     open_client.headers = {}
     try:
         status, _, body = await call(open_client, "POST", "/koder/export", json={"paths": ["a"]})
-        assert status == 403 and "bearer token" in json.loads(body)["error"]
+        assert status == 403 and "export token" in json.loads(body)["error"]
     finally:
         await open_client.close()
 

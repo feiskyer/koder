@@ -55,8 +55,26 @@ def _reject_constant(value):
 
 
 class ExternalSandboxServer:
-    def __init__(self, host, *, token: str | None, max_commands: int = MAX_COMMANDS):
-        self.host, self.token, self.max_commands = host, token, max_commands
+    def __init__(
+        self,
+        host,
+        *,
+        token: str | None,
+        export_token: str | None = None,
+        max_commands: int = MAX_COMMANDS,
+    ):
+        if (
+            token is not None
+            and export_token is not None
+            and hmac.compare_digest(token.encode(), export_token.encode())
+        ):
+            raise ValueError("export_token must be distinct from the execution bearer token")
+        self.host, self.token, self.export_token, self.max_commands = (
+            host,
+            token,
+            export_token,
+            max_commands,
+        )
         self.active = 0
         self._cleanups: set[asyncio.Task] = set()
 
@@ -122,7 +140,21 @@ class ExternalSandboxServer:
             return reply({"error": "a single loopback Host is required"}, 403)
         if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
             return reply({"error": "browser access is not enabled on this server"}, 403)
-        if self.token is not None:
+        if request.path == "/koder/export":
+            if self.export_token is None:
+                return reply(
+                    {"error": "export requires a separate export token on this server"}, 403
+                )
+            supplied_header = request.headers.get("X-Koder-Export-Token", "").encode()
+            supplied_bearer = request.headers.get("Authorization", "").encode()
+            expected_raw = self.export_token.encode()
+            expected_bearer = f"Bearer {self.export_token}".encode()
+            if not (
+                hmac.compare_digest(supplied_header, expected_raw)
+                or hmac.compare_digest(supplied_bearer, expected_bearer)
+            ):
+                return reply({"error": "a valid export token is required"}, 403)
+        elif self.token is not None:
             supplied = request.headers.get("Authorization", "").encode()
             if not hmac.compare_digest(supplied, f"Bearer {self.token}".encode()):
                 return reply({"error": "a valid bearer token is required"}, 403)
@@ -161,8 +193,8 @@ class ExternalSandboxServer:
 
     async def export(self, request):
         """Write selected workspace files back to the host project, by explicit request."""
-        if self.token is None:
-            return reply({"error": "export needs a server started with a bearer token"}, 403)
+        if self.export_token is None:
+            return reply({"error": "export requires a separate export token on this server"}, 403)
         runtime = getattr(self.host, "runtime", None)
         if runtime is None:
             return reply({"error": "this server has no Koder workspace"}, 404)
@@ -176,7 +208,10 @@ class ExternalSandboxServer:
                 or not all(isinstance(item, str) and item for item in paths)
             ):
                 raise ValueError("paths must be a nonempty list of workspace-relative paths")
-            exported = await runtime.export(paths)
+            if hasattr(self.host, "export_paths"):
+                exported = await self.host.export_paths(paths)
+            else:
+                exported = await runtime.export(paths)
         except (ValueError, PermissionError) as error:
             return reply({"error": str(error)}, 400)
         return reply({"exported": list(exported)})
@@ -399,9 +434,11 @@ class ExternalSandboxServer:
         return ws
 
 
-async def serve(host, *, listen_host: str, port: int, token: str | None):
+async def serve(
+    host, *, listen_host: str, port: int, token: str | None, export_token: str | None = None
+):
     """Run until cancelled; handler cancellation follows client disconnects."""
-    server = ExternalSandboxServer(host, token=token)
+    server = ExternalSandboxServer(host, token=token, export_token=export_token)
     runner = web.AppRunner(server.app(), handler_cancellation=True, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, listen_host, port)
