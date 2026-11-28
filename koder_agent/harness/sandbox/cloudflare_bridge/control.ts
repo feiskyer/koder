@@ -164,10 +164,11 @@ function launcherConfiguration(
   cwd: string,
   env: Record<string, string>,
   cgroup: string,
+  relayPort?: number,
 ): Uint8Array {
-  const prefix = new TextEncoder().encode(
-    JSON.stringify({ argv, cwd, env, cgroup }) + "\n",
-  );
+  const body: Record<string, unknown> = { argv, cwd, env, cgroup };
+  if (relayPort !== undefined) body.relay_port = relayPort;
+  const prefix = new TextEncoder().encode(JSON.stringify(body) + "\n");
   if (prefix.byteLength > MAX_BODY)
     fail("launcher configuration exceeds its limit", 413);
   return prefix;
@@ -775,14 +776,37 @@ print(json.dumps({'cpu':int(cpu[0])/int(cpu[1]),'memory_mib':int(memory)/1048576
         )
           fail("invalid process directory", 400);
         const user = input.user;
-        if (user !== "root" && user !== "workload")
+        if (user !== "root" && user !== "workload" && user !== "relay")
           fail("invalid process identity", 400);
         const env = environment(input.env);
+        const rawRelayPort = input.relay_port;
+        let relayPort: number | undefined;
+        if (rawRelayPort !== undefined && rawRelayPort !== null) {
+          if (
+            typeof rawRelayPort !== "number" ||
+            !Number.isInteger(rawRelayPort) ||
+            rawRelayPort <= 0 ||
+            rawRelayPort > 65535
+          )
+            fail("invalid relay_port", 400);
+          relayPort = rawRelayPort;
+        }
         const configuration =
           user === "workload"
-            ? launcherConfiguration(argv, cwd, env, "/sys/fs/cgroup/" + (await nameFor(value.owner)))
+            ? launcherConfiguration(
+                argv,
+                cwd,
+                env,
+                "/sys/fs/cgroup/" + (await nameFor(value.owner)),
+                relayPort,
+              )
             : undefined;
-        const command = user === "root" ? argv : ["python3", "-I", LAUNCHER];
+        const command =
+          user === "root"
+            ? argv
+            : user === "relay"
+              ? ["python3", "-I", "-c", "import ctypes,os,sys; assert ctypes.CDLL(None,use_errno=True).prctl(38,1,0,0,0)==0; os.setgroups([]); os.setgid(10002); os.setuid(10002); os.execvp(sys.argv[1],sys.argv[1:])", ...argv]
+              : ["python3", "-I", LAUNCHER];
         const process = await this.openProcess(
           request, command, user === "root" ? cwd : "/", value,
         );
@@ -909,6 +933,7 @@ export function withKoderControl<T>(
           protocol: PROTOCOL,
           scheduling: "default",
           network: "host_tools",
+          relay: true,
           expiry: "durable-object-alarm",
           stdio: true,
           deployment: env.VERSION.id,

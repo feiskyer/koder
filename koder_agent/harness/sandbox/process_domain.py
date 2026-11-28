@@ -57,8 +57,13 @@ def _parent(group_path: str) -> Path:
         raise RuntimeError("workload process domain requires a writable cgroup v2 mount")
     for directory in (parent.parent.parent, parent.parent, parent):
         _owned(directory)
-    if _read(parent / "cgroup.type") != "domain":
-        raise RuntimeError("workload process domain requires a domain cgroup parent")
+    # In a full VM (initial cgroup namespace), the root cgroup omits cgroup.type
+    # (kernel CFTYPE_NOT_ON_ROOT) because root is always a domain cgroup.
+    try:
+        if _read(parent / "cgroup.type") != "domain":
+            raise RuntimeError("workload process domain requires a domain cgroup parent")
+    except FileNotFoundError:
+        pass
     for name in ("cgroup.procs", "cgroup.threads"):
         _owned(parent / name)
     return group

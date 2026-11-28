@@ -194,14 +194,30 @@ class AppleContainerSandboxSession(BaseSandboxSession):
                 "Apple container guest cgroup quotas could not be applied: "
                 + stderr.decode("utf-8", "replace")[-200:]
             )
-        # Start the root-owned SO_PEERCRED join helper in koder-init (best-effort;
-        # needed when a non-root runAs user joins koder-workload under --cap-drop ALL).
+        # Start the root-owned SO_PEERCRED join helper in koder-init (needed when a
+        # non-root runAs user joins koder-workload under --cap-drop ALL). Stop any
+        # prior instance via its PID file and wait until the socket is ready.
+        pid_file = CGROUP_JOIN_SOCKET + ".pid"
         daemon_cmd = (
+            f"if [ -f {shlex.quote(pid_file)} ]; then "
+            f"kill $(cat {shlex.quote(pid_file)}) 2>/dev/null || true; "
+            f"rm -f {shlex.quote(pid_file)}; fi; "
+            f"rm -f {shlex.quote(CGROUP_JOIN_SOCKET)}; "
             f"nohup python3 -I -c {shlex.quote(CGROUP_JOIN_DAEMON)} "
             f"{shlex.quote(CGROUP_JOIN_SOCKET)} {shlex.quote(WORKLOAD_CGROUP)} "
-            ">/dev/null 2>&1 &"
+            f">/dev/null 2>&1 & echo $! > {shlex.quote(pid_file)}; "
+            f"i=0; while [ $i -lt 50 ] && [ ! -S {shlex.quote(CGROUP_JOIN_SOCKET)} ]; do "
+            "sleep 0.05; i=$((i+1)); done; "
+            f"test -S {shlex.quote(CGROUP_JOIN_SOCKET)}"
         )
-        await self._run("exec", self.state.container_id, "/bin/sh", "-c", daemon_cmd, timeout=15)
+        dcode, _, derr = await self._run(
+            "exec", self.state.container_id, "/bin/sh", "-c", daemon_cmd, timeout=15
+        )
+        if dcode != 0:
+            raise RuntimeError(
+                "Apple container cgroup-join helper failed to start: "
+                + derr.decode("utf-8", "replace")[-200:]
+            )
 
     async def _after_start(self) -> None:
         await super()._after_start()
@@ -353,6 +369,30 @@ def container_status(payload: bytes) -> str | None:
     return str(status).lower() if status is not None else None
 
 
+def container_image_digest(payload: bytes) -> str | None:
+    """Extract the resolved image digest from ``container inspect`` JSON, if present."""
+    try:
+        value = json.loads(payload or b"[]")
+    except ValueError:
+        return None
+    if isinstance(value, list):
+        value = value[0] if value else {}
+    if not isinstance(value, dict):
+        return None
+    for candidate in (
+        value.get("imageDigest"),
+        value.get("image_digest"),
+        (value.get("configuration") or {}).get("image", {}).get("digest")
+        if isinstance(value.get("configuration"), dict)
+        and isinstance((value.get("configuration") or {}).get("image"), dict)
+        else None,
+        (value.get("image") or {}).get("digest") if isinstance(value.get("image"), dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
 def _user_name(user):
     return user.name if isinstance(user, User) else user
 
@@ -384,12 +424,17 @@ class AppleContainerSandboxClient(BaseSandboxClient[AppleContainerSandboxClientO
         if code != 0:
             await run_container(options.container_bin, "rm", "--force", container_id, timeout=30)
             raise AppleContainerError("container run failed")
+        ic, inspect_out, _ = await run_container(
+            options.container_bin, "inspect", container_id, timeout=15
+        )
+        digest = container_image_digest(inspect_out) if ic == 0 else None
         state = AppleContainerSessionState(
             session_id=session_id,
             manifest=manifest,
             snapshot=resolve_snapshot(snapshot, str(session_id)),
             container_id=container_id,
             image=options.image,
+            image_digest=digest,
             container_bin=options.container_bin,
             owner_id=owner,
             run_options=options.model_dump(mode="json"),

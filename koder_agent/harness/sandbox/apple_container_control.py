@@ -30,10 +30,19 @@ from .enforcement import PolicyEnforcement
 from .guest_cgroup import WORKLOAD_CGROUP, cgroup_values, joined
 
 _SENSITIVE = (".ssh", ".aws", ".koder", ".gnupg", ".config/gcloud", "Library/Keychains")
-_LAUNCH = 'set -C && echo "$$" > "$0" && exec "$@"'
+_LAUNCH = (
+    'python3 -I -c "import os,sys\n'
+    "try: os.setsid()\n"
+    "except PermissionError: pass\n"
+    "fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)\n"
+    "os.write(fd,(str(os.getpid())+chr(10)).encode()); os.close(fd)\n"
+    'os.execvp(sys.argv[2],sys.argv[2:])" "$0" "$@"'
+)
 _RECLAIM = (
     'p=$(cat -- "$0" 2>/dev/null); rm -f -- "$0"; '
-    'case $p in ""|*[!0-9]*) exit 0;; esac; kill -KILL -"$p" 2>/dev/null; exit 0'
+    'case $p in ""|*[!0-9]*) exit 0;; esac; '
+    'kill -TERM -"$p" 2>/dev/null || true; sleep 0.5; '
+    'kill -KILL -"$p" 2>/dev/null || true; exit 0'
 )
 
 
@@ -42,6 +51,10 @@ def prepare_apple_container_plan(policy, config, prepared_plan):
         raise BackendControlError("Apple container has no native L7 policy; use the forced proxy")
     if config.network.proxy_route is not None:
         raise BackendControlError("Apple container compute has no network for a proxyRoute")
+    if config.network.gateway_rules:
+        raise BackendControlError(
+            "Apple container proxy_relay transport does not support gatewayRules"
+        )
     if config.limits.require_native_expiry:
         raise BackendControlError("Apple container has no native expiry independent of Koder")
     # limits.resources size the VM and an exact guest cgroup (see configure).
@@ -239,6 +252,7 @@ class AppleContainerStdioProcess:
 class AppleContainerBackendControl:
     execution_identity = BackendExecutionIdentity()
     workload_environment: dict[str, str] = {}
+    prefers_in_place_seal = True
 
     def __init__(self, plan: ExecutionPlan):
         self.plan, self.owner = plan, uuid.uuid4().hex
@@ -538,6 +552,121 @@ class AppleContainerBackendControl:
 
             raise WorkspaceReadNotFoundError(path=target)
         return result.stdout[:max_bytes]
+
+    async def preparation_environment(self, workspace) -> dict[str, str]:
+        """PreparationEnvironmentBackend: guest OS/arch/image fingerprint."""
+        session = await workspace.start()
+        inner = session._inner
+        result = await inner._exec_as(
+            [
+                "python3",
+                "-I",
+                "-c",
+                "import json,platform,sys;print(json.dumps({'os':platform.system().lower(),'arch':platform.machine().lower(),'python':sys.version.split()[0]}))",
+            ],
+            timeout=30,
+            user=None,
+        )
+        if result.exit_code != 0:
+            raise BackendControlError("Apple container preparation environment probe failed")
+        info = json.loads(result.stdout.decode("utf-8", "replace"))
+        info["backend"] = "apple-container"
+        info["image"] = inner.state.image
+        if inner.state.image_digest:
+            info["image_digest"] = inner.state.image_digest
+        return {str(k): str(v) for k, v in info.items() if v}
+
+    async def workspace_metadata(self, session, path: Path, *, user=None) -> tuple[str, int] | None:
+        """WorkspaceFileOperationsBackend: lstat type and mode without following symlinks."""
+        inner = session._inner
+        target = await inner._validate_path_access(path)
+        code = (
+            "import os,stat,sys\n"
+            "try: st=os.lstat(sys.argv[1])\n"
+            "except FileNotFoundError: sys.exit(44)\n"
+            "k='d' if stat.S_ISDIR(st.st_mode) else 'l' if stat.S_ISLNK(st.st_mode) else '-' if stat.S_ISREG(st.st_mode) else '?'\n"
+            "print(f'{k} {stat.S_IMODE(st.st_mode)}')\n"
+        )
+        res = await inner._exec_as(
+            ["python3", "-I", "-c", code, str(target)], timeout=30, user=getattr(user, "name", user)
+        )
+        if res.exit_code == 44:
+            return None
+        if res.exit_code != 0:
+            raise BackendControlError("Apple container metadata probe failed")
+        kind, mode_s = res.stdout.decode().strip().split(" ", 1)
+        return kind, int(mode_s) & 0o777
+
+    async def chmod_workspace(self, session, path: Path, mode: int, *, user=None) -> None:
+        inner = session._inner
+        target = await inner._validate_path_access(path, for_write=True)
+        res = await inner._exec_as(
+            [
+                "python3",
+                "-I",
+                "-c",
+                (
+                    "import os,stat,sys; "
+                    "st=os.lstat(sys.argv[1]); "
+                    "sys.exit(45) if stat.S_ISLNK(st.st_mode) else None; "
+                    "os.chmod(sys.argv[1], int(sys.argv[2]))"
+                ),
+                str(target),
+                str(int(mode) & 0o777),
+            ],
+            timeout=30,
+            user=getattr(user, "name", user),
+        )
+        if res.exit_code == 45:
+            raise PermissionError(f"refused chmod on symlink: {target}")
+        if res.exit_code != 0:
+            raise BackendControlError("Apple container chmod failed")
+
+    async def remove_empty_directory(self, session, path: Path, *, user=None) -> None:
+        inner = session._inner
+        target = await inner._validate_path_access(path, for_write=True)
+        res = await inner._exec_as(
+            ["python3", "-I", "-c", "import os,sys; os.rmdir(sys.argv[1])", str(target)],
+            timeout=30,
+            user=getattr(user, "name", user),
+        )
+        if res.exit_code != 0:
+            raise BackendControlError("Apple container rmdir failed")
+
+    def _run_as_user(self):
+        from agents.sandbox.types import User
+
+        run_as = getattr(self.plan.config, "run_as", None)
+        return User(name=run_as) if run_as else None
+
+    async def prepare_command_environment(
+        self, session, command: str, values
+    ) -> tuple[str, Path | None]:
+        from .command_environment import prepare_command_environment as _prepare_env
+
+        return await _prepare_env(
+            session,
+            command,
+            values,
+            user=self._run_as_user(),
+            directory=Path(".koder-env"),
+            setup_user=None,
+            backend=None,
+        )
+
+    async def cleanup_command_environment(self, session, path: Path | None) -> None:
+        from .command_environment import cleanup_environment_file
+
+        await cleanup_environment_file(session, path, user=self._run_as_user(), backend=None)
+
+    async def checkpoint(self, workspace, store):
+        """SetupReplacementControl: persist workspace snapshot before compute replacement."""
+        session = await workspace.start()
+        return await store.checkpoint(session)
+
+    async def replacement_options(self, workspace, options):
+        """SetupReplacementControl: return options for the replacement container."""
+        return options
 
     async def closed_result(self, workspace) -> StopResult:
         return await self.terminate_by_owner(self.owner, creation_settled=True)

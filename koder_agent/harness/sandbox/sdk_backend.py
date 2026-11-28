@@ -97,7 +97,12 @@ async def execute_with_sdk_backend(
         )
 
     backend_id = select_backend_id(policy.backend)
-    status = get_backend_status(backend_id, selected=True)
+    client_options = policy.raw.get("clientOptions")
+    status = get_backend_status(
+        backend_id,
+        selected=True,
+        client_options=client_options if isinstance(client_options, dict) else None,
+    )
     if not status.available:
         return SandboxExecutionResult(
             status="unavailable",

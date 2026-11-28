@@ -593,6 +593,7 @@ class DockerBackendControl:
         self._workload_client = None
         self._daemon_id = None
         self.workspace_root = None
+        self.preserved_alias_path: str | None = None
         self.workload_environment: dict[str, str] = {}
         self._image_environment: dict[str, str] = {}
         self._control_environment: dict[str, str] = {}
@@ -604,6 +605,10 @@ class DockerBackendControl:
         """Relay unless an explicit route or OrbStack's control-image route applies."""
         network = self.plan.config.network
         if network.transport == "proxy_relay":
+            if network.gateway_rules:
+                raise BackendControlError(
+                    "Docker proxy_relay transport does not support gatewayRules"
+                )
             self.proxy_relay = True
         elif network.proxy_route is not None or network.gateway_rules:
             self.proxy_relay = False
@@ -721,6 +726,8 @@ class DockerBackendControl:
                 "workspace volume cannot replace the immutable control image or system paths"
             )
         self.workspace_root = str(root)
+        if self.preserved_alias_path is not None:
+            self.set_preserved_alias_path(self.preserved_alias_path)
         self._required_users = tuple(
             {user.name for user in manifest.users}
             | {user.name for group in manifest.groups for user in group.users}
@@ -859,6 +866,53 @@ class DockerBackendControl:
     def scratch_volume_name(self):
         return f"koder-runtime-{self.owner}"
 
+    def set_preserved_alias_path(self, path: str | None) -> None:
+        """Register an additional mount target for the owned workspace volume under read-only '/'."""
+        if path is None:
+            self.preserved_alias_path = None
+            return
+        alias = PurePosixPath(path)
+        protected = (
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/koder-runtime",
+        )
+        if (
+            not alias.is_absolute()
+            or str(alias) in {"/", "/tmp", "/run"}
+            or ".." in alias.parts
+            or "\0" in str(alias)
+            or any(
+                alias.is_relative_to(PurePosixPath(p)) or PurePosixPath(p).is_relative_to(alias)
+                for p in protected
+            )
+        ):
+            raise BackendControlError(
+                f"Docker preserved alias path {path!r} overlaps a protected system path"
+            )
+        if self.workspace_root is not None:
+            root = PurePosixPath(self.workspace_root)
+            if alias == root or alias.is_relative_to(root) or root.is_relative_to(alias):
+                raise BackendControlError(
+                    f"Docker preserved alias path {path!r} overlaps workspace root {self.workspace_root!r}"
+                )
+        self.preserved_alias_path = str(alias)
+
+    @property
+    def volume_mount_pairs(self) -> tuple[tuple[str, str], ...]:
+        pairs = [(self.volume_name, self.workspace_root)]
+        if self.preserved_alias_path and self.preserved_alias_path != self.workspace_root:
+            pairs.append((self.volume_name, self.preserved_alias_path))
+        pairs.append((self.scratch_volume_name, "/koder-runtime"))
+        return tuple(pairs)
+
     @property
     def volume_mounts(self):
         return {self.volume_name: self.workspace_root, self.scratch_volume_name: "/koder-runtime"}
@@ -889,7 +943,7 @@ class DockerBackendControl:
             "PYTHONNOUSERSITE": "1",
         }
         kwargs["environment"] = dict(self._control_environment)
-        for name in self.volume_mounts:
+        for name in dict.fromkeys(vol for vol, _ in self.volume_mount_pairs):
             try:
                 volume = self.docker_client.volumes.get(name)
             except docker.errors.NotFound:
@@ -905,7 +959,7 @@ class DockerBackendControl:
             security_opt=["no-new-privileges:true"],
             mounts=[
                 docker.types.Mount(target=target, source=name, type="volume")
-                for name, target in self.volume_mounts.items()
+                for name, target in self.volume_mount_pairs
             ],
             tmpfs={"/tmp": "rw,nosuid,exec,size=64m", "/run": "rw,nosuid,size=8m"},
         )
@@ -927,13 +981,13 @@ class DockerBackendControl:
         if "no-new-privileges:true" not in (host.get("SecurityOpt") or []):
             raise BackendControlError("Docker no-new-privileges was not confirmed")
         mounts = container.attrs.get("Mounts", [])
-        if len(mounts) != len(self.volume_mounts) or any(
-            item.get("Type") != "volume"
-            or item.get("Name") not in self.volume_mounts
-            or item.get("Destination") != self.volume_mounts.get(item.get("Name"))
-            or not item.get("RW")
+        expected_pairs = set(self.volume_mount_pairs)
+        observed_pairs = {
+            (item.get("Name"), item.get("Destination"))
             for item in mounts
-        ):
+            if item.get("Type") == "volume" and item.get("RW")
+        }
+        if len(mounts) != len(expected_pairs) or observed_pairs != expected_pairs:
             raise BackendControlError("Docker workspace is not the owner's exact internal volume")
         for name in self.volume_mounts:
             volume = self.docker_client.volumes.get(name)
@@ -1140,7 +1194,7 @@ class DockerBackendControl:
         if uid.exit_code or gid.exit_code or not all(part.isdigit() for part in owner.split(b":")):
             raise BackendControlError("Docker image default user identity is unavailable")
         result = container.exec_run(
-            ["/usr/bin/chown", owner.decode(), *self.volume_mounts.values()],
+            ["/usr/bin/chown", owner.decode(), *(target for _, target in self.volume_mount_pairs)],
             user="0",
             privileged=False,
             environment={},
@@ -1539,7 +1593,14 @@ class DockerBackendControl:
         target = PurePosixPath(cwd)
         if not target.is_absolute():
             target = root / target
-        if ".." in target.parts or not target.is_relative_to(root) or "\0" in str(target):
+        allowed_roots = [root]
+        if self.preserved_alias_path:
+            allowed_roots.append(PurePosixPath(self.preserved_alias_path))
+        if (
+            ".." in target.parts
+            or not any(target.is_relative_to(r) for r in allowed_roots)
+            or "\0" in str(target)
+        ):
             raise BackendControlError("workspace stdio cwd must stay inside its owned workspace")
         options = {
             "container": session.state.container_id,

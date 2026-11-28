@@ -54,6 +54,50 @@ def _reject_constant(value):
     raise ValueError(f"{value} is not valid JSON")
 
 
+_BROWSER_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+_TERMINAL_JS = (
+    "(() => {\n"
+    "  const meta = document.querySelector('meta[name=\"terminal-token\"]');\n"
+    "  const token = meta ? meta.content : '';\n"
+    "  window.KODER_TERMINAL_TOKEN = token;\n"
+    "  const out = document.getElementById('output');\n"
+    "  const form = document.getElementById('cmd-form');\n"
+    "  const input = document.getElementById('cmd-input');\n"
+    "  if (!out || !form || !input || !token) return;\n"
+    "  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';\n"
+    "  const append = (text) => { out.textContent += text; out.scrollTop = out.scrollHeight; };\n"
+    "  form.addEventListener('submit', (ev) => {\n"
+    "    ev.preventDefault();\n"
+    "    const cmd = input.value.trim();\n"
+    "    if (!cmd) return;\n"
+    "    input.value = '';\n"
+    "    append('$ ' + cmd + '\\n');\n"
+    "    const ws = new WebSocket(wsProto + '//' + location.host + '/exec/ws',\n"
+    "      ['sandbox-terminal', 'sandbox-token.' + token]);\n"
+    "    ws.onopen = () => ws.send(JSON.stringify({type: 'start', command: ['/bin/sh', '-c', cmd]}));\n"
+    "    ws.onmessage = (e) => {\n"
+    "      try {\n"
+    "        const msg = JSON.parse(e.data);\n"
+    "        if (msg.type === 'stdout' || msg.type === 'stderr') append(atob(msg.data || ''));\n"
+    "        else if (msg.type === 'exit') append('[exit ' + msg.exitCode + ']\\n');\n"
+    "        else if (msg.type === 'error') append('[error ' + msg.error + ']\\n');\n"
+    "      } catch (_) {}\n"
+    "    };\n"
+    "  });\n"
+    "})();\n"
+)
+
+
 class ExternalSandboxServer:
     def __init__(
         self,
@@ -62,7 +106,13 @@ class ExternalSandboxServer:
         token: str | None,
         export_token: str | None = None,
         max_commands: int = MAX_COMMANDS,
+        enable_browser: bool = False,
+        enable_proxy_api: bool = False,
+        initial_proxy_policy: dict | None = None,
+        host_env: dict[str, str] | None = None,
     ):
+        import secrets
+
         if (
             token is not None
             and export_token is not None
@@ -75,6 +125,14 @@ class ExternalSandboxServer:
             export_token,
             max_commands,
         )
+        self.enable_browser = bool(enable_browser)
+        self.terminal_token = secrets.token_urlsafe(32) if self.enable_browser else None
+        self.enable_proxy_api = bool(enable_proxy_api)
+        self.proxy_token = secrets.token_urlsafe(32) if self.enable_proxy_api else None
+        self._host_env = host_env
+        self._proxy_policy: dict = initial_proxy_policy or {"allow": []}
+        self._proxy_credentials: list[dict] = []
+        self._proxy_guest_env: dict[str, str] = dict(self._proxy_policy.get("guestEnv") or {})
         self.active = 0
         self._cleanups: set[asyncio.Task] = set()
 
@@ -119,6 +177,13 @@ class ExternalSandboxServer:
 
     def app(self) -> web.Application:
         app = web.Application(middlewares=[self._access], client_max_size=MAX_BODY + 1)
+        if self.enable_browser:
+            app.router.add_get("/", self.browser_page)
+            app.router.add_get("/terminal.js", self.terminal_js)
+        if self.enable_proxy_api:
+            app.router.add_get("/proxy", self.proxy_page)
+            app.router.add_get("/proxy/api", self.proxy_api_get)
+            app.router.add_put("/proxy/api", self.proxy_api_put)
         app.router.add_get("/health", self.health)
         app.router.add_get("/mounts", self.mounts)
         app.router.add_post("/exec", self.exec_http)
@@ -138,31 +203,157 @@ class ExternalSandboxServer:
             or ((port := _HOST.match(hosts[0]).group(3)) is not None and int(port) > 65535)
         ):
             return reply({"error": "a single loopback Host is required"}, 403)
-        if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
-            return reply({"error": "browser access is not enabled on this server"}, 403)
-        if request.path == "/koder/export":
-            if self.export_token is None:
-                return reply(
-                    {"error": "export requires a separate export token on this server"}, 403
-                )
-            supplied_header = request.headers.get("X-Koder-Export-Token", "").encode()
-            supplied_bearer = request.headers.get("Authorization", "").encode()
-            expected_raw = self.export_token.encode()
-            expected_bearer = f"Bearer {self.export_token}".encode()
-            if not (
-                hmac.compare_digest(supplied_header, expected_raw)
-                or hmac.compare_digest(supplied_bearer, expected_bearer)
+        expected_origin = f"http://{hosts[0]}"
+        origin = request.headers.get("Origin")
+        fetch_site = request.headers.get("Sec-Fetch-Site")
+        path = request.path
+
+        # Browser page & JS routes (only when --enable-browser)
+        if self.enable_browser and path in {"/", "/terminal.js"}:
+            if origin is not None and origin != expected_origin:
+                return reply({"error": "cross-origin access is forbidden"}, 403)
+            if fetch_site is not None and fetch_site not in {"same-origin", "none"}:
+                return reply({"error": "cross-site access is forbidden"}, 403)
+        # Proxy UI & API routes (only when --enable-proxy-api)
+        elif self.enable_proxy_api and path == "/proxy":
+            if origin is not None and origin != expected_origin:
+                return reply({"error": "cross-origin access is forbidden"}, 403)
+            if fetch_site is not None and fetch_site not in {"same-origin", "none"}:
+                return reply({"error": "cross-site access is forbidden"}, 403)
+        elif self.enable_proxy_api and path == "/proxy/api":
+            if origin is not None and origin != expected_origin:
+                return reply({"error": "cross-origin proxy API access is forbidden"}, 403)
+            supplied_proxy = request.headers.get("X-Proxy-Token", "").encode()
+            if not self.proxy_token or not hmac.compare_digest(
+                supplied_proxy, self.proxy_token.encode()
             ):
-                return reply({"error": "a valid export token is required"}, 403)
-        elif self.token is not None:
-            supplied = request.headers.get("Authorization", "").encode()
-            if not hmac.compare_digest(supplied, f"Bearer {self.token}".encode()):
-                return reply({"error": "a valid bearer token is required"}, 403)
+                return reply({"error": "a valid X-Proxy-Token is required"}, 403)
+        # Browser mode on WS /exec/ws
+        elif path == "/exec/ws" and (origin is not None or fetch_site is not None):
+            if not self.enable_browser or not self.terminal_token:
+                return reply({"error": "browser access is not enabled on this server"}, 403)
+            if origin != expected_origin:
+                return reply({"error": "same-origin Origin header is required"}, 403)
+            if fetch_site is not None and fetch_site != "same-origin":
+                return reply({"error": "same-origin Sec-Fetch-Site is required"}, 403)
+            raw_protos = [
+                p.strip()
+                for header in request.headers.getall("Sec-WebSocket-Protocol", [])
+                for p in header.split(",")
+                if p.strip()
+            ]
+            expected_tok_proto = f"sandbox-token.{self.terminal_token}"
+            if (
+                len(raw_protos) != 2
+                or "sandbox-terminal" not in raw_protos
+                or not any(
+                    hmac.compare_digest(p.encode(), expected_tok_proto.encode()) for p in raw_protos
+                )
+            ):
+                return reply({"error": "valid browser WebSocket subprotocols are required"}, 403)
+        else:
+            if origin is not None or fetch_site is not None:
+                return reply({"error": "browser access is not enabled on this server"}, 403)
+            if path == "/koder/export":
+                if self.export_token is None:
+                    return reply(
+                        {"error": "export requires a separate export token on this server"}, 403
+                    )
+                supplied_header = request.headers.get("X-Koder-Export-Token", "").encode()
+                supplied_bearer = request.headers.get("Authorization", "").encode()
+                expected_raw = self.export_token.encode()
+                expected_bearer = f"Bearer {self.export_token}".encode()
+                if not (
+                    hmac.compare_digest(supplied_header, expected_raw)
+                    or hmac.compare_digest(supplied_bearer, expected_bearer)
+                ):
+                    return reply({"error": "a valid export token is required"}, 403)
+            elif self.token is not None:
+                supplied = request.headers.get("Authorization", "").encode()
+                if not hmac.compare_digest(supplied, f"Bearer {self.token}".encode()):
+                    return reply({"error": "a valid bearer token is required"}, 403)
         try:
             return await handler(request)
         except web.HTTPException as error:
             headers = {"Allow": error.headers["Allow"]} if "Allow" in error.headers else {}
             return reply({"error": error.reason or "request failed"}, error.status, headers)
+
+    # --- optional browser & proxy profiles -----------------------------------
+
+    async def browser_page(self, request):
+        html = (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            f"<meta name='terminal-token' content='{self.terminal_token}'>"
+            "<title>Koder Sandbox Terminal</title></head>"
+            "<body><pre id='output'></pre>"
+            "<form id='cmd-form'><input id='cmd-input' type='text' autocomplete='off'>"
+            "<button type='submit'>Run</button></form>"
+            "<script src='/terminal.js'></script></body></html>"
+        )
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            headers=_BROWSER_SECURITY_HEADERS,
+        )
+
+    async def terminal_js(self, request):
+        return web.Response(
+            text=_TERMINAL_JS,
+            content_type="application/javascript",
+            headers=_BROWSER_SECURITY_HEADERS,
+        )
+
+    async def proxy_page(self, request):
+        html = (
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            f"<meta name='proxy-token' content='{self.proxy_token}'>"
+            "<title>Koder Sandbox Proxy</title></head><body></body></html>"
+        )
+        return web.Response(
+            text=html,
+            content_type="text/html",
+            headers=_BROWSER_SECURITY_HEADERS,
+        )
+
+    async def proxy_api_get(self, request):
+        from .proxy_profile import serialize_egress_events
+
+        runtime = getattr(self.host, "runtime", None)
+        control = getattr(runtime, "control", None) if runtime is not None else None
+        ring = getattr(control, "egress_events", None) if control is not None else None
+        return reply(
+            {
+                "enabled": True,
+                "policy": self._proxy_policy,
+                "events": serialize_egress_events(ring, limit=500),
+            }
+        )
+
+    async def proxy_api_put(self, request):
+        from .proxy_profile import apply_proxy_policy_to_workspace, validate_proxy_policy
+
+        media = request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        encoding = request.headers.get("Content-Encoding", "identity").strip().lower()
+        if media != "application/json" or encoding != "identity":
+            return reply({"error": "the body must be uncompressed application/json"}, 415)
+        body = bytearray()
+        while len(body) <= MAX_BODY and (chunk := await request.content.read(65536)):
+            body += chunk
+        if len(body) > MAX_BODY:
+            return reply({"error": "the body is too large"}, 413)
+        try:
+            raw = json.loads(bytes(body).decode("utf-8"), parse_constant=_reject_constant)
+            normalized, resolved_creds = validate_proxy_policy(
+                raw,
+                host_env=self._host_env,
+                previous_guest_env=self._proxy_guest_env,
+            )
+            await apply_proxy_policy_to_workspace(self.host, normalized, resolved_creds)
+        except (ValueError, PermissionError) as error:
+            return reply({"error": str(error)}, 400)
+        self._proxy_policy = normalized
+        self._proxy_credentials = resolved_creds
+        return reply({"enabled": True, "policy": self._proxy_policy})
 
     # --- discovery -----------------------------------------------------------
 
@@ -301,7 +492,8 @@ class ExternalSandboxServer:
     # --- streaming execution ---------------------------------------------------
 
     async def exec_ws(self, request):
-        ws = web.WebSocketResponse(max_msg_size=1 << 20)
+        protocols = ("sandbox-terminal",) if "Origin" in request.headers else ()
+        ws = web.WebSocketResponse(max_msg_size=1 << 20, protocols=protocols)
         await ws.prepare(request)
         command = forward = None
 
@@ -428,17 +620,30 @@ class ExternalSandboxServer:
     # --- codex -----------------------------------------------------------------
 
     async def codex(self, request):
-        ws = web.WebSocketResponse(max_msg_size=96 * 1024 * 1024)
+        ws = web.WebSocketResponse(max_msg_size=12 * 1024 * 1024)
         await ws.prepare(request)
         await CodexSession(self, ws).run()
         return ws
 
 
 async def serve(
-    host, *, listen_host: str, port: int, token: str | None, export_token: str | None = None
+    host,
+    *,
+    listen_host: str,
+    port: int,
+    token: str | None,
+    export_token: str | None = None,
+    enable_browser: bool = False,
+    enable_proxy_api: bool = False,
 ):
     """Run until cancelled; handler cancellation follows client disconnects."""
-    server = ExternalSandboxServer(host, token=token, export_token=export_token)
+    server = ExternalSandboxServer(
+        host,
+        token=token,
+        export_token=export_token,
+        enable_browser=enable_browser,
+        enable_proxy_api=enable_proxy_api,
+    )
     runner = web.AppRunner(server.app(), handler_cancellation=True, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, listen_host, port)

@@ -185,6 +185,8 @@ def _digest_tree(root: Path) -> dict[str, str]:
 
 def verify_prepared_image(root: Path | str) -> dict:
     """Refuse a prepared image whose files, owner or permissions changed."""
+    import sys
+
     root = Path(root)
     manifest_path = root / MANIFEST
     try:
@@ -195,7 +197,7 @@ def verify_prepared_image(root: Path | str) -> dict:
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode):
             raise ImagePreparationError("prepared images must not contain symbolic links")
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        if sys.platform != "win32" and (info.st_uid != os.getuid() or info.st_mode & 0o022):
             raise ImagePreparationError(
                 "prepared image files must be owned by you and not group or world writable"
             )
@@ -355,10 +357,49 @@ async def prepare_quicksand_image(output: Path, *, image: str = "alpine", packag
     raise ImagePreparationError("Quicksand images can be prepared from alpine or ubuntu")
 
 
+_DEBIAN_PACKAGE_RE = r"^[a-z0-9][a-z0-9+.-]+$"
+UBUNTU_APT_HOSTS = ("archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com")
+UBUNTU_APT_MAX_BYTES = 512 * 1024 * 1024
+
+
+def validate_ubuntu_packages(packages) -> list[str]:
+    """Validate Debian/Ubuntu package names against strict dpkg naming rules."""
+    import re
+
+    validated = []
+    for name in packages:
+        if not isinstance(name, str) or not re.fullmatch(_DEBIAN_PACKAGE_RE, name):
+            raise ImagePreparationError(f"invalid Ubuntu package name: {name!r}")
+        validated.append(name)
+    return validated
+
+
+def ubuntu_apt_network_policy() -> dict:
+    """One-shot restricted proxy policy allowing only GET/HEAD to official Ubuntu mirrors."""
+    rules = []
+    for host in UBUNTU_APT_HOSTS:
+        for scheme in ("http", "https"):
+            rules.append(
+                {
+                    "id": f"ubuntu-apt-{host}-{scheme}",
+                    "host": host,
+                    "scheme": scheme,
+                    "methods": ["GET", "HEAD"],
+                    "maxResponseBytes": UBUNTU_APT_MAX_BYTES,
+                }
+            )
+    return {
+        "mode": "restricted",
+        "allowedHosts": list(UBUNTU_APT_HOSTS),
+        "rules": rules,
+    }
+
+
 async def prepare_ubuntu_image(output: Path, *, packages=("bash", "python3", "tar")) -> dict:
-    """Add the accounts to the stock Ubuntu image; refuse packages it lacks."""
+    """Prepare an Ubuntu Quicksand image, installing extra packages via restricted relay proxy."""
     import shlex
     import tempfile
+    import uuid
 
     from .quicksand_sdk import (
         QuicksandSandboxClientOptions,
@@ -371,13 +412,11 @@ async def prepare_ubuntu_image(output: Path, *, packages=("bash", "python3", "ta
     output = Path(output).resolve()
     if output.exists():
         raise ImagePreparationError(f"{output} already exists")
-    unknown = [name for name in packages if name not in PROVIDES]
-    if unknown:
-        raise ImagePreparationError(
-            "Ubuntu preparation installs no packages: " + ", ".join(unknown)
-        )
+    packages = validate_ubuntu_packages(packages)
+    extra_packages = [name for name in packages if name not in PROVIDES]
     output.parent.mkdir(parents=True, exist_ok=True)
-    vm = new_vm(QuicksandSandboxClientOptions(image="ubuntu", cpus=2, memory_mib=1024))
+    owner = f"prepare-ubuntu-{uuid.uuid4().hex[:8]}"
+    vm = new_vm(QuicksandSandboxClientOptions(image="ubuntu", cpus=2, memory_mib=1024, owner=owner))
 
     async def run(argv, *, stdin=None, timeout=300):
         result = await vm.execute(wrap_command(argv), timeout=timeout)
@@ -393,7 +432,13 @@ async def prepare_ubuntu_image(output: Path, *, packages=("bash", "python3", "ta
     try:
         release = (await run(["sh", "-c", ". /etc/os-release && echo $VERSION_ID"])).strip()
         arch = (await run(["uname", "-m"])).strip()
-        users = await _accounts_and_checks(run, packages)
+        if extra_packages:
+            await _install_ubuntu_packages_via_relay(vm, run, extra_packages, output.parent)
+        installed_raw = await run(
+            ["dpkg-query", "-W", "-f=${Package}=${Version}\n", *packages], timeout=60
+        )
+        installed_packages = [line.strip() for line in installed_raw.splitlines() if line.strip()]
+        users = await _accounts_and_checks(run, [p for p in packages if p in PROVIDES])
         staging = Path(tempfile.mkdtemp(prefix="kq-prepare-", dir=output.parent))
         await vm.save("image", workspace=str(staging))
     finally:
@@ -406,10 +451,113 @@ async def prepare_ubuntu_image(output: Path, *, packages=("bash", "python3", "ta
             "base": "ubuntu",
             "ubuntuRelease": release,
             "arch": arch,
+            "packages": installed_packages,
             "requested": list(packages),
             "users": users,
         },
     )
+
+
+async def _install_ubuntu_packages_via_relay(vm, run, extra_packages: list[str], work_parent: Path):
+    """Install Ubuntu packages inside a NetworkMode.NONE VM via a restricted one-shot relay."""
+    import base64
+    import shlex
+    import tempfile
+    from urllib.parse import urlsplit
+
+    from .audit import EventLog
+    from .config import parse_sandbox_config
+    from .control import ExecutionPlan, WorkspaceControl, WorkspaceIdentity
+    from .egress import EgressGate
+    from .proxy import ProxyServer
+    from .proxy_relay import ControlPipeProxyRelay
+    from .quicksand_control import VirtioSerialChannel
+
+    class _NoopVault:
+        def add_revocation_listener(self, _cb):
+            return lambda: None
+
+    async def _noop(*_a, **_k):
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="kq-apt-", dir=work_parent) as tmp:
+        cfg = parse_sandbox_config(
+            {"version": 1, "enabled": True, "network": ubuntu_apt_network_policy()}
+        )
+        plan = ExecutionPlan("quicksand", "prepare-ubuntu", cfg, "ForcedProxy")
+        audit = EventLog(Path(tmp) / "audit.sqlite")
+        control = WorkspaceControl(
+            WorkspaceIdentity("prepare", "prepare", "prepare-ubuntu", "gen-1"),
+            plan,
+            audit=audit,
+            persist=_noop,
+            terminate=_noop,
+        )
+        gate = EgressGate(_NoopVault())
+        proxy = ProxyServer(gate, transport="relay")
+        relay = None
+        try:
+            await control.begin_start()
+            await control.enter_setup()
+            await control.seal_setup(cleanup_processes=_noop, apply_run_policy=_noop)
+            endpoint = await proxy.start()
+            access = await gate.prepare_phase_access(control)
+            socket_path = getattr(vm, "koder_control_socket", None)
+            tcp_port = getattr(vm, "koder_control_port", None)
+            if not socket_path and tcp_port is None:
+                raise ImagePreparationError(
+                    "Ubuntu apt relay requires a virtio-serial control port"
+                )
+            channel = VirtioSerialChannel(vm, socket_path, tcp_port=tcp_port)
+            relay = ControlPipeProxyRelay(
+                channel,
+                proxy_port=urlsplit(endpoint).port,
+                proxy_host="127.0.0.1",
+                on_failure=control.revoke_access,
+            )
+            guest_port = await relay.start()
+            proxy_url = f"http://{access.username}:{access.password}@127.0.0.1:{guest_port}"
+            ca_path = "/tmp/koder-apt-proxy-ca.pem"
+            ca_bytes = Path(proxy.ca_certificate).read_bytes() if proxy.ca_certificate else b""
+            if ca_bytes:
+                await run(
+                    [
+                        "python3",
+                        "-I",
+                        "-c",
+                        "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode(sys.argv[2]))",
+                        ca_path,
+                        base64.b64encode(ca_bytes).decode(),
+                    ],
+                    timeout=30,
+                )
+            apt_opts = [
+                f"-o Acquire::http::Proxy={shlex.quote(proxy_url)}",
+                f"-o Acquire::https::Proxy={shlex.quote(proxy_url)}",
+            ]
+            if ca_bytes:
+                apt_opts.append(f"-o Acquire::https::CaInfo={shlex.quote(ca_path)}")
+            opts_str = " ".join(apt_opts)
+            apt_cmd = (
+                f"export HTTP_PROXY={shlex.quote(proxy_url)} "
+                f"HTTPS_PROXY={shlex.quote(proxy_url)} "
+                f"http_proxy={shlex.quote(proxy_url)} "
+                f"https_proxy={shlex.quote(proxy_url)} "
+                + (f"SSL_CERT_FILE={shlex.quote(ca_path)} " if ca_bytes else "")
+                + "DEBIAN_FRONTEND=noninteractive; "
+                f"apt-get {opts_str} update && "
+                f"apt-get {opts_str} install -y --no-install-recommends "
+                + " ".join(shlex.quote(pkg) for pkg in extra_packages)
+                + f" && rm -f -- {shlex.quote(ca_path)}"
+                + " && apt-get clean && rm -rf /var/lib/apt/lists/* && sync && (fstrim -a || true)"
+            )
+            await run(["/bin/sh", "-c", apt_cmd], timeout=600)
+        finally:
+            if relay is not None:
+                await relay.aclose()
+            await proxy.aclose()
+            await gate.aclose()
+            await audit.aclose()
 
 
 def describe_prepared(manifest: dict, output) -> str:
