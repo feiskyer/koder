@@ -88,7 +88,7 @@ try:
         nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
         os.close(dfd)
         dfd = nfd
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     ffd = os.open(parts[-1], flags, 0o644, dir_fd=dfd)
     try:
         st = os.fstat(ffd)
@@ -107,7 +107,7 @@ try:
 except OSError as exc:
     if exc.errno in (errno.ELOOP, errno.ENOTDIR):
         sys.exit(45)
-    if exc.errno == errno.EISDIR:
+    if exc.errno in (errno.EISDIR, getattr(errno, "ENXIO", -1)):
         sys.exit(46)
     sys.stderr.write(str(exc) + "\n")
     sys.exit(1)

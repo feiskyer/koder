@@ -864,7 +864,14 @@ class ProxyServer:
             and writer.get_extra_info("ssl_object").selected_alpn_protocol() == "h2"
         ):
             return await self._serve_h2_tunnel(
-                reader, writer, owner, admission, authorization, host, port
+                reader,
+                writer,
+                owner,
+                admission,
+                authorization,
+                host,
+                port,
+                connect_grants=connect_grants,
             )
         protocol = h11.Connection(h11.SERVER, max_incomplete_event_size=self.header_bytes)
         upgraded = False
@@ -1300,14 +1307,28 @@ class ProxyServer:
 
         return handle
 
-    async def _serve_h2_tunnel(self, reader, writer, owner, admission, authorization, host, port):
+    async def _serve_h2_tunnel(
+        self,
+        reader,
+        writer,
+        owner,
+        admission,
+        authorization,
+        host,
+        port,
+        *,
+        connect_grants=(),
+    ):
         from .egress import RequestIntent
         from .http2_server import serve_http2
+
+        remaining_grants = connect_grants
 
         def check():
             owner.recheck(admission)
 
         def prepare(_identifier, values):
+            nonlocal remaining_grants
             try:
                 websocket = any(name == ":protocol" for name, _ in values)
                 method, path, headers = (
@@ -1326,12 +1347,17 @@ class ProxyServer:
                     port,
                     extended_connect=websocket,
                 )
+                # One-shot CONNECT grants authorize only the first tunneled request.
+                stream_grants = remaining_grants
+                remaining_grants = ()
                 intent = RequestIntent(
                     method,
                     target,
                     tuple(headers.items()) if websocket else self._forward_headers(headers),
                     admission=admission,
                     via_proxy=True,
+                    transport=self.transport,
+                    extra_rules=stream_grants,
                 )
                 return self._reserve_h2_stream(
                     self._h2_websocket_handler(owner, intent)

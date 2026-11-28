@@ -114,7 +114,7 @@ class RelayProxyBackend(Protocol):
 
 
 RELAY_BACKENDS = frozenset(
-    {"docker", "apple-container", "quicksand", "e2b", "modal", "daytona", "blaxel"}
+    {"docker", "apple-container", "quicksand", "e2b", "modal", "daytona", "blaxel", "cloudflare"}
 )
 
 
@@ -373,6 +373,8 @@ def _prepare_backend(policy, config, prepared_plan, backend, git_sources):
         raise BackendControlError(
             "Docker has no native L7 policy; use the forced proxy or HostToolsOnly"
         )
+    if config.network.transport == "proxy_relay" and config.network.gateway_rules:
+        raise BackendControlError("Docker proxy_relay transport does not support gatewayRules")
     if config.limits.require_native_expiry:
         raise BackendControlError("Docker has no native expiry independent of the Koder process")
     steps = (
@@ -439,6 +441,10 @@ def _prepare_e2b(policy, config, prepared_plan):
         raise BackendControlError(
             "E2B version 1 requires HostToolsOnly or a forced proxy (proxyRoute or stdio relay)"
         )
+    if config.network.gateway_rules and (
+        config.network.proxy_route is None or config.network.transport == "proxy_relay"
+    ):
+        raise BackendControlError("E2B proxy_relay transport does not support gatewayRules")
     if path == "HostToolsOnly" and (
         any(step.kind == "command" and step.network == "proxy" for step in steps)
         or any(binding.kind == "sandbox_env" for binding in config.credentials)

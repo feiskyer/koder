@@ -128,23 +128,33 @@ def conformance_validation_tier(backend: str, reports_dir=None) -> str | None:
 
     raw_dir = reports_dir or os.environ.get("KODER_SANDBOX_CONFORMANCE_DIR")
     if not raw_dir:
-        return None
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg_data) if xdg_data else Path.home() / ".local" / "share"
+        raw_dir = base / "koder" / "sandbox-conformance"
     directory = Path(raw_dir)
     if not directory.is_dir():
         return None
+    current_sha = resolve_git_sha()
     for path in sorted(directory.glob("*.json"), reverse=True):
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if (
+        if not (
             isinstance(report, dict)
             and report.get("schema") == REPORT_SCHEMA
             and report.get("backend") == backend
             and report.get("conforms") is True
             and report.get("partial_run") is False
         ):
-            return "conformance-verified"
+            continue
+        report_sha = report.get("git_sha")
+        if current_sha and report_sha and report_sha != current_sha:
+            continue
+        profiles = report.get("profiles")
+        if not isinstance(profiles, list) or "core" not in profiles:
+            continue
+        return "conformance-verified"
     return None
 
 

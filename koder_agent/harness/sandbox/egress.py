@@ -13,12 +13,12 @@ import socket
 import ssl
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from weakref import WeakKeyDictionary
 
@@ -628,8 +628,19 @@ class EgressGate:
         # network.onDenied "ask": per-owner approvers and grants for one epoch/phase.
         self._denial_approvers: dict = {}
         self._session_grants: dict = {}
+        # PROTOCOL.md §7 proxy-tls ephemeral in-memory credential bindings per owner.
+        self._proxy_credentials: dict = {}
         self._credential_watch: asyncio.Task | None = None
         self._closed = False
+
+    def set_proxy_credentials(
+        self, owner: WorkspaceControl, credentials: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Install ephemeral PROTOCOL.md §7 credential bindings for ``owner``."""
+        if credentials:
+            self._proxy_credentials[owner] = tuple(dict(item) for item in credentials)
+        else:
+            self._proxy_credentials.pop(owner, None)
 
     def _vault_revoked(self, ref: SecretRef | None) -> None:
         for state in tuple(self._states.values()):
@@ -803,6 +814,11 @@ class EgressGate:
             pass
         else:
             # An IP literal cannot satisfy the observable DNS-name SNI contract.
+            return False
+        if any(
+            cred.get("host") == url.host and cred.get("port") == url.port
+            for cred in self._proxy_credentials.get(owner, ())
+        ):
             return False
         if any(
             rule.host == url.host
@@ -1531,6 +1547,17 @@ class EgressGate:
                 continue
             value, ids = self._replace_markers(state, value, url)
             used.update(ids)
+            if url.scheme == "https":
+                for cred in self._proxy_credentials.get(state.owner, ()):
+                    if (
+                        cred.get("host") == url.host
+                        and cred.get("port") == url.port
+                        and str(cred.get("header", "")).lower() == lower
+                    ):
+                        expected = f"{cred.get('prefix', '')}{cred['placeholder']}"
+                        if value == expected:
+                            value = f"{cred.get('prefix', '')}{cred['secret']}"
+                            used.add(f"proxy-api:{cred['origin']}")
             outgoing.append((name, value))
         if _MARKER_PREFIX.encode() in body:
             content_type = next(
@@ -1971,13 +1998,20 @@ class EgressGate:
                 for key in acquired_keys:
                     state.requests[key] -= 1
 
-    @staticmethod
-    def _response_redactor(state, used) -> _StreamingLiteralRedactor | None:
+    def _response_redactor(self, state, used) -> _StreamingLiteralRedactor | None:
         """Mask echoes of secrets this request actually injected (defense in depth)."""
         literals = set()
         for binding, record in state.credentials:
             if binding.id in used:
                 literals |= _credential_literals(binding, record)
+        for cred in self._proxy_credentials.get(state.owner, ()):
+            if f"proxy-api:{cred['origin']}" in used:
+                raw_secret = cred.get("secret", "")
+                if (
+                    isinstance(raw_secret, str)
+                    and len(raw_secret.encode("utf-8")) >= _REDACTION_MIN_BYTES
+                ):
+                    literals.add(raw_secret.encode("utf-8"))
         return _StreamingLiteralRedactor(literals) if literals else None
 
     @staticmethod

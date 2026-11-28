@@ -1262,7 +1262,9 @@ class ManagedSandbox:
         if self.control is not None:
             if record is None:
                 await self._run_bootstrap()
-            if isinstance(self.backend_control, SetupReplacementControl):
+            if isinstance(self.backend_control, SetupReplacementControl) and not getattr(
+                self.backend_control, "prefers_in_place_seal", False
+            ):
                 await self._replace_setup_compute()
             await self.control.seal_setup(
                 cleanup_processes=self._seal_compute,
@@ -1320,7 +1322,9 @@ class ManagedSandbox:
         return session
 
     async def _seal_compute(self):
-        if isinstance(self.backend_control, SetupReplacementControl):
+        if isinstance(self.backend_control, SetupReplacementControl) and not getattr(
+            self.backend_control, "prefers_in_place_seal", False
+        ):
             # This session entered on a pristine template after the old VM was
             # confirmed deleted. Only validated workspace bytes were restored.
             await self.backend_control.verify(self.workspace)
@@ -1379,27 +1383,48 @@ class ManagedSandbox:
             if isinstance(old_adapter, SetupReplacementControl):
                 options = await old_adapter.replacement_options(self.workspace, options)
             proxy = None
+            use_relay = False
             if plan.network_path == "ForcedProxy":
                 from urllib.parse import urlsplit
 
+                from .backend_control import RelayProxyBackend
+
                 if not isinstance(adapter, ProxyBackendControl):
                     raise BackendControlError("backend has no enforced proxy transport")
-                proxy_host = await adapter.proxy_host(client)
-                route = plan.config.network.proxy_route
-                proxy = await self.control_runtime.proxy_for(
-                    proxy_host,
-                    **({"bind_host": route.bind_address} if route is not None else {}),
-                    **(
-                        {"dual_loopback": True}
-                        if isinstance(adapter, LoopbackPairBackend)
-                        and adapter.requires_loopback_pair
-                        else {}
-                    ),
-                )
-                endpoint = urlsplit(await proxy.start())
-                adapter.configure_proxy(proxy_host, endpoint.port, public_ca=proxy.ca_certificate)
+                use_relay = isinstance(
+                    adapter, RelayProxyBackend
+                ) and await adapter.select_proxy_relay(client, options)
+                if use_relay:
+                    if getattr(self, "_relay", None) is not None:
+                        await self._relay.aclose()
+                        self._relay = None
+                    proxy = await self.control_runtime.relay_proxy()
+                    endpoint = urlsplit(await proxy.start())
+                    adapter.configure_proxy(
+                        "127.0.0.1", endpoint.port, public_ca=proxy.ca_certificate
+                    )
+                else:
+                    proxy_host = await adapter.proxy_host(client)
+                    route = plan.config.network.proxy_route
+                    proxy = await self.control_runtime.proxy_for(
+                        proxy_host,
+                        **({"bind_host": route.bind_address} if route is not None else {}),
+                        **(
+                            {"dual_loopback": True}
+                            if isinstance(adapter, LoopbackPairBackend)
+                            and adapter.requires_loopback_pair
+                            else {}
+                        ),
+                    )
+                    endpoint = urlsplit(await proxy.start())
+                    adapter.configure_proxy(
+                        proxy_host, endpoint.port, public_ca=proxy.ca_certificate
+                    )
             # The fresh adapter must label allocation before the lifetime task starts it.
             adapter.owner = identity.generation
+            old_alias = getattr(old_adapter, "preserved_alias_path", None)
+            if old_alias and hasattr(adapter, "set_preserved_alias_path"):
+                adapter.set_preserved_alias_path(old_alias)
             if isinstance(adapter, WorkspaceFilePolicyBackend):
                 adapter.bind_file_policy(
                     self.prepared, origin=self.origin, settings_origin=self.settings_origin
@@ -1432,6 +1457,12 @@ class ManagedSandbox:
             )
             self.execution_plan, self.backend_control, self.control = plan, adapter, control
             self.proxy = proxy
+            if use_relay:
+                from .proxy_relay import ProxyRelayService
+
+                self._relay = ProxyRelayService(self)
+            else:
+                self._relay = None
             self.phase_access = None
             if adopt_maintenance is not None:
                 adopt_maintenance(control)
@@ -2940,6 +2971,14 @@ class ManagedSandbox:
             self.files.checkpoint = checkpoint + self._checkpoint_offset
         elif advance:
             self.files.begin_turn()
+        record_fast = getattr(self.backend_control, "record_fast_checkpoint", None)
+        if callable(record_fast) and self.files is not None and self.files.checkpoint:
+            with suppress(Exception):
+                await record_fast(
+                    self.workspace,
+                    self.files.checkpoint,
+                    self.data_root / "fast-checkpoints",
+                )
         await self._save_record("active")
         return await self.model_run_config()
 
@@ -3179,6 +3218,12 @@ class ManagedSandbox:
         with self.operation_scope():
             await self.check_policy()
             await self.prepare()
+            fast_rewind = getattr(self.backend_control, "fast_rewind", None)
+            if callable(fast_rewind):
+                restored = await fast_rewind(self.workspace, checkpoint)
+                if restored is not None:
+                    self.files.checkpoints.consume_after(checkpoint, restored)
+                    return restored
             return await self.files.rewind(checkpoint)
 
     async def preview(self, port: int, *, scheme: str = "http") -> str:

@@ -49,6 +49,33 @@ def add_sandbox_arguments(subparsers) -> None:
         action="store_true",
         help="Accept loopback clients without a bearer token (original protocol clients)",
     )
+    serve.add_argument(
+        "--enable-browser",
+        action="store_true",
+        help="Enable the optional browser terminal profile (GET /, /terminal.js, WS /exec/ws)",
+    )
+    serve.add_argument(
+        "--enable-proxy-api",
+        action="store_true",
+        help="Enable the optional managed HTTP(S) proxy profile (GET /proxy, GET/PUT /proxy/api)",
+    )
+    serve.add_argument(
+        "--mount-ro",
+        action="append",
+        default=[],
+        help="Attach a validated read-only mount as name=host_path (repeatable)",
+    )
+    serve.add_argument(
+        "--mount-rw",
+        action="append",
+        default=[],
+        help="Attach a read-write mount as name=host_path (managed copy by default; repeatable)",
+    )
+    serve.add_argument(
+        "--unsafe-live-mount-rw",
+        action="store_true",
+        help="Allow --mount-rw to bind host directories live instead of using managed copies",
+    )
     actions.add_parser("status", help="Show which sandbox backends are available here")
     conformance = actions.add_parser(
         "conformance",
@@ -151,25 +178,50 @@ async def handle_sandbox_command(args) -> int:
         print(f"cannot deliver the bearer token: {error.strerror}", file=sys.stderr)
         return 2
     origin = Path(args.cwd or os.getcwd()).resolve()
+
+    credential_approver = None
+    if sys.stdin.isatty() and sys.stderr.isatty():
+
+        async def _tty_credential_approver(tool_name, tool_args, reason=None, **_kw):
+            summary = reason or f"{tool_name} {tool_args}"
+            print(
+                f"Approve sandbox startup permission ({summary})? [y/N]: ",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+            answer = await asyncio.to_thread(sys.stdin.readline)
+            return answer.strip().lower() in {"y", "yes"}
+
+        credential_approver = _tty_credential_approver
+
     host = await ExternalWorkspace.open(
         origin,
         backend=args.backend,
         image=args.image,
         preserve_source_path=args.preserve_source_path,
         vault_unlock_fd=args.vault_unlock_fd,
+        credential_approver=credential_approver,
+        mount_ro=getattr(args, "mount_ro", ()) or (),
+        mount_rw=getattr(args, "mount_rw", ()) or (),
+        unsafe_live_mount_rw=bool(getattr(args, "unsafe_live_mount_rw", False)),
+        enable_proxy_api=bool(getattr(args, "enable_proxy_api", False)),
     )
     runner = None
     try:
-        _server, runner, site = await serve(
+        server, runner, site = await serve(
             host,
             listen_host=listen_host,
             port=port,
             token=token,
             export_token=export_token,
+            enable_browser=bool(getattr(args, "enable_browser", False)),
+            enable_proxy_api=bool(getattr(args, "enable_proxy_api", False)),
         )
         bound = site._server.sockets[0].getsockname()[1]
         authority = f"[{listen_host}]" if ":" in listen_host else listen_host
-        print(f"External Sandbox server: http://{authority}:{bound}", flush=True)
+        base_url = f"http://{authority}:{bound}"
+        print(f"External Sandbox server: {base_url}", flush=True)
         print(f"backend: {args.backend}  workspace: {host.default_cwd} (copy of {origin})")
         if token is None:
             print("authentication: none (loopback clients without a token are accepted)")
@@ -178,6 +230,20 @@ async def handle_sandbox_command(args) -> int:
             print(f"authentication: bearer token in {where}")
         else:
             print(f"authentication: Authorization: Bearer {token}")
+        if export_token is None:
+            print("export: disabled (--allow-unauthenticated-loopback disables /koder/export)")
+        elif (
+            getattr(args, "export_token_file", None)
+            or getattr(args, "export_token_fd", None) is not None
+        ):
+            where = args.export_token_file or f"descriptor {args.export_token_fd}"
+            print(f"export: separate admin token in {where}")
+        else:
+            print(f"export: X-Koder-Export-Token: {export_token}")
+        if server.enable_browser:
+            print(f"browser profile: {base_url}/ (loopback page embeds terminal-token)")
+        if server.enable_proxy_api:
+            print(f"proxy profile: {base_url}/proxy (X-Proxy-Token: {server.proxy_token})")
         print(
             "Host files change only through an explicit export. Press Ctrl-C to stop.", flush=True
         )
