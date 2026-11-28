@@ -154,7 +154,12 @@ CAPTURE_JS = """
   // Blocks are grouped into turns; the transcript is read block by block.
   const blocks = [...document.querySelectorAll(".transcript .column > *")]
     .flatMap((node) => (node.classList.contains("turn") ? [...node.children] : [node]))
-    .filter((block) => !block.classList.contains("activity"));
+    .filter(
+      (block) =>
+        !block.classList.contains("activity") &&
+        !block.classList.contains("continue-bar") &&
+        !block.classList.contains("history-omitted"),
+    );
   const dock = [...document.querySelectorAll(".dock .request, .dock .queue, .dock .toast, .dock .inline-error, .composer .completions")]
     .map(text);
   // The title is the model's summary of the conversation, not product output.
@@ -405,7 +410,9 @@ class Assertions:
             for text, count in turn.get("expect_occurrences", {}).items()
         ]
 
-    def passes(self, capture: dict[str, Any], *, since: int) -> bool:
+    def passes(
+        self, capture: dict[str, Any], *, since: int, before_blocks: list[str] | None = None
+    ) -> bool:
         turn = self.turn
         if turn.get("expect_session_dead"):
             return capture["mode"] == "closed"
@@ -457,7 +464,12 @@ class Assertions:
         elif not holds(semantic):
             # Earlier output may be part of what the turn states, as it was on
             # the terminal's screen, but only once this submission has run.
-            settled = (any(users[since:]) or len(blocks) <= since) and capture["mode"] in {
+            changed = (
+                any(users[since:])
+                or len(blocks) < since
+                or (before_blocks is not None and blocks != before_blocks)
+            )
+            settled = changed and capture["mode"] in {
                 "idle",
                 "awaiting_input",
                 "closed",
@@ -679,7 +691,7 @@ class Scenario:
             now = time.monotonic()
             if capture["url"] != before["url"]:
                 since = 0  # The turn moved to another session's transcript.
-            if check.passes(capture, since=since):
+            if check.passes(capture, since=since, before_blocks=before["blocks"]):
                 stable_since = stable_since or now
                 if now - stable_since >= stable_for:
                     passed = True

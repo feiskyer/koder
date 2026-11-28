@@ -80,7 +80,7 @@ export function PlanTab({
   onJumpTurn?: (anchor: string) => void;
 }) {
   useLang();
-  const [traceOpen, setTraceOpen] = useState(true);
+  const [traceOpen, setTraceOpen] = useState(false);
   const todos = status.todos ?? [];
   const done = todos.filter((todo) => todo.status === "completed").length;
   const context = status.context;

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import inspect
 import ipaddress
 import os
@@ -45,8 +46,17 @@ _SAFE_ENVIRONMENT_KEYS = {
 _MANAGED_ARGUMENTS = {"--basetemp", "--rootdir", "--manual", "--confcutdir", "-c"}
 
 
+def _bundled_tiktoken_cache_dir() -> str | None:
+    """Locate LiteLLM's bundled offline tiktoken cache without importing litellm."""
+    spec = importlib.util.find_spec("litellm")
+    if spec is None or not spec.origin:
+        return None
+    candidate = Path(spec.origin).resolve().parent / "litellm_core_utils" / "tokenizers"
+    return str(candidate) if candidate.is_dir() else None
+
+
 def _runtime_environment() -> dict[str, str]:
-    return {
+    env = {
         "UV_PROJECT_ENVIRONMENT": sys.prefix,
         "UV_PYTHON": sys.executable,
         "UV_NO_SYNC": "1",
@@ -58,6 +68,12 @@ def _runtime_environment() -> dict[str, str]:
         # controls uv, not dependency-level stack-based .env discovery.
         "PYTHON_DOTENV_DISABLED": "1",
     }
+    tiktoken_cache = _bundled_tiktoken_cache_dir()
+    if tiktoken_cache is not None:
+        # LiteLLM 1.110+ loads default_encoding lazily; point tiktoken at the
+        # installed package's bundled vocabularies so offline tests never hit DNS.
+        env["TIKTOKEN_CACHE_DIR"] = tiktoken_cache
+    return env
 
 
 def _isolated_environment(workspace: Path, bootstrap: Path) -> dict[str, str]:
