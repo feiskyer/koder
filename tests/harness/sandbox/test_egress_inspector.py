@@ -124,7 +124,7 @@ async def test_real_gate_records_allowed_and_refined_denials_without_query_value
     allowed = by_path[("GET", "/ok")]
     assert allowed.decision == "allowed" and allowed.http_status == 200
     assert allowed.host == "127.0.0.1" and allowed.port == upstream.port
-    assert allowed.transport == "proxy" and allowed.duration_ms is not None
+    assert allowed.transport == "direct" and allowed.duration_ms is not None
     assert by_path[("POST", "/ok")].reason == "method_not_allowed"
     assert by_path[("GET", "/elsewhere")].reason == "path_not_allowed"
     assert "hunter2" not in json.dumps([item.to_dict() for item in owner.egress_events.snapshot()])

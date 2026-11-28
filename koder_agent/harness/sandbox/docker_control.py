@@ -402,6 +402,9 @@ _STDIO_RECLAIM = (
 _STDIO_RECLAIM_GRACE = 1.0
 
 
+_MAX_STDIO_FRAME_BYTES = 16 * 1024 * 1024
+
+
 class DockerStdioProcess:
     """Docker exec framing and HTTP-hijacked socket ownership."""
 
@@ -411,6 +414,8 @@ class DockerStdioProcess:
         self.stream = None
         self.pid_file = f"/tmp/.koder-stdio-{uuid.uuid4().hex}.pid"
         self._reclaim: asyncio.Task | None = None
+        self._frame_channel: str | None = None
+        self._frame_remaining = 0
 
     async def start(self, argv):
         if self.exec_id is not None:
@@ -486,16 +491,31 @@ class DockerStdioProcess:
         return bytes(data)
 
     async def read(self, max_bytes):
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        if self._frame_remaining > 0 and self._frame_channel is not None:
+            take = min(self._frame_remaining, max_bytes)
+            chunk = await self._read_exact(take)
+            if chunk is None:
+                raise ConnectionError("workspace stdio frame was truncated")
+            self._frame_remaining -= len(chunk)
+            return self._frame_channel, chunk
         frame = await self._read_exact(8)
         if frame is None:
             return None
         channel, reserved, length = frame[0], frame[1:4], struct.unpack("!I", frame[4:])[0]
-        if channel not in (1, 2) or reserved != b"\0\0\0" or length > max_bytes:
+        if channel not in (1, 2) or reserved != b"\0\0\0" or length > _MAX_STDIO_FRAME_BYTES:
             raise ValueError("invalid or oversized Docker stdio output frame")
-        chunk = await self._read_exact(length) if length else b""
+        self._frame_channel = "stdout" if channel == 1 else "stderr"
+        if length == 0:
+            self._frame_remaining = 0
+            return self._frame_channel, b""
+        take = min(length, max_bytes)
+        chunk = await self._read_exact(take)
         if chunk is None:
             raise ConnectionError("workspace stdio frame was truncated")
-        return ("stdout" if channel == 1 else "stderr"), chunk
+        self._frame_remaining = length - len(chunk)
+        return self._frame_channel, chunk
 
     async def write(self, value):
         def send():
@@ -1526,6 +1546,25 @@ class DockerBackendControl:
             "workdir": str(target),
             "user": getattr(user, "name", user) or "",
             "environment": dict(env or {}),
+            "privileged": False,
+            "tty": False,
+            "stdin": True,
+            "stdout": True,
+            "stderr": True,
+        }
+        return DockerStdioProcess(_GuestAPI(self.docker_client.api, self), options)
+
+    async def prepare_relay_channel(self, workspace):
+        """Launch the guest proxy relay under a dedicated numeric UID:GID distinct from workload."""
+        session = await workspace.start()
+        await self.verify_session(session)
+        workload_user = str(getattr(self.plan.config, "run_as", None) or "")
+        relay_uid = "10003:10003" if workload_user.startswith("10002") else "10002:10002"
+        options = {
+            "container": session.state.container_id,
+            "workdir": "/",
+            "user": relay_uid,
+            "environment": {},
             "privileged": False,
             "tty": False,
             "stdin": True,

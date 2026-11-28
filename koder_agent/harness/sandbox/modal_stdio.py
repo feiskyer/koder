@@ -12,19 +12,23 @@ from koder_agent.utils.async_tasks import await_owned_task
 
 from .command_environment import cleanup_environment_file, prepare_command_environment
 
+_MAX_FRAME_BYTES = 1024 * 1024
+
 
 class ModalStdioProcess:
-    def __init__(self, adapter, session, *, cwd, env):
+    def __init__(self, adapter, session, *, cwd, env, user=None, launcher_path=None):
         from .modal_control import WORKLOAD_USER
 
         self.adapter, self.session, self.cwd, self.env = adapter, session, cwd, env
         self.control = adapter.control
         self.admission = self.control.capture()
-        self.user = User(name=WORKLOAD_USER)
+        self.user = User(name=getattr(user, "name", user) or WORKLOAD_USER)
+        self.launcher_path = launcher_path or adapter.launcher_path
         self.process = self.environment_file = None
         self._started = self._dispatched = self._revoked = False
         self._eof_count = 0
         self._queue = asyncio.Queue(maxsize=2)
+        self._pending: tuple[str, bytes] | None = None
         self._pumps = []
         self._requests = set()
         self._stdin_close = None
@@ -58,7 +62,7 @@ class ModalStdioProcess:
                 self.process = await self.adapter.sandbox.exec.aio(
                     "/usr/bin/python3",
                     "-I",
-                    self.adapter.launcher_path,
+                    self.launcher_path,
                     "/bin/sh",
                     "-c",
                     command,
@@ -92,7 +96,13 @@ class ModalStdioProcess:
             await self._queue.put((channel, None))
 
     async def read(self, max_bytes):
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
         self._check()
+        if self._pending is not None:
+            channel, chunk = self._pending
+            self._pending = (channel, chunk[max_bytes:]) if len(chunk) > max_bytes else None
+            return channel, chunk[:max_bytes]
         task = asyncio.current_task()
         self._requests.add(task)
         try:
@@ -105,8 +115,11 @@ class ModalStdioProcess:
                 if chunk is None:
                     self._eof_count += 1
                     continue
-                if len(chunk) > max_bytes:
+                if len(chunk) > _MAX_FRAME_BYTES:
                     raise ValueError("Modal stdio output frame exceeds its limit")
+                if len(chunk) > max_bytes:
+                    self._pending = (channel, chunk[max_bytes:])
+                    return channel, chunk[:max_bytes]
                 return channel, chunk
             return None
         finally:

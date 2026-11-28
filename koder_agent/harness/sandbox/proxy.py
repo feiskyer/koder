@@ -281,6 +281,7 @@ class ProxyServer:
         connection_timeout: float = 300,
         close_timeout: float = 5,
         maximum_certificates: int = 128,
+        transport: str = "direct",
     ):
         try:
             address = ipaddress.ip_address(host)
@@ -342,6 +343,7 @@ class ProxyServer:
         self.request_timeout, self.handshake_timeout = request_timeout, handshake_timeout
         self.connection_timeout, self.close_timeout = connection_timeout, close_timeout
         self.maximum_certificates = maximum_certificates
+        self.transport = transport
         self._server: asyncio.Server | None = None
         self._extra_servers: list[asyncio.Server] = []
         self._ca: _RuntimeCA | None = None
@@ -617,7 +619,9 @@ class ProxyServer:
                 raise ProxyError(400, "early CONNECT protocol data is unsupported")
             owner.recheck(admission)
             authority = target
-            schemes, opaque = await self._connect_policy(owner, authority, admission)
+            schemes, opaque, connect_grants = await self._connect_policy(
+                owner, authority, admission
+            )
             writer.write(protocol.send(h11.Response(status_code=200, headers=[])))
             await writer.drain()
             return await self._serve_connect_payload(
@@ -632,6 +636,7 @@ class ProxyServer:
                 schemes,
                 opaque,
                 native_tls=True,
+                connect_grants=connect_grants,
             )
         else:
             parsed = urlsplit(target)
@@ -658,6 +663,7 @@ class ProxyServer:
             admission=admission,
             via_proxy=True,
             trailers=trailers,
+            transport=self.transport,
         )
         if websocket:
             await self._respond_websocket(
@@ -669,20 +675,41 @@ class ProxyServer:
 
     async def _connect_policy(self, owner, authority, admission):
         owner.recheck(admission)
-        schemes = self.gate.connect_schemes(owner, authority, admission)
+        has_authorize = hasattr(self.gate, "authorize_connect")
+        if has_authorize:
+            schemes, connect_grants = await self.gate.authorize_connect(
+                owner, authority, admission, transport=self.transport
+            )
+        else:
+            schemes, connect_grants = self.gate.connect_schemes(owner, authority, admission), ()
         opaque = (
             "https" in schemes
+            and not connect_grants
             and owner.plan.config.network.tls_inspection == "selective"
             and self.gate.can_tunnel(owner, authority, admission)
+        )
+        validate_kwargs = (
+            {"extra": connect_grants, "transport": self.transport} if has_authorize else {}
         )
         if schemes == ("http",):
             if not self.tls:
                 raise ProxyError(403, "plaintext origin requires a TLS proxy transport")
-            await self.gate.validate_connect(owner, authority, admission=admission, scheme="http")
+            await self.gate.validate_connect(
+                owner,
+                authority,
+                admission=admission,
+                scheme="http",
+                **validate_kwargs,
+            )
         elif len(schemes) == 1 and not opaque:
-            await self.gate.validate_connect(owner, authority, admission=admission)
+            await self.gate.validate_connect(
+                owner,
+                authority,
+                admission=admission,
+                **validate_kwargs,
+            )
         owner.recheck(admission)
-        return schemes, opaque
+        return schemes, opaque, connect_grants
 
     async def _serve_connect_payload(
         self,
@@ -698,6 +725,7 @@ class ProxyServer:
         opaque,
         *,
         native_tls=False,
+        connect_grants=(),
     ):
         from .tls_stream import open_tls_stream
 
@@ -711,8 +739,17 @@ class ProxyServer:
             scheme = "http" if first == b"G" else "https"
             reader = _PrefixedReader(reader, first)
             if scheme == "http" or not opaque:
+                validate_kwargs = (
+                    {"extra": connect_grants, "transport": self.transport}
+                    if hasattr(self.gate, "authorize_connect")
+                    else {}
+                )
                 await self.gate.validate_connect(
-                    owner, authority, admission=admission, scheme=scheme
+                    owner,
+                    authority,
+                    admission=admission,
+                    scheme=scheme,
+                    **validate_kwargs,
                 )
         if scheme == "http":
             if not self.tls:
@@ -727,6 +764,7 @@ class ProxyServer:
                 port,
                 scheme="http",
                 cancel_on_eof=native_tls,
+                connect_grants=connect_grants,
             )
         if opaque:
             return await self._relay_selective(reader, writer, owner, admission, authority, host)
@@ -736,7 +774,14 @@ class ProxyServer:
             await writer.start_tls(context, ssl_handshake_timeout=self.handshake_timeout)
             owner.recheck(admission)
             return await self._serve_inspected_tunnel(
-                reader, writer, owner, admission, authorization, host, port
+                reader,
+                writer,
+                owner,
+                admission,
+                authorization,
+                host,
+                port,
+                connect_grants=connect_grants,
             )
         async with open_tls_stream(
             reader,
@@ -755,6 +800,7 @@ class ProxyServer:
                 host,
                 port,
                 cancel_on_eof=native_tls,
+                connect_grants=connect_grants,
             )
 
     async def _relay_selective(self, reader, writer, owner, admission, authority, host):
@@ -767,12 +813,18 @@ class ProxyServer:
             except (ClientHelloError, TimeoutError):
                 writer.close()
                 await self.gate.record_tunnel_denial(
-                    owner, authority, admission, "invalid_client_hello"
+                    owner,
+                    authority,
+                    admission,
+                    "invalid_client_hello",
+                    transport=self.transport,
                 )
                 return
             if hello.server_name != host:
                 writer.close()
-                await self.gate.record_tunnel_denial(owner, authority, admission, "sni_mismatch")
+                await self.gate.record_tunnel_denial(
+                    owner, authority, admission, "sni_mismatch", transport=self.transport
+                )
                 return
             owner.recheck(admission)
             await self.gate.relay_tunnel(
@@ -784,6 +836,7 @@ class ProxyServer:
                 admission=admission,
                 max_request_bytes=self.body_bytes,
                 max_response_bytes=self.response_bytes,
+                transport=self.transport,
             )
         finally:
             if not writer.is_closing():
@@ -801,6 +854,7 @@ class ProxyServer:
         *,
         cancel_on_eof=True,
         scheme="https",
+        connect_grants=(),
     ):
         from .egress import RequestIntent
 
@@ -845,6 +899,8 @@ class ProxyServer:
                     admission=admission,
                     via_proxy=True,
                     trailers=trailers,
+                    transport=self.transport,
+                    extra_rules=connect_grants,
                 )
                 async with self.gate.websocket(
                     owner,
@@ -867,6 +923,8 @@ class ProxyServer:
                 admission=admission,
                 via_proxy=True,
                 trailers=trailers,
+                transport=self.transport,
+                extra_rules=connect_grants,
             )
             await self._respond_http1(
                 reader, writer, protocol, owner, intent, cancel_on_eof=cancel_on_eof
@@ -1062,6 +1120,7 @@ class ProxyServer:
             self._forward_headers(headers),
             admission=admission,
             via_proxy=True,
+            transport=self.transport,
         )
         return self._reserve_h2_stream(self._h2_response_handler(owner, intent))
 
@@ -1135,7 +1194,9 @@ class ProxyServer:
 
         async def connect(channel, responder):
             try:
-                schemes, opaque = await self._connect_policy(owner, authority, admission)
+                schemes, opaque, connect_grants = await self._connect_policy(
+                    owner, authority, admission
+                )
                 await responder.send_headers(
                     200,
                     (),
@@ -1152,6 +1213,7 @@ class ProxyServer:
                     port,
                     schemes,
                     opaque,
+                    connect_grants=connect_grants,
                 )
             except ProxyError as exc:
                 raise self._http2_error(exc) from None

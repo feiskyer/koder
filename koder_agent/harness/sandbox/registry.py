@@ -269,6 +269,35 @@ BACKEND_SPECS += (
         ),
     ),
 )
+
+
+def _check_quicksand_availability(client_options: dict | None = None) -> tuple[bool, str | None]:
+    from .quicksand_platform import check_quicksand
+
+    opts = client_options or {}
+    allow_sw = bool(opts.get("allow_software_emulation") or opts.get("allowSoftwareEmulation"))
+    return check_quicksand(allow_software_emulation=allow_sw)
+
+
+def _run_availability_check(check, client_options: dict | None) -> tuple[bool, str | None]:
+    import inspect
+
+    try:
+        sig = inspect.signature(check)
+        accepts_arg = any(
+            param.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_arg = False
+    return check(client_options) if accepts_arg else check()
+
+
 BACKEND_SPECS += (
     BackendSpec(
         backend_id="quicksand",
@@ -279,9 +308,7 @@ BACKEND_SPECS += (
         setup_hint="Install the quicksand extra with a native-architecture Python; the "
         "default ubuntu image comes from https://microsoft.github.io/quicksand/simple/.",
         validation_tier="required-when-available",
-        availability_check=lambda: __import__(
-            "koder_agent.harness.sandbox.quicksand_platform", fromlist=["check_quicksand"]
-        ).check_quicksand(),
+        availability_check=_check_quicksand_availability,
         capabilities=SandboxBackendCapabilities(
             supports_shell=True,
             supports_filesystem=True,
@@ -365,7 +392,11 @@ def _vercel_scope() -> dict[str, str | None]:
 
 
 def get_backend_status(
-    backend_id: str, *, selected: bool = False, client_options: dict | None = None
+    backend_id: str,
+    *,
+    selected: bool = False,
+    client_options: dict | None = None,
+    conformance_report_dir=None,
 ) -> SandboxBackendStatus:
     backend_id = normalize_backend_id(backend_id)
     spec = get_backend_spec(backend_id)
@@ -382,7 +413,7 @@ def get_backend_status(
     credential_errors = _credential_errors(spec, client_options) if imported else ()
     availability_error: str | None = None
     if imported and spec.availability_check is not None:
-        ok, availability_error = spec.availability_check()
+        ok, availability_error = _run_availability_check(spec.availability_check, client_options)
         if not ok and availability_error:
             dependency_errors = (*dependency_errors, availability_error)
 
@@ -396,6 +427,9 @@ def get_backend_status(
     else:
         reason = availability_error or "unavailable"
 
+    from .conformance.contracts import conformance_validation_tier
+
+    tier = conformance_validation_tier(backend_id, conformance_report_dir) or spec.validation_tier
     return SandboxBackendStatus(
         backend_id=backend_id,
         selected=selected,
@@ -404,7 +438,7 @@ def get_backend_status(
         dependency_errors=dependency_errors,
         credential_errors=credential_errors,
         capabilities=spec.capabilities,
-        validation_tier=spec.validation_tier,
+        validation_tier=tier,
         setup_hint=spec.setup_hint,
     )
 

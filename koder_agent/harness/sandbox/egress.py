@@ -94,6 +94,8 @@ class RequestIntent:
     via_proxy: bool = False
     guard: RequestGuard | None = field(default=None, repr=False)
     trailers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    transport: str | None = None
+    extra_rules: tuple[NetworkRule, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -226,9 +228,39 @@ class _StreamingLiteralRedactor:
                 literals.add(bytes(secret))
                 continue
             # Overlapping windows cover every byte while bounding the holdback.
-            last = len(secret) - _REDACTION_WINDOW
-            for start in (*range(0, last, _REDACTION_WINDOW // 2), last):
-                literals.add(bytes(secret[start : start + _REDACTION_WINDOW]))
+            # When the secret is valid UTF-8, snap window edges to code point
+            # boundaries so masking never leaves orphaned continuation bytes.
+            try:
+                secret.decode("utf-8")
+                is_utf8 = True
+            except UnicodeDecodeError:
+                is_utf8 = False
+            if is_utf8:
+                start = 0
+                total = len(secret)
+                while start < total:
+                    end = min(start + _REDACTION_WINDOW, total)
+                    while end > start and end < total and (secret[end] & 0xC0) == 0x80:
+                        end -= 1
+                    if end - start >= _REDACTION_MIN_BYTES:
+                        literals.add(bytes(secret[start:end]))
+                    if end >= total:
+                        break
+                    next_start = start + _REDACTION_WINDOW // 2
+                    while next_start < total and (secret[next_start] & 0xC0) == 0x80:
+                        next_start += 1
+                    if total - next_start <= _REDACTION_WINDOW:
+                        tail = max(0, total - _REDACTION_WINDOW)
+                        while tail < total and (secret[tail] & 0xC0) == 0x80:
+                            tail += 1
+                        if total - tail >= _REDACTION_MIN_BYTES:
+                            literals.add(bytes(secret[tail:total]))
+                        break
+                    start = next_start if next_start > start else end
+            else:
+                last = len(secret) - _REDACTION_WINDOW
+                for start in (*range(0, last, _REDACTION_WINDOW // 2), last):
+                    literals.add(bytes(secret[start : start + _REDACTION_WINDOW]))
         if not literals:
             raise ValueError("no redactable credential literal")
         self._literals = tuple((literal, _prefix_table(literal)) for literal in sorted(literals))
@@ -758,7 +790,7 @@ class EgressGate:
         url = _url("https://" + target)
         if url.path != "/" or url.query:
             raise EgressDeniedError("invalid_connect_target")
-        policies = self._policies(owner, captured)
+        policies = self._effective_policies(owner, captured)
         # A classification fallback must never hide a destination policy denial.
         for policy in policies:
             _match_rule(policy, url, None)
@@ -796,9 +828,24 @@ class EgressGate:
         return True
 
     async def record_tunnel_denial(
-        self, owner: WorkspaceControl, target: str, admission: Admission, reason: str
+        self,
+        owner: WorkspaceControl,
+        target: str,
+        admission: Admission,
+        reason: str,
+        *,
+        transport: str = "direct",
     ) -> None:
         """Record rejected TLS admission without storing untrusted ClientHello data."""
+        self._observe_connect(
+            owner,
+            admission,
+            target,
+            scheme="https",
+            decision="denied",
+            reason=reason,
+            transport=transport,
+        )
         try:
             await owner.audit.emit(
                 AuditEvent(
@@ -829,10 +876,12 @@ class EgressGate:
         admission: Admission,
         max_request_bytes: int,
         max_response_bytes: int,
+        transport: str = "direct",
     ) -> None:
         """Relay validated TLS with connection-level quotas and no reconnect."""
         state = None
         upstream_writer = None
+        started = time.monotonic()
         tasks = []
         acquired_keys = []
         event = None
@@ -965,6 +1014,16 @@ class EgressGate:
                 await await_owned_task(asyncio.gather(*tasks, return_exceptions=True))
                 self._check(state)
                 upstream_eof = tasks[1] in done
+                self._observe_connect(
+                    owner,
+                    admission,
+                    target,
+                    scheme="https",
+                    decision="allowed",
+                    reason=None if upstream_eof else "client_closed_early",
+                    transport=transport,
+                    started=started,
+                )
                 await owner.audit.emit(
                     replace(
                         event,
@@ -992,6 +1051,16 @@ class EgressGate:
                 else "upstream_failed"
             )
             if event is not None:
+                self._observe_connect(
+                    owner,
+                    admission,
+                    target,
+                    scheme="https",
+                    decision="error",
+                    reason=reason,
+                    transport=transport,
+                    started=started,
+                )
                 await self._end_event(
                     owner,
                     replace(event, request_bytes=counts[0], response_bytes=counts[1]),
@@ -1000,7 +1069,9 @@ class EgressGate:
                     True,
                 )
             elif isinstance(exc, (EgressDeniedError, ControlDeniedError)):
-                await self.record_tunnel_denial(owner, target, admission, reason)
+                await self.record_tunnel_denial(
+                    owner, target, admission, reason, transport=transport
+                )
             raise
         finally:
             stop()
@@ -1020,19 +1091,20 @@ class EgressGate:
                     for key in acquired_keys:
                         state.requests[key] -= 1
 
-    def connect_schemes(self, owner, target, admission):
+    def connect_schemes(self, owner, target, admission, *, extra=()):
         """Classify declared origins before reading a CONNECT payload; never guess by port."""
         owner.recheck(admission)
         if self._closed:
             raise EgressDeniedError("gate_closed")
         allowed = []
         reason = "rule_required"
+        policies = self._effective_policies(owner, admission, extra=extra)
         for scheme in ("https", "http"):
             url = _url(scheme + "://" + target)
             if url.path != "/" or url.query:
                 raise EgressDeniedError("invalid_connect_target")
             try:
-                for policy in self._policies(owner, admission):
+                for policy in policies:
                     _match_rule(policy, url, None)
             except EgressDeniedError as exc:
                 if exc.reason not in {"rule_required", "rule_mismatch"}:
@@ -1044,6 +1116,81 @@ class EgressGate:
             raise EgressDeniedError(reason)
         return tuple(allowed)
 
+    async def authorize_connect(
+        self,
+        owner: WorkspaceControl,
+        target: str,
+        admission: Admission,
+        *,
+        transport: str = "direct",
+    ) -> tuple[tuple[str, ...], tuple[NetworkRule, ...]]:
+        """Authorize outer CONNECT, invoking onDenied='ask' and recording denials."""
+        try:
+            return self.connect_schemes(owner, target, admission), ()
+        except EgressDeniedError as exc:
+            if (
+                exc.reason in ASKABLE_DENIALS
+                and owner.plan.config.network.on_denied == "ask"
+                and self._denial_approvers.get(owner) is not None
+                and admission.phase in {Phase.SETUP, Phase.RUN}
+            ):
+                url = _url("https://" + target)
+                if url.path != "/" or url.query:
+                    self._observe_connect(
+                        owner,
+                        admission,
+                        target,
+                        scheme="https",
+                        decision="denied",
+                        reason="invalid_connect_target",
+                        transport=transport,
+                    )
+                    raise EgressDeniedError("invalid_connect_target") from None
+                try:
+                    effective, _ = await self._rules_or_ask(owner, admission, url, None, None)
+                except (EgressDeniedError, ControlDeniedError) as ask_exc:
+                    reason = (
+                        ask_exc.reason
+                        if isinstance(ask_exc, EgressDeniedError)
+                        else "authority_changed"
+                    )
+                    self._observe_connect(
+                        owner,
+                        admission,
+                        target,
+                        scheme="https",
+                        decision="denied",
+                        reason=reason,
+                        transport=transport,
+                    )
+                    raise
+                # If the user chose "session", it is now in _session_grants; if "once",
+                # pass the one-shot rule forward so the inner request is not prompted twice.
+                in_session = any(rule.id == effective.id for rule in self.session_grants(owner))
+                extra = () if in_session else (effective,)
+                return self.connect_schemes(owner, target, admission, extra=extra), extra
+            self._observe_connect(
+                owner,
+                admission,
+                target,
+                scheme="https",
+                decision="denied",
+                reason=exc.reason,
+                transport=transport,
+            )
+            raise
+        except ControlDeniedError:
+            self._observe_connect(
+                owner,
+                admission,
+                target,
+                scheme="https",
+                decision="denied",
+                reason="authority_changed",
+                transport=transport,
+            )
+            raise
+
     async def validate_connect(
         self,
         owner: WorkspaceControl,
@@ -1051,27 +1198,52 @@ class EgressGate:
         admission: Admission | None = None,
         *,
         scheme: str = "https",
+        extra: tuple[NetworkRule, ...] = (),
+        transport: str = "direct",
     ) -> None:
         captured = admission or owner.capture(setup=owner.phase == Phase.SETUP)
         owner.recheck(captured)
         url = _url(scheme + "://" + target)
         if url.path != "/" or url.query:
-            raise EgressDeniedError("invalid_connect_target")
-        layers = []
-        for policy in self._policies(owner, captured):
-            selected = _match_rule(policy, url, None)
-            layers.append(
-                tuple(
-                    rule
-                    for rule in policy.rules
-                    if (rule.host, rule.scheme, rule.port) == (url.host, url.scheme, url.port)
-                )
-                or (selected,)
+            self._observe_connect(
+                owner,
+                captured,
+                target,
+                scheme=scheme,
+                decision="denied",
+                reason="invalid_connect_target",
+                transport=transport,
             )
-        timeout = min(max(rule.connect_timeout_seconds for rule in layer) for layer in layers)
-        async with asyncio.timeout(timeout):
-            await self._addresses(url, tuple(layers), self._policies(owner, captured))
-        owner.recheck(captured)
+            raise EgressDeniedError("invalid_connect_target")
+        policies = self._effective_policies(owner, captured, extra=extra)
+        try:
+            layers = []
+            for policy in policies:
+                selected = _match_rule(policy, url, None)
+                layers.append(
+                    tuple(
+                        rule
+                        for rule in policy.rules
+                        if (rule.host, rule.scheme, rule.port) == (url.host, url.scheme, url.port)
+                    )
+                    or (selected,)
+                )
+            timeout = min(max(rule.connect_timeout_seconds for rule in layer) for layer in layers)
+            async with asyncio.timeout(timeout):
+                await self._addresses(url, tuple(layers), policies)
+            owner.recheck(captured)
+        except (EgressDeniedError, ControlDeniedError) as exc:
+            reason = exc.reason if isinstance(exc, EgressDeniedError) else "authority_changed"
+            self._observe_connect(
+                owner,
+                captured,
+                target,
+                scheme=scheme,
+                decision="denied",
+                reason=reason,
+                transport=transport,
+            )
+            raise
 
     @staticmethod
     def _policy(owner: WorkspaceControl, admission: Admission) -> StageNetworkPolicy:
@@ -1104,7 +1276,9 @@ class EgressGate:
             if (epoch, phase) == (owner.epoch, owner.phase)
         )
 
-    def _request_rules(self, owner, admission, url, method, rule_id, extra=()):
+    def _effective_policies(
+        self, owner: WorkspaceControl, admission: Admission, extra: tuple[NetworkRule, ...] = ()
+    ) -> tuple[StageNetworkPolicy, ...]:
         policies = list(self._policies(owner, admission))
         granted = (
             *(
@@ -1119,11 +1293,16 @@ class EgressGate:
             own = policies[0]
             policies[0] = replace(
                 own,
+                mode="restricted" if own.mode == "disabled" else own.mode,
                 allowed_hosts=tuple(
                     dict.fromkeys((*own.allowed_hosts, *(r.host for r in granted)))
                 ),
                 rules=(*own.rules, *granted),
             )
+        return tuple(policies)
+
+    def _request_rules(self, owner, admission, url, method, rule_id, extra=()):
+        policies = self._effective_policies(owner, admission, extra=extra)
         matches = tuple(
             _match_rule(policy, url, method, rule_id if index == 0 else None)
             for index, policy in enumerate(policies)
@@ -1143,9 +1322,9 @@ class EgressGate:
         )
         return effective, matches
 
-    async def _rules_or_ask(self, owner, admission, url, method, rule_id):
+    async def _rules_or_ask(self, owner, admission, url, method, rule_id, *, extra=()):
         try:
-            return self._request_rules(owner, admission, url, method, rule_id)
+            return self._request_rules(owner, admission, url, method, rule_id, extra=extra)
         except EgressDeniedError as error:
             approver = self._denial_approvers.get(owner)
             if (
@@ -1550,7 +1729,12 @@ class EgressGate:
                 raise EgressDeniedError("websocket_tls_context_required")
             policy = self._policy(owner, admission)
             rule, rules = await self._rules_or_ask(
-                owner, admission, url, request.method, request.rule_id
+                owner,
+                admission,
+                url,
+                request.method,
+                request.rule_id,
+                extra=request.extra_rules,
             )
             if websocket is not None:
                 rule = replace(
@@ -1797,6 +1981,40 @@ class EgressGate:
         return _StreamingLiteralRedactor(literals) if literals else None
 
     @staticmethod
+    def _observe_connect(
+        owner,
+        admission,
+        target: str,
+        *,
+        scheme: str,
+        decision: str,
+        reason: str | None = None,
+        transport: str = "direct",
+        started: float | None = None,
+    ) -> None:
+        ring = getattr(owner, "egress_events", None)
+        if ring is None:
+            return
+        host = port = None
+        try:
+            parsed = _url(f"{scheme}://{target}")
+            host, port = parsed.host, parsed.port
+        except Exception:
+            host = target
+        ring.record(
+            phase=admission.phase,
+            transport=transport,
+            decision=decision,
+            method="CONNECT",
+            scheme=scheme,
+            host=host,
+            port=port,
+            path="/",
+            reason=reason,
+            started=started,
+        )
+
+    @staticmethod
     def _observe(
         owner,
         admission,
@@ -1821,7 +2039,7 @@ class EgressGate:
             reason = explain_mismatch(policy, url, request.method)
         ring.record(
             phase=admission.phase,
-            transport="proxy" if request.via_proxy else "host_tools",
+            transport=request.transport or ("direct" if request.via_proxy else "host_tools"),
             decision=decision,
             method=request.method,
             scheme=getattr(url, "scheme", None),

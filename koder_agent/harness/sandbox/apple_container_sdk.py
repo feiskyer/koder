@@ -24,9 +24,24 @@ from agents.sandbox.session.sandbox_client import BaseSandboxClient, BaseSandbox
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
 from agents.sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from agents.sandbox.types import ExecResult, User
-from pydantic import Field
+from pydantic import AliasChoices, Field
 
-from .guest_cgroup import CGROUP_SETUP, cgroup_values, joined
+from .guest_cgroup import (
+    CGROUP_JOIN_DAEMON,
+    CGROUP_JOIN_SOCKET,
+    CGROUP_SETUP,
+    WORKLOAD_CGROUP,
+    cgroup_values,
+    joined,
+)
+from .guest_file_io import (
+    EXIT_NOT_FOUND,
+    EXIT_NOT_REGULAR,
+    EXIT_SYMLINK_OR_ESCAPE,
+    anchor_root_for,
+    read_command,
+    write_command,
+)
 
 OWNER_ENV = "KODER_WORKSPACE_OWNER"
 OWNER_LABEL = "io.koder.workspace-control"
@@ -64,15 +79,30 @@ async def run_container(
 class AppleContainerSandboxClientOptions(BaseSandboxClientOptions):
     type: Literal["apple-container"] = "apple-container"
     image: str = "python:3.13-slim"
-    container_bin: str = "container"
+    container_bin: str = Field(
+        default="container",
+        validation_alias=AliasChoices("container_bin", "containerBin"),
+    )
     cpus: float = 2.0
-    memory_mib: int = 1024
-    boot_timeout_seconds: float = 60.0
+    memory_mib: int = Field(
+        default=1024,
+        validation_alias=AliasChoices("memory_mib", "memoryMib"),
+    )
+    boot_timeout_seconds: float = Field(
+        default=60.0,
+        validation_alias=AliasChoices("boot_timeout_seconds", "bootTimeoutSeconds"),
+    )
     # Host path -> guest path; validated by the control adapter before creation.
-    read_only_mounts: dict[str, str] = Field(default_factory=dict)
+    read_only_mounts: dict[str, str] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("read_only_mounts", "readOnlyMounts"),
+    )
     labels: dict[str, str] = Field(default_factory=dict)
     # Exact guest cgroup v2 quotas (cpu, memory_mib, pids) inside the VM sizing.
-    workload_quotas: dict[str, float | int] = Field(default_factory=dict)
+    workload_quotas: dict[str, float | int] = Field(
+        default_factory=dict,
+        json_schema_extra={"internal": True},
+    )
 
 
 class AppleContainerSessionState(SandboxSessionState):
@@ -164,6 +194,14 @@ class AppleContainerSandboxSession(BaseSandboxSession):
                 "Apple container guest cgroup quotas could not be applied: "
                 + stderr.decode("utf-8", "replace")[-200:]
             )
+        # Start the root-owned SO_PEERCRED join helper in koder-init (best-effort;
+        # needed when a non-root runAs user joins koder-workload under --cap-drop ALL).
+        daemon_cmd = (
+            f"nohup python3 -I -c {shlex.quote(CGROUP_JOIN_DAEMON)} "
+            f"{shlex.quote(CGROUP_JOIN_SOCKET)} {shlex.quote(WORKLOAD_CGROUP)} "
+            ">/dev/null 2>&1 &"
+        )
+        await self._run("exec", self.state.container_id, "/bin/sh", "-c", daemon_cmd, timeout=15)
 
     async def _after_start(self) -> None:
         await super()._after_start()
@@ -194,7 +232,7 @@ class AppleContainerSandboxSession(BaseSandboxSession):
                 for argument in ("--env", f"{name}={value}")
             ),
             self.state.container_id,
-            *joined(command, self.workload_quotas),
+            *joined(command, self.workload_quotas, user=user),
         ]
 
     async def _run(self, *arguments, input=None, timeout=60):
@@ -230,7 +268,22 @@ class AppleContainerSandboxSession(BaseSandboxSession):
 
     async def read(self, path: Path, *, user: str | User | None = None) -> io.IOBase:
         target = await self._validate_path_access(path)
-        result = await self._exec_as(["cat", "--", str(target)], timeout=60, user=_user_name(user))
+        root = anchor_root_for(
+            target,
+            self.state.manifest.root,
+            getattr(self.state, "extra_path_grants", ()),
+        )
+        result = await self._exec_as(
+            read_command(root, target),
+            timeout=60,
+            user=_user_name(user),
+        )
+        if result.exit_code == EXIT_NOT_FOUND:
+            from agents.sandbox.errors import WorkspaceReadNotFoundError
+
+            raise WorkspaceReadNotFoundError(path=target)
+        if result.exit_code in (EXIT_SYMLINK_OR_ESCAPE, EXIT_NOT_REGULAR):
+            raise PermissionError(f"refused non-regular or symlink path: {target}")
         if result.exit_code != 0:
             from agents.sandbox.errors import WorkspaceReadNotFoundError
 
@@ -242,13 +295,19 @@ class AppleContainerSandboxSession(BaseSandboxSession):
         payload = data.read()
         if isinstance(payload, str):
             payload = payload.encode()
-        script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
+        root = anchor_root_for(
+            target,
+            self.state.manifest.root,
+            getattr(self.state, "extra_path_grants", ()),
+        )
         result = await self._exec_as(
-            ["sh", "-c", script, "koder-write", str(target)],
+            write_command(root, target),
             timeout=60,
             user=_user_name(user),
             input=payload,
         )
+        if result.exit_code in (EXIT_SYMLINK_OR_ESCAPE, EXIT_NOT_REGULAR):
+            raise PermissionError(f"refused symlink or non-regular write target: {target}")
         if result.exit_code != 0:
             raise AppleContainerError("workspace write failed")
 

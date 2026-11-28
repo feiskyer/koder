@@ -24,14 +24,15 @@ _TERMINAL = {"completed", "failed", "killed", "stopped"}
 
 
 class BlaxelStdioProcess:
-    def __init__(self, adapter, session, *, cwd, env):
+    def __init__(self, adapter, session, *, cwd, env, user=None, launcher_path=None):
         from .blaxel_control import WORKLOAD_USER
 
         self.adapter, self.session, self.cwd, self.env = adapter, session, cwd, env
         self.control = adapter.control
         self.admission = self.control.capture()
         self.api = adapter.sandbox.process
-        self.user = User(name=WORKLOAD_USER)
+        self.user = User(name=getattr(user, "name", user) or WORKLOAD_USER)
+        self.launcher_path = launcher_path or adapter.launcher_path
         self.name = "koder-mcp-" + uuid.uuid4().hex
         self.process = self.response = self.environment_file = self._reader = None
         self._started = self._dispatched = self._revoked = self._ended = False
@@ -94,7 +95,7 @@ class BlaxelStdioProcess:
                             [
                                 "/usr/bin/python3",
                                 "-I",
-                                self.adapter.launcher_path,
+                                self.launcher_path,
                                 "/bin/sh",
                                 "-c",
                                 command,

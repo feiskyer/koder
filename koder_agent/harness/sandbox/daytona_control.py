@@ -492,6 +492,16 @@ class DaytonaBackendControl:
         self.control.recheck(admission)
         return DaytonaStdioProcess(self, session, cwd=str(path), env=dict(env or {}))
 
+    async def prepare_relay_channel(self, workspace):
+        """Launch the guest proxy relay as dedicated koder-relay outside workload cgroups."""
+        from .daytona_stdio import DaytonaStdioProcess
+
+        admission = self.control.capture()
+        session = await workspace.start()
+        await self.verify_session(session)
+        self.control.recheck(admission)
+        return DaytonaStdioProcess(self, session, cwd="/", env={}, user="koder-relay")
+
     def configure(self, client, options, manifest):
         self.check_required_capabilities()
         if any(
@@ -739,9 +749,9 @@ class DaytonaBackendControl:
 
     def command(self, argv, *, user=None, input_path=None, stdio_timeout=None):
         name = getattr(user, "name", user) or "root"
-        if name not in {"root", "0", WORKLOAD_USER}:
+        if name not in {"root", "0", WORKLOAD_USER, "koder-relay"}:
             raise BackendControlError("Daytona operation selected an unowned execution identity")
-        if stdio_timeout is not None and name != WORKLOAD_USER:
+        if stdio_timeout is not None and name not in {WORKLOAD_USER, "koder-relay"}:
             raise BackendControlError("Daytona stdio supervisor requires the workload identity")
         if name in {"root", "0"} and input_path is None:
             return list(argv)
@@ -823,7 +833,7 @@ class DaytonaBackendControl:
             + f"stdio_source=open({stdio_path!r}).read() if 'stdio_timeout' in p else None\n"
             "if p['input'] is not None:\n f=open(p['input'],'rb'); os.dup2(f.fileno(),0)\n"
             "assert ctypes.CDLL(None,use_errno=True).prctl(38,1,0,0,0)==0\n"
-            f"if p['user']=={WORKLOAD_USER!r}:\n u=pwd.getpwnam(p['user']); assert u.pw_uid!=0 and u.pw_gid!=0; os.setgroups([]); os.setgid(u.pw_gid); os.setuid(u.pw_uid); os.environ['HOME']=u.pw_dir\n"
+            f"if p['user'] in ({WORKLOAD_USER!r}, 'koder-relay'):\n u=pwd.getpwnam(p['user']); assert u.pw_uid!=0 and u.pw_gid!=0; os.setgroups([]); os.setgid(u.pw_gid); os.setuid(u.pw_uid); os.environ['HOME']=u.pw_dir\n"
             f"if stdio_source is not None:\n sys.argv=[{stdio_path!r},str(p['stdio_timeout']),*p['argv']]; exec(compile(stdio_source,{stdio_path!r},'exec'),{{'__name__':'__main__'}}); raise AssertionError('stdio supervisor returned')\n"
             "os.execvp(p['argv'][0],p['argv'])\n"
         )
@@ -831,6 +841,8 @@ class DaytonaBackendControl:
             "import os,pwd,subprocess\nfrom pathlib import Path\nassert os.geteuid()==0\n"
             f"try: pwd.getpwnam({WORKLOAD_USER!r})\n"
             f"except KeyError: subprocess.run(['useradd','--create-home','--shell','/bin/sh',{WORKLOAD_USER!r}],check=True)\n"
+            "try: pwd.getpwnam('koder-relay')\n"
+            "except KeyError: subprocess.run(['useradd','--system','--shell','/sbin/nologin','--home-dir','/nonexistent','koder-relay'],check=True)\n"
             f"p=Path({self.launcher_path!r});p.parent.mkdir(mode=0o700,exist_ok=True);p.parent.chmod(0o700);p.write_text({launcher!r});p.chmod(0o700)\n"
             f"p=Path({stdio_path!r});p.write_text({stdio_source!r});p.chmod(0o700)\n"
         )

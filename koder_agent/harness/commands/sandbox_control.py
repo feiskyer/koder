@@ -934,12 +934,17 @@ async def network_allow(sandbox, args, *, cwd, resolve_policy) -> str:
     try:
         request = parse_allow_args(args)
         plan, rule = allowance_plan(control, request)
+        await control.apply_network_allowance(plan)
+        if hasattr(sandbox, "execution_plan"):
+            sandbox.execution_plan = plan
+        if hasattr(sandbox, "_prepare_phase_access"):
+            sandbox.phase_access = None
+            await sandbox._prepare_phase_access()
         saved = (
             persist_allowance(cwd, request, rule, resolve=resolve_policy)
             if request.save_project
             else None
         )
-        await control.apply_network_allowance(plan)
     except (ValueError, PermissionError) as error:
         return f"Network allowance refused: {error}"
     methods = ",".join(rule.methods or ())
