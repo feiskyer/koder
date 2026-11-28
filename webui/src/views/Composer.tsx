@@ -621,6 +621,9 @@ export function Composer({
             {text.startsWith("!") && <span className="composer-badge mono">SHELL</span>}
           </div>
           <div className="composer-right">
+            {running && (
+              <span className="hint">{t(steering ? "composer.hintSteer" : "composer.hintRunning")}</span>
+            )}
             {status.context && (
               <ContextRing
                 context={status.context}

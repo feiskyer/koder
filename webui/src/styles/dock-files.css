@@ -148,7 +148,7 @@
   width: 100%;
   min-height: 29px;
   padding: 3px var(--space-2);
-  border-radius: 7px;
+  border-radius: var(--radius-2);
   color: var(--ink);
   font-size: var(--text-md);
   text-align: left;

@@ -101,6 +101,15 @@ def _coerce_text(value) -> str:
     if value is None:
         return ""
     if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                pass
+            else:
+                if isinstance(parsed, dict) and isinstance(parsed.get("text"), str):
+                    return parsed["text"]
         return value
     text = getattr(value, "text", None)
     if isinstance(text, str):
