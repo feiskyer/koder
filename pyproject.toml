@@ -4,7 +4,7 @@ version = "0.6.4"
 description = "An intuitive AI coding assistant and interactive CLI tool that boosts developer productivity with intelligent automation and context-aware support."
 authors = [{ name = "Pengfei Ni" }]
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 keywords = [
     "vibe coding",
     "copilot",
@@ -35,14 +35,10 @@ dependencies = [
     "prompt-toolkit>=3.0.53",
     "tenacity>=9.1.4,<9.2", # google-genai requires tenacity <9.2.
     "fastapi>=0.162.0",
-    "orjson>=3.13.0",
-    "apscheduler>=3.11.3",
-    "fastapi-sso>=0.23.0",
-    "filelock>=3.32.7,<4", # LiteLLM requires filelock <4.
+    "filelock>=4.2.1,<5",
     "pyjwt>=2.15.1",
     "python-multipart>=0.0.32",
     "cryptography>=50.0.2",
-    "pynacl>=1.6.2",
     "websockets>=16.1.1,<17", # OpenAI Agents requires websockets <17.
     "pyyaml>=6.0.3",
     "jsonschema>=4.26.0",
