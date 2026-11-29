@@ -4,8 +4,7 @@
 import { useState } from "react";
 import { http } from "../../core/http";
 import { setPrefs, usePrefs } from "../../core/prefs";
-import { setTheme, useTheme, type Theme } from "../../core/theme";
-import { defineMessages, setLang, useLang, type Lang } from "../../i18n";
+import { defineMessages, useLang } from "../../i18n";
 import { Badge, Button, Page, Row, Section, Segmented, Toggle, toast, useResource } from "../../ui/form";
 import { ConfigRows, unplacedKeys, useConfig } from "./config";
 
@@ -40,31 +39,6 @@ const m = defineMessages(
     voice: "Voice",
     voiceLead: "Dictation turns speech into a message. It uses the model's provider unless another is set here.",
     appearance: "Appearance",
-    appearanceLead: "How this client looks. These choices follow you to every browser that opens this gateway.",
-    look: "Look",
-    theme: "Theme",
-    themeSystem: "System",
-    themeLight: "Paper",
-    themeDark: "Lacquer",
-    language: "Language",
-    fontSize: "Text size",
-    small: "Small",
-    normal: "Normal",
-    large: "Large",
-    width: "Reading width",
-    narrow: "Narrow",
-    wide: "Wide",
-    density: "Spacing",
-    comfortable: "Comfortable",
-    compact: "Compact",
-    transcript: "Transcript",
-    detail: "Work shown",
-    detailHint: "Compact keeps the answer and folds the steps; verbose opens every step and its output.",
-    detailCompact: "Compact",
-    detailNormal: "Normal",
-    detailThinking: "Thinking",
-    detailVerbose: "Verbose",
-    wrap: "Wrap long code lines",
     other: "Other keys",
     otherLead: "Keys in config.yaml that have no page of their own yet.",
     otherNone: "Every key has a page.",
@@ -105,31 +79,6 @@ const m = defineMessages(
     voice: "语音",
     voiceLead: "听写把语音转成消息。默认沿用模型的供应商，也可在此单独指定。",
     appearance: "外观",
-    appearanceLead: "此客户端的样子。这些选择会跟随你到每个打开此网关的浏览器。",
-    look: "样式",
-    theme: "主题",
-    themeSystem: "跟随系统",
-    themeLight: "纸",
-    themeDark: "漆",
-    language: "语言",
-    fontSize: "文字大小",
-    small: "小",
-    normal: "标准",
-    large: "大",
-    width: "阅读宽度",
-    narrow: "窄",
-    wide: "宽",
-    density: "间距",
-    comfortable: "宽松",
-    compact: "紧凑",
-    transcript: "转录",
-    detail: "显示的工作量",
-    detailHint: "精简只留回答并折叠步骤；详尽展开每一步及其输出。",
-    detailCompact: "精简",
-    detailNormal: "常规",
-    detailThinking: "思考",
-    detailVerbose: "详尽",
-    wrap: "长代码行自动换行",
     other: "其他键",
     otherLead: "config.yaml 中尚无专门页面的键。",
     otherNone: "每个键都已有页面。",
@@ -294,95 +243,6 @@ export function Voice() {
       )}
       <Section>
         <ConfigRows paths={VOICE} />
-      </Section>
-    </Page>
-  );
-}
-
-const THEMES: Theme[] = ["system", "light", "dark"];
-
-export function Appearance() {
-  const lang = useLang();
-  const theme = useTheme();
-  const prefs = usePrefs();
-  return (
-    <Page title={m("appearance")} lead={m("appearanceLead")}>
-      <Section title={m("look")}>
-        <Row label={m("theme")}>
-          <Segmented
-            value={theme}
-            label={m("theme")}
-            options={THEMES.map((value) => ({
-              value,
-              label: m(value === "system" ? "themeSystem" : value === "light" ? "themeLight" : "themeDark"),
-            }))}
-            onChange={setTheme}
-          />
-        </Row>
-        <Row label={m("language")}>
-          <Segmented<Lang>
-            value={lang}
-            label={m("language")}
-            options={[
-              { value: "en", label: "English" },
-              { value: "zh", label: "简体中文" },
-            ]}
-            onChange={setLang}
-          />
-        </Row>
-        <Row label={m("fontSize")}>
-          <Segmented
-            value={prefs.fontSize}
-            label={m("fontSize")}
-            options={[
-              { value: "small", label: m("small") },
-              { value: "normal", label: m("normal") },
-              { value: "large", label: m("large") },
-            ]}
-            onChange={(fontSize) => setPrefs({ fontSize })}
-          />
-        </Row>
-        <Row label={m("width")}>
-          <Segmented
-            value={prefs.width}
-            label={m("width")}
-            options={[
-              { value: "narrow", label: m("narrow") },
-              { value: "normal", label: m("normal") },
-              { value: "wide", label: m("wide") },
-            ]}
-            onChange={(width) => setPrefs({ width })}
-          />
-        </Row>
-        <Row label={m("density")}>
-          <Segmented
-            value={prefs.density}
-            label={m("density")}
-            options={[
-              { value: "comfortable", label: m("comfortable") },
-              { value: "compact", label: m("compact") },
-            ]}
-            onChange={(density) => setPrefs({ density })}
-          />
-        </Row>
-      </Section>
-      <Section title={m("transcript")}>
-        <Row label={m("detail")} hint={m("detailHint")} stack>
-          <Segmented
-            value={prefs.detail}
-            label={m("detail")}
-            options={[
-              { value: "compact", label: m("detailCompact") },
-              { value: "normal", label: m("detailNormal") },
-              { value: "thinking", label: m("detailThinking") },
-              { value: "verbose", label: m("detailVerbose") },
-            ]}
-            onChange={(detail) => setPrefs({ detail })}
-          />
-        </Row>
-        <Row label={m("wrap")}>
-          <Toggle checked={prefs.wrapCode} label={m("wrap")} onChange={(wrapCode) => setPrefs({ wrapCode })} />
-        </Row>
       </Section>
     </Page>
   );
