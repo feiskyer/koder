@@ -32,6 +32,29 @@ class _SessionBinding:
 
 
 _SESSION: ContextVar[_SessionBinding | None] = ContextVar("koder_agent_session", default=None)
+_CLI_AGENTS_JSON: ContextVar[object] = ContextVar("koder_cli_agents_json", default=None)
+
+
+def set_cli_agents_json(cli_agents_json: object) -> Token:
+    """Bind ``--agents`` JSON definitions for the active session scope."""
+    return _CLI_AGENTS_JSON.set(cli_agents_json)
+
+
+def reset_cli_agents_json(token: Token) -> None:
+    _CLI_AGENTS_JSON.reset(token)
+
+
+def get_cli_agents_json() -> object:
+    return _CLI_AGENTS_JSON.get()
+
+
+@contextmanager
+def cli_agents_scope(cli_agents_json: object) -> Iterator[None]:
+    token = set_cli_agents_json(cli_agents_json)
+    try:
+        yield
+    finally:
+        reset_cli_agents_json(token)
 
 
 def set_agent_session(session: AgentSessionReader | None) -> Token:

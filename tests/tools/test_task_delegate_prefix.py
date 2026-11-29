@@ -123,7 +123,7 @@ def test_default_sibling_delegates_share_instructions_and_tools(monkeypatch, tmp
     assert first["instructions"] == second["instructions"] == TASK_DELEGATE_CHILD_INSTRUCTIONS
     assert first["tools"] == second["tools"]
     assert first["tool_names"] == [
-        tool.name for tool in get_all_tools() if tool.name != "task_delegate"
+        tool.name for tool in get_all_tools() if tool.name not in {"agent_tool", "task_delegate"}
     ]
     for task, request in zip(tasks, (first, second), strict=True):
         assert task.description not in request["instructions"]
