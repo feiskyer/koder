@@ -288,6 +288,25 @@ def test_unsupported_python_contract_fails_explicitly(verifier, project, tmp_pat
     assert_failure(invoke(verifier, capsys, source, wheel), "requires-python")
 
 
+def test_patch_level_requires_python_is_supported(verifier, project, tmp_path, capsys):
+    source, files = project
+    path = source / "pyproject.toml"
+    path.write_text(path.read_text().replace(">=3.10", ">=3.11.5"))
+    wheel = make_wheel(
+        tmp_path,
+        files,
+        changes={
+            f"{DIST}/METADATA": (
+                b"Metadata-Version: 2.4\nName: demo\nVersion: 2.3.4\nRequires-Python: >=3.11.5\n\n"
+            )
+        },
+    )
+    status, report = invoke(verifier, capsys, source, wheel)
+    assert status == 0, report
+    assert report["requires_python"] == ">=3.11.5"
+    assert report["syntax_floor"] == "3.11"
+
+
 @pytest.mark.parametrize(
     "target",
     ["data/model_prices_and_context_window.json", "harness/skills/bundled_skills/verify.md"],
