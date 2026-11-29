@@ -16,29 +16,27 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, type ImageUpload } from "../core/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { type ImageUpload } from "../core/api";
 import { baseName, shortPath } from "../core/format";
 import { errorText, http } from "../core/http";
 import { setPrefs, usePrefs } from "../core/prefs";
 import { navigate } from "../core/router";
 import { useStore } from "../core/store";
-import type { Completion } from "../core/types";
 import { defineMessages, t, useLang } from "../i18n";
 import { Menu } from "../ui/Menu";
 import { Seal } from "../ui/Seal";
+import { CompletionMenu } from "./composer/CompletionMenu";
 import {
-  applyCompletion,
   fileSize,
-  insertTrigger,
   MAX_FILE_BYTES,
   readFile,
   readImage,
-  wantsCompletion,
   type Attachment,
   type FileAttachment,
 } from "./composer/shared";
 import { TemplateManager } from "./composer/TemplateManager";
+import { useCompletion } from "./composer/useCompletion";
 import {
   KNOWN_MODES,
   ModeIcon,
@@ -213,9 +211,6 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
   const [images, setImages] = useState<Attachment[]>([]);
   const [files, setFiles] = useState<FileAttachment[]>([]);
   const [dragging, setDragging] = useState(false);
-  const [items, setItems] = useState<Completion[]>([]);
-  const [active, setActive] = useState(0);
-  const [chosen, setChosen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -238,9 +233,16 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
   const [useWorktree, setUseWorktree] = useState(false);
   const [branchName, setBranchName] = useState("");
 
+  const composerRef = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const ticket = useRef(0);
+
+  const completion = useCompletion({
+    area,
+    text,
+    setText,
+    cwd: project || undefined,
+  });
 
   useEffect(() => {
     let mounted = true;
@@ -280,54 +282,6 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
     element.style.height = `${Math.min(element.scrollHeight, 260)}px`;
   }, [text]);
 
-  const complete = useCallback(
-    (value: string, cursor: number) => {
-      const prefix = value.slice(0, cursor);
-      const mine = ++ticket.current;
-      if (!wantsCompletion(prefix)) {
-        setItems([]);
-        return;
-      }
-      void api
-        .completeGlobal(prefix, project || undefined)
-        .then((found) => {
-          if (mine !== ticket.current) return;
-          setItems(found.slice(0, 15));
-          setActive(0);
-          setChosen(false);
-        })
-        .catch(() => {
-          if (mine === ticket.current) setItems([]);
-        });
-    },
-    [project],
-  );
-
-  const triggerSymbol = (symbol: "@" | "/") => {
-    const element = area.current;
-    const cursor = element ? element.selectionStart : text.length;
-    const { next, cursor: at } = insertTrigger(text, cursor, symbol);
-    setText(next);
-    complete(next, at);
-    requestAnimationFrame(() => {
-      element?.focus();
-      element?.setSelectionRange(at, at);
-    });
-  };
-
-  const accept = (item: Completion) => {
-    const element = area.current!;
-    const cursor = element.selectionStart;
-    const { next, cursor: at, drillDown } = applyCompletion(text, cursor, item);
-    setText(next);
-    if (!drillDown) setItems([]);
-    requestAnimationFrame(() => {
-      element.setSelectionRange(at, at);
-      element.focus();
-      if (drillDown) complete(next, at);
-    });
-  };
-
   const addFiles = async (dropped: Iterable<File>) => {
     const all = [...dropped];
     const pictures = all.filter((file) => file.type.startsWith("image/"));
@@ -347,7 +301,7 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
     }
     setBusy(true);
     setError("");
-    setItems([]);
+    completion.close();
     try {
       let sessionCwd: string | undefined;
       if (useWorktree && project) {
@@ -379,26 +333,10 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
 
   const onKey = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
-    if (items.length) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        const step = event.key === "ArrowDown" ? 1 : -1;
-        setActive(chosen ? (active + step + items.length) % items.length : step > 0 ? 0 : items.length - 1);
-        setChosen(true);
-        return;
-      }
-      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
-        event.preventDefault();
-        accept(items[active]);
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setItems([]);
-        return;
-      }
-    }
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (completion.handleKeyDown(event)) return;
+    const modified = event.metaKey || event.ctrlKey;
+    const sends = prefs.sendKey === "mod-enter" ? modified : !event.shiftKey && !modified;
+    if (event.key === "Enter" && sends) {
       event.preventDefault();
       void start();
     }
@@ -419,19 +357,19 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
         <Seal size={40} />
         <h1>{t("empty.title")}</h1>
         <p>{t("empty.body")}</p>
-        <div className="composer welcome-composer-wrap">
-          {items.length > 0 && (
-            <ul className="completions" role="listbox">
-              {items.map((item, index) => (
-                <li key={`${item.text}:${index}`} role="option" aria-selected={index === active}>
-                  <button type="button" onMouseDown={(event) => (event.preventDefault(), accept(item))}>
-                    <span className="mono">{item.display}</span>
-                    <span className="completion-meta">{item.meta}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+        <div className="composer welcome-composer-wrap" ref={composerRef}>
+          <CompletionMenu
+            anchor={composerRef}
+            items={completion.items}
+            active={completion.active}
+            highlighted={completion.highlighted}
+            head={completion.head}
+            onHover={(index) => {
+              completion.setActive(index);
+              completion.setChosen(true);
+            }}
+            onSelect={completion.accept}
+          />
           <input
             ref={picker}
             type="file"
@@ -581,20 +519,37 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
                 ))}
               </ul>
             )}
-            <textarea
-              ref={area}
-              autoFocus
-              rows={3}
-              value={text}
-              placeholder={t("composer.placeholder")}
-              aria-label={t("composer.placeholder")}
-              onChange={(event) => {
-                setText(event.target.value);
-                complete(event.target.value, event.target.selectionStart);
-              }}
-              onKeyDown={onKey}
-              onPaste={(event) => void addFiles(event.clipboardData.files)}
-            />
+            <div className="composer-field">
+              {completion.ghostSuffix && (
+                <div className="composer-ghost" aria-hidden>
+                  <span className="composer-ghost-lead">{text}</span>
+                  <span className="composer-ghost-tail">{completion.ghostSuffix}</span>
+                </div>
+              )}
+              <textarea
+                ref={area}
+                autoFocus
+                rows={3}
+                value={text}
+                placeholder={t("composer.placeholder")}
+                aria-label={t("composer.placeholder")}
+                onBlur={() => completion.close()}
+                onChange={(event) => {
+                  setText(event.target.value);
+                  completion.query(event.target.value, event.target.selectionStart);
+                }}
+                onClick={(event) =>
+                  completion.syncCursor(event.currentTarget.value, event.currentTarget.selectionStart)
+                }
+                onKeyUp={(event) => {
+                  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+                    completion.syncCursor(event.currentTarget.value, event.currentTarget.selectionStart);
+                  }
+                }}
+                onKeyDown={onKey}
+                onPaste={(event) => void addFiles(event.clipboardData.files)}
+              />
+            </div>
             <div className="composer-row">
               <div className="composer-left">
                 <Menu
@@ -613,13 +568,13 @@ export function Welcome({ project, home, onNav, onPickProject, onProject, onStar
                           label: m("mention"),
                           icon: <AtSign size={14} strokeWidth={1.75} aria-hidden />,
                           hint: "@",
-                          onSelect: () => triggerSymbol("@"),
+                          onSelect: () => completion.triggerSymbol("@"),
                         },
                         {
                           label: m("slashCmd"),
                           icon: <Terminal size={14} strokeWidth={1.75} aria-hidden />,
                           hint: "/",
-                          onSelect: () => triggerSymbol("/"),
+                          onSelect: () => completion.triggerSymbol("/"),
                         },
                       ],
                     },

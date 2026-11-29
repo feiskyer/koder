@@ -1022,15 +1022,18 @@ async def _switch_claimed_session(
                 if at_completer is not None:
                     from koder_agent.core.file_index import ProjectFileIndex
 
-                    at_completer._file_index = ProjectFileIndex(
-                        cwd=prepared.target.cwd or previous_cwd
-                    )
-                    at_completer.update_agents(
-                        [
-                            (definition.agent_type, (definition.when_to_use or "")[:60])
-                            for definition in prepared.target.agent_definitions.active_agents
-                        ]
-                    )
+                    target_cwd = prepared.target.cwd or previous_cwd
+                    at_completer._file_index = ProjectFileIndex(cwd=target_cwd)
+                    if hasattr(at_completer, "update_cwd"):
+                        at_completer.update_cwd(target_cwd)
+                    new_agents = [
+                        (definition.agent_type, (definition.when_to_use or "")[:60])
+                        for definition in prepared.target.agent_definitions.active_agents
+                    ]
+                    if hasattr(interactive_prompt, "update_agents"):
+                        interactive_prompt.update_agents(new_agents)
+                    else:
+                        at_completer.update_agents(new_agents)
             args.session = session_id
             if hasattr(args, "agent"):
                 args.agent = prepared.target.agent_name
@@ -1070,9 +1073,14 @@ async def _switch_claimed_session(
                 if previous_usage_tracker is not missing:
                     status_line.usage_tracker = previous_usage_tracker
             if at_completer is not None and previous_agent_names is not missing:
-                at_completer.update_agents(previous_agent_names)
+                if hasattr(interactive_prompt, "update_agents"):
+                    interactive_prompt.update_agents(previous_agent_names)
+                else:
+                    at_completer.update_agents(previous_agent_names)
             if at_completer is not None and previous_file_index is not missing:
                 at_completer._file_index = previous_file_index
+            if at_completer is not None and hasattr(at_completer, "update_cwd"):
+                at_completer.update_cwd(previous_cwd)
             scheduler_state.agent_definitions = previous_agent_definitions
             scheduler_state.selected_agent = previous_selected_agent
             if prepared.target.todo_key is not None:
