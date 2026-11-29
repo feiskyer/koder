@@ -187,6 +187,20 @@ __marimo__/
 .tmp/
 .tmp-team-members
 .tmp-team-service
+# Local AI agent & research directories
+.claude/
+.codex/
+.cursor/
+.gemini/
+.agents/
+.agent/
+.research/
+.superpowers/
+.worktrees/
+.windsurf/
+.aider*
+CLAUDE.md
+GEMINI.md
 .koder/
 /tasks
 /.mcp.json

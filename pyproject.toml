@@ -125,18 +125,9 @@ filterwarnings = [
 packages = ["koder_agent"]
 
 [tool.hatch.build.targets.sdist]
-exclude = [
-    ".koder/",
-    ".github/",
-    ".uv-cache/",
-    "scripts/",
-    "tests/",
-    "docs/",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "GEMINI.md",
-    "CONTRIBUTING.md",
-    "uv.lock",
-    "webui/",
-    ".impeccable/",
+only-include = [
+    "koder_agent",
+    "LICENSE",
+    "README.md",
+    "pyproject.toml",
 ]
