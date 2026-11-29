@@ -1956,6 +1956,9 @@ class AgentScheduler:
                     except BaseException as error:
                         await self._capture_sandbox_failure(error)
                         raise
+                    finally:
+                        # A resumed result can include earlier outputs; count only this run's completions.
+                        self._tool_call_count += run_hooks.completed_tool_calls
                     pause_notice = await self._capture_sandbox_result(result)
                 # Capture token usage from result
                 await self._capture_usage(result)
