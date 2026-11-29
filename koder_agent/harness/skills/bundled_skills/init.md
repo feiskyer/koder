@@ -46,13 +46,8 @@ contains only what an agent can't cheaply work out on its own.
   .github/copilot-instructions.md, CLAUDE.md), or a README, carry over the project facts that
   matter.
 
-Start the file with:
-
-```
-# AGENTS.md
-
-This file provides guidance to Koder and other AI agents when working with this repository.
-```
+Start the file with a concise `# AGENTS.md` heading followed by a one-line
+repository summary — skip generic filler.
 
 When done, give the user a brief summary of what you wrote or changed and why, naming the source
 file each command came from.

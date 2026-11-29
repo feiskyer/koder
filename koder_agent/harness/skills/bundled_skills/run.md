@@ -4,8 +4,8 @@ description: Launch and exercise the project's app when asked to run, demo, or c
 argument_hint: "[what to run or check]"
 ---
 
-Run this project's app. Target: $ARGUMENTS (if empty, run the primary app of
-this repository).
+Run this project's app. Target: $ARGUMENTS (if empty or unexpanded, follow the
+user's request or run the primary app of this repository).
 
 Running means launching the actual app and interacting with it where a user
 would: the CLI at its command line, the server at its socket, the UI at its

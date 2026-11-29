@@ -1,7 +1,7 @@
 ---
 name: security-review
 description: Review changed code for newly introduced, high-confidence exploitable vulnerabilities.
-argument_hint: "[optional focus area]"
+argument_hint: "[base-ref | #PR | --focus <area>]"
 ---
 
 Do a focused security review of the pending changes on the current branch, as a senior
@@ -102,4 +102,5 @@ If nothing clears the bar, the report is:
 No high-confidence security findings introduced by these changes.
 ```
 
-That is a successful review. The final reply contains the markdown report and nothing else.
+That is a successful review. Keep the reply limited to the markdown report
+(plus any required runner verdict line if appended below).

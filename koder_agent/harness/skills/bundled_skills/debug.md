@@ -34,8 +34,9 @@ inspect presence and configuration source, not the value.
 
 | What | Where |
 |---|---|
-| Conversation history, session metadata, MCP server configs | SQLite DB `~/.koder/koder.db` |
-| Settings | `~/.koder/config.yaml`, `~/.koder/settings.json`, project `.koder/settings.json` and `.koder/settings.local.json` |
+| Conversation history & session metadata | SQLite DB `~/.koder/koder.db` |
+| Config & MCP servers | `~/.koder/config.yaml` (`mcp_servers`, `mcp_local_projects`), project `.mcp.json` |
+| Settings, hooks, permissions & policy | `~/.koder/settings.json`, `~/.koder/permissions.json`, `~/.koder/hook-project-approvals.json`, `~/.koder/managed-settings.json`, project `.koder/settings.json` and `.koder/settings.local.json` |
 | Memory files | `.koder/memory/` (project), `~/.koder/memory/` (user) |
 | Skills | `.koder/skills/` (project), `~/.koder/skills/` (user) |
 | Project context | `AGENTS.md` in the working directory |

@@ -437,12 +437,16 @@ class SkillLoader:
             "allowed_tools",
             "allowed-tools",
             "argument-hint",
+            "argument_hint",
             "arguments",
             "disable-model-invocation",
+            "disable_model_invocation",
             "user-invocable",
+            "user_invocable",
             "model",
             "effort",
             "context",
+            "execution_context",
             "agent",
             "hooks",
             "paths",
@@ -453,13 +457,25 @@ class SkillLoader:
 
         body = body.lstrip("\n")
         body = self._resolve_paths(body, base_dir, lexical=sandbox_paths)
-        argument_hint_value = meta.get("argument-hint")
+        argument_hint_value = (
+            meta["argument-hint"] if "argument-hint" in meta else meta.get("argument_hint")
+        )
         if isinstance(argument_hint_value, list):
             argument_hint = "[" + " ".join(str(item) for item in argument_hint_value) + "]"
         elif argument_hint_value is not None:
             argument_hint = str(argument_hint_value)
         else:
             argument_hint = None
+
+        disable_model_raw = (
+            meta["disable-model-invocation"]
+            if "disable-model-invocation" in meta
+            else meta.get("disable_model_invocation")
+        )
+        user_invocable_raw = (
+            meta["user-invocable"] if "user-invocable" in meta else meta.get("user_invocable")
+        )
+        context_raw = meta["context"] if "context" in meta else meta.get("execution_context")
 
         return Skill(
             name=resolved_name,
@@ -469,10 +485,8 @@ class SkillLoader:
             metadata=extra_meta,
             skill_path=skill_path,
             source=source,
-            disable_model_invocation=_parse_bool(
-                meta.get("disable-model-invocation"), default=False
-            ),
-            user_invocable=_parse_bool(meta.get("user-invocable"), default=True),
+            disable_model_invocation=_parse_bool(disable_model_raw, default=False),
+            user_invocable=_parse_bool(user_invocable_raw, default=True),
             argument_hint=argument_hint,
             argument_names=_parse_list(meta.get("arguments")),
             model=(
@@ -485,7 +499,7 @@ class SkillLoader:
                 else None
             ),
             effort=meta.get("effort") if meta.get("effort") is not None else None,
-            execution_context="fork" if meta.get("context") == "fork" else None,
+            execution_context="fork" if context_raw == "fork" else None,
             agent=(
                 str(meta.get("agent")).strip()
                 if meta.get("agent") is not None and str(meta.get("agent")).strip()
@@ -1050,6 +1064,14 @@ def get_skill(skill_name: str) -> str:
     if not skill_name:
         return "Invalid skill name: skill_name cannot be empty"
 
+    try:
+        from ..config import get_config
+
+        if not get_config().skills.enabled:
+            return "Skills are disabled in configuration."
+    except Exception:
+        pass
+
     skills = _get_merged_skills()
     skill = skills.get(skill_name)
 
@@ -1059,10 +1081,24 @@ def get_skill(skill_name: str) -> str:
                 f"Skill '{skill_name}' cannot be loaded by the model "
                 f"(disable_model_invocation=true). It is user-invocable only."
             )
+        from .permission_context import get_tool_permission_context
+
+        perm_ctx = get_tool_permission_context()
+        perm_service = perm_ctx.permission_service if perm_ctx is not None else None
+        if perm_service is not None:
+            decision = perm_service.evaluate_tool_call(
+                "Skill", {"skill": skill.name, "arguments": ""}
+            )
+            if not decision.allowed or decision.requires_approval:
+                return f"Skill '{skill.name}' blocked by permissions: {decision.reason}"
         _apply_skill_restrictions(skill)
         return skill.to_prompt()
 
-    available = sorted(skills.keys())
+    available = sorted(
+        name
+        for name, item in skills.items()
+        if not item.disable_model_invocation and not item.paths
+    )
     if not available:
         return f"Skill '{skill_name}' not found. No skills are currently available."
     return f"Skill '{skill_name}' not found. Available skills: {', '.join(available)}"

@@ -22,10 +22,14 @@ modify. Read [history-query.md](history-query.md) for
 the table layout, a ready-made counting script, and how to normalize compound
 and wrapped commands.
 
-Keep only pure-inspection commands: `git status`, `git log`, `git diff`,
-`git show`, `git branch`, `ls`, `rg`, `grep`, `find`, `wc`, `which`, `file`,
-`head`, `tail`, `cat`, `stat`, `tree`, `du`, `df`, `ps`, `npm ls`,
-and similar. Check the original command and flags, not just the normalized
+Skip commands that Koder's built-in read-only shell classifier already allows
+without prompting (plain `git status`, `git log`, `git diff`, `git show`,
+`git branch`, `ls`, `rg`, `grep`, `find`, `wc`, `which`, `file`, `head`,
+`tail`, `cat`, `stat` without write/exec flags) — adding allowlist rules for
+those creates redundant noise. Focus on safe inspection commands that actually
+prompt in default mode (for example `tree`, `du`, `df`, `ps`, `npm ls`,
+read-only project CLI/status commands, or safe subcommands not in the built-in
+classifier). Check the original command and flags, not just the normalized
 frequency count: `git branch -D`, `find -exec`, and `rg --pre` are not pure
 inspection. Anything that writes, deletes,
 moves, installs, deploys, or sends network traffic is out (`rm`, `mv`, `curl`,

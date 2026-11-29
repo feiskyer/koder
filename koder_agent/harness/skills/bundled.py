@@ -33,6 +33,8 @@ class BundledSkillDefinition:
     name: str
     description: str
     content: str
+    skill_path: Path | None = None
+    allowed_tools: list[str] | None = None
     argument_hint: str | None = None
     disable_model_invocation: bool = False
     user_invocable: bool = True
@@ -84,13 +86,27 @@ def _parse_skill_file(path: Path) -> BundledSkillDefinition | None:
         return None
 
     argument_hint = _meta_get(meta, "argument_hint")
+    tools_raw = _meta_get(meta, "allowed_tools")
+    allowed_tools: list[str] | None = None
+    if isinstance(tools_raw, list):
+        allowed_tools = [str(item).strip() for item in tools_raw if str(item).strip()]
+    elif isinstance(tools_raw, str) and tools_raw.strip():
+        allowed_tools = [part.strip() for part in tools_raw.split(",") if part.strip()]
+    raw_context = _meta_get(meta, "execution_context") or meta.get("context")
+    execution_context = "fork" if str(raw_context or "").strip().lower() == "fork" else None
+    raw_agent = meta.get("agent")
+    agent = str(raw_agent).strip() if raw_agent is not None and str(raw_agent).strip() else None
     return BundledSkillDefinition(
         name=name,
         description=description,
         content=match.group("body").lstrip("\n"),
+        skill_path=path,
+        allowed_tools=allowed_tools,
         argument_hint=str(argument_hint) if argument_hint is not None else None,
         disable_model_invocation=_parse_bool(_meta_get(meta, "disable_model_invocation")),
         user_invocable=_parse_bool(_meta_get(meta, "user_invocable"), default=True),
+        execution_context=execution_context,
+        agent=agent,
     )
 
 
@@ -116,6 +132,8 @@ def get_bundled_skills() -> dict[str, Skill]:
             name=definition.name,
             description=definition.description,
             content=definition.content,
+            allowed_tools=definition.allowed_tools,
+            skill_path=definition.skill_path,
             source="bundled",
             disable_model_invocation=definition.disable_model_invocation,
             user_invocable=definition.user_invocable,

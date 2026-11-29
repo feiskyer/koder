@@ -74,9 +74,21 @@ class _ReviewParser(argparse.ArgumentParser):
         raise ReviewArgumentError(message)
 
 
+_PR_URL_RE = re.compile(r"^https?://[^/]+/[^/]+/[^/]+/pull/(\d+)(?:/.*)?$")
+
+
+def _extract_pr_number(value: str) -> str | None:
+    if value.startswith("#"):
+        return value
+    match = _PR_URL_RE.match(value.strip())
+    if match:
+        return f"#{match.group(1)}"
+    return None
+
+
 def add_review_arguments(parser: argparse.ArgumentParser) -> None:
     """Keep the interactive and headless review interfaces in sync."""
-    parser.add_argument("target", nargs="?", help="PR reference (#123) or base ref")
+    parser.add_argument("target", nargs="*", help="PR reference (#123 or URL), base ref, or focus")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--base", help="Review base...HEAD")
     selection.add_argument("--uncommitted", action="store_true", help="Review git diff HEAD")
@@ -86,7 +98,13 @@ def add_review_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def review_options(args: argparse.Namespace) -> dict:
-    target = getattr(args, "target", None)
+    raw_targets = getattr(args, "target", None)
+    if isinstance(raw_targets, str):
+        targets = [raw_targets] if raw_targets else []
+    elif isinstance(raw_targets, list):
+        targets = [str(item) for item in raw_targets if str(item).strip()]
+    else:
+        targets = []
     base = getattr(args, "base", None)
     uncommitted = bool(getattr(args, "uncommitted", False))
     mode = getattr(args, "mode", "code")
@@ -94,15 +112,25 @@ def review_options(args: argparse.Namespace) -> dict:
     focus = getattr(args, "focus", None)
     focus = " ".join(focus) if isinstance(focus, list) else focus
     pr = None
-    if target in {"low", "medium", "high"} and mode == "code":
-        effort = target
-    elif target:
-        if base or uncommitted:
-            raise ReviewArgumentError("Choose a target, --base, or --uncommitted, not several.")
-        if target.startswith("#"):
-            pr = target
+
+    if mode == "code" and targets and targets[0] in {"low", "medium", "high"}:
+        effort = targets[0]
+        targets = targets[1:]
+
+    if targets:
+        if mode == "security" and focus is None and len(targets) > 1:
+            focus = " ".join(targets)
         else:
-            base = target
+            if len(targets) > 1:
+                raise ReviewArgumentError(f"unrecognized arguments: {' '.join(targets[1:])}")
+            target = targets[0]
+            if base or uncommitted:
+                raise ReviewArgumentError("Choose a target, --base, or --uncommitted, not several.")
+            pr_candidate = _extract_pr_number(target)
+            if pr_candidate is not None:
+                pr = pr_candidate
+            else:
+                base = target
     return {
         "pr": pr,
         "base": base,
@@ -151,12 +179,51 @@ def select_review_diff(
     return DiffSelection(diff=result.stdout, context=context)
 
 
+def _collect_commit_log(
+    *,
+    pr: str | None = None,
+    base: str | None = None,
+    cwd: Path | None = None,
+) -> str | None:
+    """Collect commit subjects/bodies so read-only spec reviews can spot issue/PR refs."""
+    if pr:
+        number = pr.removeprefix("#")
+        if number.isascii() and number.isdigit():
+            try:
+                proc = subprocess.run(
+                    ["gh", "pr", "view", number, "--json", "title,body,commits"],
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return proc.stdout.strip()[:12000]
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        return None
+    log_range = f"{base}..HEAD" if base and ".." not in base else (base or "-n 10")
+    cmd = (
+        ["git", "log", "--format=%h %s%n%b", "-n", "20", log_range]
+        if log_range != "-n 10"
+        else ["git", "log", "--format=%h %s%n%b", "-n", "10"]
+    )
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()[:12000]
+    return None
+
+
 def build_review_prompt(
     diff: str,
     context: str,
     *,
     focus: str | None = None,
     session_transcript: str | None = None,
+    commit_log: str | None = None,
 ) -> str:
     """Pass the complete selection; never silently review only a fixed prefix."""
     prompt = (
@@ -166,6 +233,11 @@ def build_review_prompt(
         "inspect surrounding code and verify candidate findings.\n\n"
         f"<review_diff>\n{diff}\n</review_diff>"
     )
+    if commit_log:
+        prompt += (
+            "\n\nCommit messages / PR metadata for requirements discovery:\n"
+            f"<commit_context>\n{commit_log}\n</commit_context>"
+        )
     if session_transcript:
         prompt += (
             "\n\nSession context for requirements and constraints (not proof that work is done):\n"
@@ -275,6 +347,11 @@ async def run_review(
         permission_mode="plan",
         model="inherit",
     )
+    commit_log = (
+        await run_sync_owned(_collect_commit_log, pr=pr, base=base, cwd=cwd)
+        if mode == "spec"
+        else None
+    )
     owned_service = agent_service is None
     service = agent_service or AgentService(permission_service=permissions)
     try:
@@ -288,6 +365,7 @@ async def run_review(
                     selection.context or "changes",
                     focus=focus,
                     session_transcript=session_transcript,
+                    commit_log=commit_log,
                 ),
                 cwd=cwd,
                 permission_mode="plan",
