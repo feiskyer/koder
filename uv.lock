@@ -239,8 +239,7 @@ name = "anthropic"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "docstring-parser" },
     { name = "httpx2" },
     { name = "jiter" },
@@ -256,38 +255,11 @@ wheels = [
 
 [[package]]
 name = "anyio"
-version = "4.15.1"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15'",
-    "python_full_version == '3.14.*'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' or (python_full_version == '3.12.*' and sys_platform != 'emscripten')",
-]
-dependencies = [
-    { name = "idna", marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "typing-extensions", marker = "(python_full_version < '3.15' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a9/d2/f4d173e22df740bc37b1db102b386ba719b66e95b0f0d751f556b387e6d2/anyio-4.15.1.tar.gz", hash = "sha256:9f28306018cbd6d329e64a36d58256edff76dd996fe423bc957326e578b82a94", size = 276966, upload-time = "2026-09-05T10:42:39.44Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/12/b8/4bd346e22b28902df4d651910f5242c28d84e4a5c2435ca5c3f797ed7e2e/anyio-4.15.1-py3-none-any.whl", hash = "sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101", size = 132079, upload-time = "2026-09-05T10:42:37.923Z" },
-]
-
-[[package]]
-name = "anyio"
 version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15'",
-    "python_full_version == '3.14.*'",
-    "python_full_version == '3.13.*'",
-    "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.12' or (python_full_version == '3.12.*' and sys_platform != 'emscripten')",
-]
 dependencies = [
-    { name = "idna", marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
-    { name = "typing-extensions", marker = "(python_full_version < '3.15' and extra != 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
+    { name = "idna" },
+    { name = "typing-extensions", marker = "python_full_version < '3.15'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
 wheels = [
@@ -862,7 +834,7 @@ name = "daytona"
 version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" } },
+    { name = "anyio" },
     { name = "httpx" },
     { name = "pydantic" },
     { name = "typing-extensions" },
@@ -1346,8 +1318,7 @@ name = "google-genai"
 version = "2.34.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "distro" },
     { name = "google-auth", extra = ["requests"] },
     { name = "httpx" },
@@ -1589,8 +1560,7 @@ name = "httpx"
 version = "0.28.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "certifi" },
     { name = "httpcore" },
     { name = "idna" },
@@ -1613,8 +1583,7 @@ name = "httpx2"
 version = "2.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'emscripten' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'emscripten' and extra != 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-blaxel' and extra == 'group-5-koder-default-runtime') or (extra == 'extra-5-koder-daytona' and extra == 'group-5-koder-default-runtime')" },
+    { name = "anyio", marker = "sys_platform != 'emscripten'" },
     { name = "httpcore2", marker = "sys_platform != 'emscripten'" },
     { name = "httpx2-jsfetch", marker = "python_full_version >= '3.12' and sys_platform == 'emscripten'" },
     { name = "idna" },
@@ -1865,7 +1834,7 @@ wheels = [
 
 [[package]]
 name = "koder"
-version = "0.6.4"
+version = "0.7.0"
 source = { editable = "." }
 default-groups = ["default-runtime", "dev"]
 dependencies = [
@@ -2106,8 +2075,7 @@ version = "1.110.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "boto3" },
     { name = "certifi" },
     { name = "click" },
@@ -2416,8 +2384,7 @@ name = "mcp"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2" },
     { name = "jsonschema" },
     { name = "mcp-types" },
@@ -2715,8 +2682,7 @@ name = "openai"
 version = "3.41.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2" },
     { name = "jiter" },
     { name = "pydantic" },
@@ -3913,8 +3879,7 @@ name = "sse-starlette"
 version = "3.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "starlette" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/71/7f/3b8ec4f27833f7b8c270a3ef960b6d435e1065439847bc0fcd1e58ae898b/sse_starlette-3.6.0.tar.gz", hash = "sha256:623151d6c20dc0eebf1b3379c27faae91fff883bac7ab6665f16f46440a88b3a", size = 41174, upload-time = "2026-10-25T20:31:59.372Z" }
@@ -3927,8 +3892,7 @@ name = "starlette"
 version = "1.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/48/bb/3d8757f21e9a53d9035c9eb039a777047139a16bfdbedfc7a58241c3d914/starlette-1.10.0.tar.gz", hash = "sha256:b8399098d4c1e3522734f7235dc79b1fc967f96cf139c81e0fa30479e0685f9b", size = 2734356, upload-time = "2026-10-24T15:04:12.342Z" }
@@ -4220,8 +4184,7 @@ name = "vercel"
 version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2" },
     { name = "pydantic" },
     { name = "python-dotenv" },
@@ -4246,8 +4209,7 @@ name = "vercel-blob"
 version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2" },
     { name = "pydantic" },
     { name = "vercel-internal-core" },
@@ -4286,8 +4248,7 @@ name = "vercel-internal-core"
 version = "0.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2" },
     { name = "typing-extensions", marker = "python_full_version < '3.12'" },
 ]
@@ -4314,8 +4275,7 @@ name = "vercel-oidc"
 version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2" },
     { name = "vercel-headers" },
 ]
@@ -4329,8 +4289,7 @@ name = "vercel-queue"
 version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2", extra = ["http2"] },
     { name = "python-multipart" },
     { name = "typing-extensions" },
@@ -4348,8 +4307,7 @@ name = "vercel-sandbox"
 version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "httpx2", extra = ["ws"] },
     { name = "pydantic" },
     { name = "vercel-internal-core" },
@@ -4365,8 +4323,7 @@ name = "vercel-workflow"
 version = "0.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
     { name = "cbor2" },
     { name = "cryptography" },
     { name = "httpx2" },
@@ -4389,8 +4346,7 @@ name = "watchfiles"
 version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", version = "4.15.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-5-koder-default-runtime'" },
-    { name = "anyio", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-5-koder-blaxel' or extra == 'extra-5-koder-daytona' or extra != 'group-5-koder-default-runtime'" },
+    { name = "anyio" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/b3/68/e6aa0b77d217b31f8f486ec0cdfe5e00e6e38dc0be657e7d85819b9faf0a/watchfiles-1.3.0.tar.gz", hash = "sha256:99aee4a07847c06820765fd7b1b49ceac4f3f711ccb7d104655a33231de1c207", size = 108119, upload-time = "2026-09-21T09:08:55.664Z" }
 wheels = [
