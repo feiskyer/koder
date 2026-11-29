@@ -322,6 +322,7 @@ async def _agent_tool_impl(
         )
 
     # Sync (blocking) mode
+    sync_session_id = f"subagent-sync-{uuid4().hex[:8]}"
     result = await service.run_sync(
         agent_definition=agent_def,
         prompt=prompt,
@@ -330,6 +331,7 @@ async def _agent_tool_impl(
         cwd=cwd,
         display_label=description,
         permission_mode=mode,
+        session_id=sync_session_id,
         **prefix_share,
     )
     from ..harness.sandbox.run_state import PausedSandboxRun
@@ -348,6 +350,7 @@ async def _agent_tool_impl(
         {
             "status": "completed",
             "agent_type": agent_def.agent_type,
+            "session_id": sync_session_id,
             "result": result,
         }
     )

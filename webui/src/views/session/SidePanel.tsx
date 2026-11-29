@@ -165,7 +165,9 @@ export function SidePanel({
       {activeTab === "plan" && (
         <PlanTab status={status} cwd={cwd} home={home} blocks={blocks} onCommand={onCommand} onJumpTurn={onJumpTurn} />
       )}
-      {activeTab === "agents" && <AgentsPanel id={id} blocks={blocks} cwd={cwd} onCommand={onCommand} />}
+      {activeTab === "agents" && (
+        <AgentsPanel id={id} blocks={blocks} cwd={cwd} idle={idle} revision={revision} onCommand={onCommand} />
+      )}
       <Suspense fallback={waiting}>
         {activeTab === "review" &&
           (Review && cwd ? (

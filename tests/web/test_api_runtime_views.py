@@ -407,3 +407,58 @@ async def test_agent_service_stamps_parent_session_id(tmp_path):
         assert persisted["parent_session_id"] == "sess-parent-42"
     finally:
         await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sync_subagent_session_restored_after_reload(api):
+    await _seed_session(
+        "sync-parent",
+        [
+            {"role": "user", "content": "audit code"},
+            {
+                "type": "function_call",
+                "call_id": "call-sync-1",
+                "name": "agent_tool",
+                "arguments": json.dumps(
+                    {
+                        "description": "Audit routes",
+                        "prompt": "Check routes",
+                        "subagent_type": "Explore",
+                    }
+                ),
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call-sync-1",
+                "output": json.dumps(
+                    {
+                        "status": "completed",
+                        "agent_type": "Explore",
+                        "session_id": "subagent-sync-a1b2c3d4",
+                        "result": "Routes verified cleanly.",
+                    }
+                ),
+            },
+        ],
+        title="Sync Parent",
+    )
+    await _seed_session(
+        "subagent-sync-a1b2c3d4",
+        [
+            {"role": "user", "content": "Check routes"},
+            {"role": "assistant", "content": "All API routes check auth tokens."},
+        ],
+        title="Audit routes",
+    )
+
+    resp = await api.get("/api/sessions/sync-parent/subagents")
+    assert resp.status == 200
+    subs = (await resp.json())["subagents"]
+    assert [s["session_id"] for s in subs] == ["subagent-sync-a1b2c3d4"]
+
+    detail = await api.get("/api/sessions/sync-parent/subagents/subagent-sync-a1b2c3d4")
+    assert detail.status == 200
+    body = await detail.json()
+    assert any(
+        b["kind"] == "assistant" and "check auth tokens" in b["text"] for b in body["blocks"]
+    )
