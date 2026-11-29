@@ -380,14 +380,27 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
   const [inspectMember, setInspectMember] = useState<TeamMember | null>(null);
   const taskPreRef = useRef<HTMLPreElement>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    setApiSubagents([]);
+    setLiveTasks([]);
+    setTeams([]);
+    setSelectedTeamId(null);
+    setInspectMember(null);
+    setExpandedAgent(null);
+    setExpandedTask(null);
+  }, [id]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const base = `/api/sessions/${encodeURIComponent(id)}`;
     const [subRes, taskRes, teamRes] = await Promise.allSettled([
       http.get<{ subagents: SubagentRecord[] }>(`${base}/subagents`),
       http.get<{ live: boolean; tasks: BgTask[] }>(`${base}/tasks`),
       http.get<{ teams: TeamBoard[] }>(`${base}/team`),
     ]);
+    if (seq !== loadSeqRef.current) return;
     if (subRes.status === "fulfilled") setApiSubagents(subRes.value.subagents ?? []);
     if (taskRes.status === "fulfilled") setLiveTasks(taskRes.value.tasks ?? []);
     if (teamRes.status === "fulfilled") setTeams(teamRes.value.teams ?? []);
@@ -503,7 +516,7 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
   }, [activeTeam]);
 
   const tasksTotal = liveTasks.length || legacyTaskBlocks.length;
-  const teamTasksCount = activeTeam?.tasks.length ?? 0;
+  const teamCount = teams.length ? activeTeam?.tasks.length || teams.length : 0;
 
   return (
     <div className="agents-panel">
@@ -514,15 +527,15 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
           options={[
             {
               value: "subagents",
-              label: mergedAgents.length ? `${m("tabAgents")} (${mergedAgents.length})` : m("tabAgents"),
+              label: `${m("tabAgents")} (${mergedAgents.length})`,
             },
             {
               value: "tasks",
-              label: tasksTotal ? `${m("tabTasks")} (${tasksTotal})` : m("tabTasks"),
+              label: `${m("tabTasks")} (${tasksTotal})`,
             },
             {
               value: "team",
-              label: teams.length ? `${m("tabTeam")} (${teamTasksCount || teams.length})` : m("tabTeam"),
+              label: `${m("tabTeam")} (${teamCount})`,
             },
           ]}
           onChange={setSubTab}

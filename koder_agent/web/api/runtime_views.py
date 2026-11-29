@@ -59,6 +59,7 @@ def _read_agent_records() -> list[dict[str, Any]]:
                 "id": agent_id,
                 "profile": str(data.get("profile") or "agent"),
                 "session_id": str(data.get("session_id") or f"subagent-{agent_id}"),
+                "parent_session_id": data.get("parent_session_id"),
                 "description": data.get("description"),
                 "prompt": data.get("prompt"),
                 "state": str(data.get("state") or "completed"),
@@ -88,10 +89,116 @@ async def _ensure_session_exists(request: web.Request) -> str:
     raise ApiError(404, "No such session.")
 
 
+_AGENT_REF_TOOLS = frozenset({"agent_tool", "agent_output", "agent_stop", "task_delegate"})
+_TEAM_REF_TOOLS = frozenset({"team_create", "team_send", "team_status", "team_delete"})
+
+
+def _add_agent_ref(refs: set[str], value: Any) -> None:
+    if not isinstance(value, str):
+        return
+    clean = value.strip()
+    if not clean:
+        return
+    refs.add(clean)
+    if clean.startswith("subagent-"):
+        raw = clean.removeprefix("subagent-")
+        if raw:
+            refs.add(raw)
+    else:
+        refs.add(f"subagent-{clean}")
+
+
+def _add_team_ref(refs: set[str], value: Any) -> None:
+    if isinstance(value, str):
+        clean = value.strip()
+        if clean:
+            refs.add(clean)
+
+
+def _collect_block_refs(blocks: Any, agent_refs: set[str], team_refs: set[str]) -> None:
+    if not isinstance(blocks, (list, tuple)):
+        return
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("kind")
+        if kind == "agents":
+            for agent in block.get("agents") or ():
+                if isinstance(agent, dict):
+                    _add_agent_ref(agent_refs, agent.get("agent_id"))
+        elif kind == "tool":
+            name = str(block.get("name") or "")
+            inputs = block.get("inputs") if isinstance(block.get("inputs"), dict) else None
+            output = block.get("output")
+            parsed: dict[str, Any] | None = None
+            if isinstance(output, str) and output.lstrip().startswith("{"):
+                with suppress(ValueError):
+                    candidate = json.loads(output)
+                    if isinstance(candidate, dict):
+                        parsed = candidate
+            if name in _AGENT_REF_TOOLS:
+                if inputs:
+                    _add_agent_ref(agent_refs, inputs.get("agent_id"))
+                    _add_agent_ref(agent_refs, inputs.get("resume"))
+                    _add_team_ref(team_refs, inputs.get("team_name"))
+                    _add_team_ref(team_refs, inputs.get("team_id"))
+                if parsed:
+                    _add_agent_ref(agent_refs, parsed.get("agent_id"))
+                    _add_agent_ref(agent_refs, parsed.get("session_id"))
+                    _add_team_ref(team_refs, parsed.get("team_id"))
+                    _add_team_ref(team_refs, parsed.get("team_name"))
+            elif name in _TEAM_REF_TOOLS:
+                if inputs:
+                    _add_team_ref(team_refs, inputs.get("team_name"))
+                    _add_team_ref(team_refs, inputs.get("team_id"))
+                if parsed:
+                    _add_team_ref(team_refs, parsed.get("team_id"))
+                    _add_team_ref(team_refs, parsed.get("team_name"))
+
+
+async def _session_block_refs(session_id: str, supervisor: Any) -> tuple[set[str], set[str]]:
+    """Agent and team identifiers referenced by ``session_id`` in live or stored history."""
+    agent_refs: set[str] = set()
+    team_refs: set[str] = set()
+    live = supervisor.live(session_id)
+    live_blocks = getattr(getattr(live, "snapshot", None), "blocks", None)
+    if live_blocks:
+        _collect_block_refs(live_blocks, agent_refs, team_refs)
+    stored_blocks, _ = await store.stored_history(session_id)
+    if stored_blocks:
+        _collect_block_refs(stored_blocks, agent_refs, team_refs)
+    return agent_refs, team_refs
+
+
+def _record_belongs_to_session(
+    record: dict[str, Any], session_id: str, agent_refs: set[str]
+) -> bool:
+    parent = record.get("parent_session_id")
+    if parent:
+        return str(parent) == session_id
+    return record["id"] in agent_refs or record["session_id"] in agent_refs
+
+
+async def _session_refs(session_id: str, supervisor: Any) -> tuple[set[str], set[str]]:
+    agent_refs, team_refs = await _session_block_refs(session_id, supervisor)
+    teams = await blocking(_read_teams, session_id, team_refs)
+    for team in teams:
+        for member in team.get("members") or ():
+            _add_agent_ref(agent_refs, member.get("agent_id"))
+            _add_agent_ref(agent_refs, member.get("session_id"))
+    return agent_refs, team_refs
+
+
 async def list_subagents(request: web.Request) -> web.Response:
-    """Persisted subagent records and internal ``subagent-*`` sessions."""
-    await _ensure_session_exists(request)
-    records = await blocking(_read_agent_records)
+    """Persisted subagent records and internal ``subagent-*`` sessions for the current session."""
+    session_id = await _ensure_session_exists(request)
+    agent_refs, _ = await _session_refs(session_id, request.app[SUPERVISOR])
+    all_records = await blocking(_read_agent_records)
+    records = [
+        record
+        for record in all_records
+        if _record_belongs_to_session(record, session_id, agent_refs)
+    ]
     by_session: dict[str, dict[str, Any]] = {r["session_id"]: r for r in records}
 
     stored = await store.list_sessions(include_internal=True)
@@ -104,6 +211,8 @@ async def list_subagents(request: web.Request) -> web.Response:
             by_session[sid]["messages"] = sess.get("messages", 0)
             continue
         raw_id = sid.removeprefix("subagent-")
+        if sid not in agent_refs and raw_id not in agent_refs:
+            continue
         items.append(
             {
                 "id": raw_id,
@@ -138,13 +247,17 @@ def _resolve_subagent(
 
 async def get_subagent(request: web.Request) -> web.Response:
     """Transcript blocks and live output tail for a single subagent."""
-    await _ensure_session_exists(request)
+    session_id = await _ensure_session_exists(request)
     agent_id = request.match_info["agent_id"]
     if not _SAFE_ID.fullmatch(agent_id):
         raise ApiError(400, "Invalid subagent identifier.")
 
     records = await blocking(_read_agent_records)
     record, child_session_id = _resolve_subagent(agent_id, records)
+    if record is not None:
+        parent = record.get("parent_session_id")
+        if parent and str(parent) != session_id:
+            raise ApiError(404, "No such subagent in this session.")
     blocks, omitted = await store.stored_history(child_session_id)
     # Also try raw id as session id when caller passed a team/direct session id.
     if not blocks and child_session_id != agent_id:
@@ -212,9 +325,12 @@ async def list_tasks(request: web.Request) -> web.Response:
                         seen_ids.add(str(item["id"]))
                         tasks.append(item)
 
-    # Merge any persisted background agent records from disk not already reported live.
+    # Merge persisted background agent records from disk belonging to this session.
+    agent_refs, _ = await _session_refs(session_id, supervisor)
     for record in await blocking(_read_agent_records):
         if record["id"] in seen_ids:
+            continue
+        if not _record_belongs_to_session(record, session_id, agent_refs):
             continue
         tasks.append(
             {
@@ -256,7 +372,7 @@ async def stop_task(request: web.Request) -> web.Response:
     return json_response(result if isinstance(result, dict) else {"ok": True})
 
 
-def _read_teams(session_id: str) -> list[dict[str, Any]]:
+def _read_teams(session_id: str, team_refs: set[str] | None = None) -> list[dict[str, Any]]:
     t_root = teams_root_dir()
     tk_root = tasks_root_dir()
     if not t_root.is_dir():
@@ -275,6 +391,21 @@ def _read_teams(session_id: str) -> list[dict[str, Any]]:
         if not isinstance(config, dict) or not config.get("id"):
             continue
         team_id = str(config["id"])
+        team_name = str(config.get("name") or team_id)
+        lead_session = config.get("lead_session_id")
+        raw_members = config.get("members") or []
+        is_lead = bool(lead_session and str(lead_session) == session_id)
+        is_member = any(
+            isinstance(member, dict) and str(member.get("session_id") or "") == session_id
+            for member in raw_members
+        )
+        is_referenced = (
+            not lead_session
+            and bool(team_refs)
+            and (team_id in team_refs or team_name in team_refs)
+        )
+        if not (is_lead or is_member or is_referenced):
+            continue
         # Read shared tasks under ~/.koder/tasks/<team_id>/*.json
         tasks: list[dict[str, Any]] = []
         task_dir = tk_root / team_id
@@ -343,15 +474,14 @@ def _read_teams(session_id: str) -> list[dict[str, Any]]:
                 }
             )
 
-        lead_session = config.get("lead_session_id")
         teams.append(
             {
                 "id": team_id,
-                "name": str(config.get("name") or team_id),
+                "name": team_name,
                 "description": config.get("description"),
                 "lead_agent_id": config.get("lead_agent_id"),
                 "lead_session_id": lead_session,
-                "is_current_session": bool(lead_session and lead_session == session_id),
+                "is_current_session": True,
                 "created_at": config.get("created_at"),
                 "members": members,
                 "tasks": tasks,
@@ -371,9 +501,10 @@ def _read_teams(session_id: str) -> list[dict[str, Any]]:
 
 
 async def get_team_board(request: web.Request) -> web.Response:
-    """Teams, member rosters, and shared task boards from ``~/.koder/teams`` & ``tasks``."""
+    """Teams, member rosters, and shared task boards belonging to the current session."""
     session_id = await _ensure_session_exists(request)
-    teams = await blocking(_read_teams, session_id)
+    _, team_refs = await _session_block_refs(session_id, request.app[SUPERVISOR])
+    teams = await blocking(_read_teams, session_id, team_refs)
     return json_response({"teams": teams})
 
 

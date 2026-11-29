@@ -16,7 +16,8 @@ import { RequestCard } from "./RequestCard";
 import { FindBar } from "./session/FindBar";
 import { Header } from "./session/Header";
 import { AssistantFeedback, UserActions } from "./session/MessageActions";
-import { MIN_PANEL, PANEL_TABS, SidePanel, type FileTarget, type PanelTab } from "./session/SidePanel";
+import { MIN_PANEL, SidePanel, type FileTarget, type PanelTab } from "./session/SidePanel";
+import { fallbackSecondTab, loadPanelState, savePanelState } from "./session/panelState";
 import { TurnChanges } from "./session/TurnChanges";
 import { TurnRail, turnAnchor } from "./session/TurnRail";
 import { foldTurn, groupTurns, type Shown } from "./session/turns";
@@ -90,20 +91,16 @@ function StatusBar({ status, connected }: { status: Status; connected: boolean }
   );
 }
 
-const TAB_KEY = "koder.panel.tab";
-
-function storedTab(): PanelTab {
-  const value = localStorage.getItem(TAB_KEY) as PanelTab | null;
-  return value && PANEL_TABS.includes(value) ? value : "plan";
-}
-
 export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Props) {
   const view = useSession(id);
   const prefs = usePrefs();
   const { snapshot, blocks } = view;
   const pinned = useStore((s) => Boolean(s.library[id]?.pinned));
-  const [panel, setPanel] = useState(() => window.innerWidth >= 1200);
-  const [tab, setTabState] = useState<PanelTab>(storedTab);
+  const [initialPanel] = useState(() => loadPanelState(id));
+  const [panel, setPanelState] = useState<boolean>(initialPanel.open);
+  const [tab, setTabState] = useState<PanelTab>(initialPanel.tab);
+  const [split, setSplitState] = useState<boolean>(initialPanel.split);
+  const [secondTab, setSecondTabState] = useState<PanelTab>(initialPanel.secondTab);
   const [maximized, setMaximized] = useState(false);
   const [finding, setFinding] = useState(false);
   const [edited, setEdited] = useState<{ text: string; nonce: number; mode?: "replace" | "append" } | null>(null);
@@ -116,10 +113,40 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
   const atTail = useRef(true);
   const [away, setAway] = useState(false);
 
-  const setTab = (next: PanelTab) => {
-    setTabState(next);
-    localStorage.setItem(TAB_KEY, next);
-  };
+  const setPanel = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setPanelState((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        savePanelState(id, { open: value });
+        return value;
+      });
+    },
+    [id],
+  );
+
+  const setTab = useCallback(
+    (next: PanelTab) => {
+      setTabState(next);
+      savePanelState(id, { tab: next });
+    },
+    [id],
+  );
+
+  const setSplit = useCallback(
+    (next: boolean) => {
+      setSplitState(next);
+      savePanelState(id, { split: next });
+    },
+    [id],
+  );
+
+  const setSecondTab = useCallback(
+    (next: PanelTab) => {
+      setSecondTabState(next);
+      savePanelState(id, { secondTab: next });
+    },
+    [id],
+  );
 
   useEffect(() => {
     store.watch(id);
@@ -194,7 +221,7 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
       setTab("files");
       setPanel(true);
     },
-    [view.cwd],
+    [view.cwd, setTab, setPanel],
   );
 
   const loadEarlier = useCallback(async () => {
@@ -539,6 +566,10 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
           id={id}
           tab={tab}
           onTab={setTab}
+          split={split}
+          onSplit={setSplit}
+          secondTab={secondTab === tab ? fallbackSecondTab(tab, secondTab) : secondTab}
+          onSecondTab={setSecondTab}
           status={status}
           cwd={view.cwd}
           home={home}
