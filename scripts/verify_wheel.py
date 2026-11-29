@@ -164,11 +164,16 @@ def load_contract(source: Path) -> tuple[dict, list[str], tuple[int, int]]:
             raise ValueError("invalid project name")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.!+_]*", project["version"]):
             raise ValueError("unsupported static project version")
-        floor_match = re.fullmatch(r">=3\.(\d+)(?:\.0)?", project["requires-python"])
+        floor_match = re.fullmatch(r">=3\.(\d+)(?:\.(\d+))?", project["requires-python"])
         if not floor_match:
-            raise ValueError("unsupported requires-python; expected >=3.N")
-        floor = (3, int(floor_match[1]))
-        if floor < (3, 7) or floor > sys.version_info[:2]:
+            raise ValueError("unsupported requires-python; expected >=3.N or >=3.N.P")
+        minor = int(floor_match[1])
+        patch = int(floor_match[2]) if floor_match[2] is not None else 0
+        floor = (3, minor)
+        interpreter = tuple(sys.version_info[:3])
+        if len(interpreter) == 2:
+            interpreter = (interpreter[0], interpreter[1], 0)
+        if floor < (3, 7) or (3, minor, patch) > interpreter:
             raise ValueError("requires-python floor cannot be checked by this interpreter")
         scripts = project.get("scripts")
         if (
