@@ -46,6 +46,7 @@ def test_agent_tool_sync_spawn_returns_result(monkeypatch):
     result = asyncio.run(run_case())
     parsed = json.loads(result)
     assert parsed["status"] == "completed"
+    assert parsed["session_id"].startswith("subagent-sync-")
     assert "result for: Analyze the auth module" in parsed["result"]
     assert display_labels == ["general-purpose · Test sync"]
 
