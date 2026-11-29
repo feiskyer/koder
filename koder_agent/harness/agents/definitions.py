@@ -124,7 +124,7 @@ BUILTIN_AGENT_DEFINITIONS: tuple[AgentDefinition, ...] = (
         system_prompt=_explore_prompt(),
         source="built-in",
         base_dir="built-in",
-        tools=["Read", "Glob", "Grep", "LS", "code_intelligence", "WebFetch", "WebSearch", "Skill"],
+        tools=["Read", "Glob", "Grep", "LS", "code_intelligence", "WebFetch", "WebSearch"],
         permission_mode="plan",
         model="inherit",
     ),
@@ -143,8 +143,17 @@ BUILTIN_AGENT_DEFINITIONS: tuple[AgentDefinition, ...] = (
         ),
         source="built-in",
         base_dir="built-in",
-        tools=["*"],
-        disallowed_tools=["Edit", "Write", "NotebookEdit"],
+        tools=[
+            "Read",
+            "Glob",
+            "Grep",
+            "LS",
+            "code_intelligence",
+            "Bash",
+            "WebFetch",
+            "WebSearch",
+        ],
+        disallowed_tools=["Edit", "Write"],
         model="inherit",
     ),
 )
@@ -191,21 +200,26 @@ def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
 
 def _parse_agent_values(frontmatter: dict[str, Any]) -> dict[str, Any]:
     raw_tools = _split_tool_list(frontmatter.get("tools"))
-    allowed_agent_types = None
+    allowed_agent_types: list[str] | None = None
     if raw_tools:
+        collected_types: list[str] = []
+        allow_all_agents = False
         for tool_spec in raw_tools:
             alias = tool_spec.strip()
-            if alias == "Agent" or alias == "Task":
-                allowed_agent_types = []
+            if alias in {"*", "Agent", "Task", "AgentTool", "agent_tool", "task_delegate"}:
+                allow_all_agents = True
                 break
-            if alias.startswith("Agent(") and alias.endswith(")"):
-                inside = alias[len("Agent(") : -1]
-                allowed_agent_types = [part.strip() for part in inside.split(",") if part.strip()]
-                break
-            if alias.startswith("Task(") and alias.endswith(")"):
-                inside = alias[len("Task(") : -1]
-                allowed_agent_types = [part.strip() for part in inside.split(",") if part.strip()]
-                break
+            if (alias.startswith("Agent(") or alias.startswith("Task(")) and alias.endswith(")"):
+                prefix_len = len("Agent(") if alias.startswith("Agent(") else len("Task(")
+                inside = alias[prefix_len:-1]
+                for part in inside.split(","):
+                    cleaned = part.strip()
+                    if cleaned and cleaned not in collected_types:
+                        collected_types.append(cleaned)
+        if allow_all_agents:
+            allowed_agent_types = []
+        elif collected_types:
+            allowed_agent_types = collected_types
 
     model_raw = frontmatter.get("model")
     model = None
@@ -576,21 +590,61 @@ def get_configured_agent_name(cwd: str | Path) -> str | None:
     return agent if isinstance(agent, str) and agent.strip() else None
 
 
+def _iter_agent_settings_paths(cwd: str | Path) -> list[Path]:
+    """Collect settings files from managed/user/project/local scopes."""
+    from koder_agent.harness.managed_settings import managed_settings_path
+    from koder_agent.harness.paths import harness_home_dir
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved not in seen and path.is_file():
+            seen.add(resolved)
+            candidates.append(path)
+
+    _add(managed_settings_path())
+    _add(harness_home_dir() / "settings.json")
+
+    current = Path(cwd).resolve()
+    home = Path.home().resolve()
+    project_dirs: list[Path] = []
+    while True:
+        project_dirs.append(current)
+        if current == home or current.parent == current:
+            break
+        if (current / ".git").exists():
+            break
+        current = current.parent
+
+    for directory in reversed(project_dirs):
+        _add(directory / ".koder" / "settings.json")
+        _add(directory / ".koder" / "settings.local.json")
+    return candidates
+
+
 def get_denied_agent_names(cwd: str | Path) -> set[str]:
-    settings = load_agent_settings(cwd)
-    permissions = settings.get("permissions")
-    if not isinstance(permissions, dict):
-        return set()
-    deny = permissions.get("deny")
-    if not isinstance(deny, list):
-        return set()
     denied: set[str] = set()
-    for item in deny:
-        if not isinstance(item, str):
+    for path in _iter_agent_settings_paths(cwd):
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
             continue
-        stripped = item.strip()
-        if stripped.startswith("Agent(") and stripped.endswith(")"):
-            denied.add(stripped[len("Agent(") : -1].strip())
+        if not isinstance(settings, dict):
+            continue
+        permissions = settings.get("permissions")
+        if not isinstance(permissions, dict):
+            continue
+        deny = permissions.get("deny")
+        if not isinstance(deny, list):
+            continue
+        for item in deny:
+            if not isinstance(item, str):
+                continue
+            stripped = item.strip()
+            if stripped.startswith("Agent(") and stripped.endswith(")"):
+                denied.add(stripped[len("Agent(") : -1].strip())
     return denied
 
 
@@ -608,6 +662,8 @@ def _project_agent_dirs(cwd: Path) -> list[Path]:
         if git_dir.exists():
             break
         current = current.parent
+    # Outermost first so nearest subdirectory wins under last-write-wins merging.
+    dirs.reverse()
     return dirs
 
 
@@ -696,6 +752,12 @@ def get_agent_definitions(
     cli_agents_json: dict[str, Any] | None = None,
     settings_origin: str | Path | None = None,
 ) -> AgentDefinitionsResult:
+    if cli_agents_json is None:
+        from .runtime_context import get_cli_agents_json
+
+        scoped_cli = get_cli_agents_json()
+        if isinstance(scoped_cli, dict):
+            cli_agents_json = scoped_cli
     cwd_path = Path(cwd).resolve()
     plugin_root_path = (
         normalize_plugin_root(plugin_root) if plugin_root is not None else get_plugin_root()
@@ -792,7 +854,7 @@ def filter_tools_for_agent_definition(agent_definition: AgentDefinition, tools) 
         "Glob": {"glob_search"},
         "Grep": {"grep_search"},
         "LS": {"list_directory"},
-        "Bash": {"run_shell", "shell_output", "shell_kill", "git_command"},
+        "Bash": {"run_shell", "run_powershell", "shell_output", "shell_kill", "git_command"},
         "WebFetch": {"web_fetch"},
         "WebSearch": {"web_search"},
         "Skill": {"get_skill"},

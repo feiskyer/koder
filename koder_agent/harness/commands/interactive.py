@@ -5177,7 +5177,11 @@ Koder understands your codebase, edits files with your permission, and runs loca
         if selected is None:
             return "fork: general-purpose agent is unavailable."
         current_main_agent = getattr(_scheduler, "agent_definition", None)
-        if current_main_agent is not None and current_main_agent.tools is not None:
+        if (
+            current_main_agent is not None
+            and current_main_agent.tools is not None
+            and "*" not in current_main_agent.tools
+        ):
             allowed_types = current_main_agent.allowed_agent_types
             if allowed_types is None:
                 return "fork: spawning subagents is not allowed for the active session agent."

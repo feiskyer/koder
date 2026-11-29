@@ -72,7 +72,7 @@ async def test_live_session_events_use_active_workspace_oauth(
         def mark_response_start(self):
             pass
 
-    async def create_agent(tools, *, name, model_override=None):
+    async def create_agent(tools, *, name, model_override=None, **_kwargs):
         observed.append((current_workspace_owner(), asyncio.get_running_loop()))
         return Agent(
             name=name,
