@@ -28,7 +28,8 @@ def _find_at_trigger(text: str) -> int | None:
 
     A valid trigger is ``@`` preceded by whitespace or at position 0.
     We scan backwards from the end of *text* and stop at the first
-    whitespace boundary — so only the *last* ``@`` token is considered.
+    whitespace boundary — except inside an unclosed quoted mention
+    (``@"path with spaces``) on the current line.
     """
     i = len(text) - 1
     while i >= 0:
@@ -38,8 +39,17 @@ def _find_at_trigger(text: str) -> int | None:
                 return i
             return None
         if ch in (" ", "\t", "\n"):
-            return None
+            break
         i -= 1
+
+    # Handle an unclosed quoted path on the current line: `@"my file`
+    line_start = text.rfind("\n") + 1
+    line = text[line_start:]
+    idx = line.rfind('@"')
+    if idx != -1 and (idx == 0 or line[idx - 1] in (" ", "\t")):
+        after_quote = line[idx + 2 :]
+        if '"' not in after_quote:
+            return line_start + idx
     return None
 
 
@@ -118,6 +128,10 @@ class AtMentionCompleter(Completer):
     def update_mcp_resources(self, resources: list[tuple[str, str]]) -> None:
         """Replace the MCP resource list used for completions."""
         self._mcp_resources = resources
+
+    def update_cwd(self, cwd: Path) -> None:
+        """Update the working directory used for path-style completions."""
+        self._cwd = Path(cwd)
 
     def get_completions(
         self, document: Document, complete_event: CompleteEvent

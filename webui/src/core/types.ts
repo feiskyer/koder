@@ -193,9 +193,22 @@ export interface Activity {
   retry?: { attempt: number; max: number } | null;
 }
 
+export type CompletionKind =
+  | "command"
+  | "skill"
+  | "mcp_prompt"
+  | "agent"
+  | "mcp_resource"
+  | "file"
+  | "dir"
+  | "session"
+  | "shell_history"
+  | "shell_path";
+
 export interface Command {
   name: string;
   description: string;
+  kind?: CompletionKind;
 }
 
 export type Mode =
@@ -256,6 +269,7 @@ export interface Completion {
   start: number;
   display: string;
   meta: string;
+  kind?: CompletionKind;
 }
 
 export interface Bootstrap {

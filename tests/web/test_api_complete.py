@@ -39,8 +39,108 @@ async def test_slash_command_and_skill_completions(api):
 
     resp_skill = await api.post("/api/complete", json={"text": "/deploy"})
     assert resp_skill.status == 200
-    skill_items = (await resp_skill.json())["items"]
-    assert any(item["text"] == "deploy-check" for item in skill_items)
+    skill_body = await resp_skill.json()
+    skill_items = skill_body["items"]
+    assert any(item["text"] == "deploy-check" and item["kind"] == "skill" for item in skill_items)
+    assert skill_body["exact"] is False
+
+    # Case-insensitive & substring fallback surfaces skills containing the query
+    resp_sub = await api.post("/api/complete", json={"text": "/CHECK"})
+    assert resp_sub.status == 200
+    sub_items = (await resp_sub.json())["items"]
+    assert any(item["text"] == "deploy-check" and item["kind"] == "skill" for item in sub_items)
+
+    # Exact slash command sets `exact: true` while still offering longer completions
+    resp_exact = await api.post("/api/complete", json={"text": "/status"})
+    assert resp_exact.status == 200
+    exact_body = await resp_exact.json()
+    assert exact_body["exact"] is True
+    assert any(
+        item["text"] == "statusline" and item["kind"] == "command" for item in exact_body["items"]
+    )
+
+    # Catalog endpoint exposes both commands and skills with kinds
+    resp_cat = await api.get("/api/complete/commands")
+    assert resp_cat.status == 200
+    catalog = (await resp_cat.json())["commands"]
+    by_name = {entry["name"]: entry for entry in catalog}
+    assert by_name["status"]["kind"] == "command"
+    assert by_name["deploy-check"]["kind"] == "skill"
+
+
+@pytest.mark.asyncio
+async def test_slash_completion_exposes_large_skill_libraries_without_truncation(api):
+    skill_dir = api.project / ".koder" / "skills"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(45):
+        (skill_dir / f"zskill-{idx:02d}.md").write_text(
+            f"---\nname: zskill-{idx:02d}\ndescription: Skill {idx}\n---\n\nBody.\n",
+            encoding="utf-8",
+        )
+
+    resp = await api.post("/api/complete", json={"text": "/"})
+    assert resp.status == 200
+    items = (await resp.json())["items"]
+    names = {item["text"] for item in items}
+    assert "zskill-00" in names
+    assert "zskill-44" in names
+    assert len(items) > 45
+
+
+@pytest.mark.asyncio
+async def test_at_mention_quoted_paths_and_denied_agents(api):
+    (api.project / "my notes file.md").write_text("# Notes\n", encoding="utf-8")
+    settings_dir = api.project / ".koder"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    (settings_dir / "settings.json").write_text(
+        '{"permissions": {"deny": ["Agent(Explore)"]}}\n',
+        encoding="utf-8",
+    )
+
+    resp_agents = await api.post("/api/complete", json={"text": "@"})
+    assert resp_agents.status == 200
+    items = (await resp_agents.json())["items"]
+    assert not any(item["text"] == "@Explore " for item in items)
+    assert any(item["kind"] == "agent" for item in items)
+
+    resp_quoted = await api.post("/api/complete", json={"text": 'read @"my notes'})
+    assert resp_quoted.status == 200
+    quoted_items = (await resp_quoted.json())["items"]
+    assert any(
+        item["text"] == '@"my notes file.md" ' and item["kind"] == "file" for item in quoted_items
+    )
+
+
+@pytest.mark.asyncio
+async def test_shell_history_completions_from_payload_and_stored_session(api):
+    from koder_agent.core.session import EnhancedSQLiteSession
+
+    sid = "shell-hist-session"
+    session = EnhancedSQLiteSession(session_id=sid)
+    try:
+        await session.add_items(
+            [
+                {"role": "user", "content": "!pytest -q"},
+                {"role": "user", "content": "plain message"},
+                {"role": "user", "content": "!git status"},
+            ]
+        )
+    finally:
+        session.close()
+
+    resp_stored = await api.post("/api/complete", json={"text": "!", "session": sid})
+    assert resp_stored.status == 200
+    stored_items = (await resp_stored.json())["items"]
+    assert [item["text"] for item in stored_items[:2]] == ["git status", "pytest -q"]
+    assert all(item["kind"] == "shell_history" for item in stored_items[:2])
+
+    resp_client = await api.post(
+        "/api/complete",
+        json={"text": "!git", "history": ["!git diff", "!git log --oneline"]},
+    )
+    assert resp_client.status == 200
+    client_items = (await resp_client.json())["items"]
+    assert [item["text"] for item in client_items[:2]] == ["git log --oneline", "git diff"]
 
 
 @pytest.mark.asyncio

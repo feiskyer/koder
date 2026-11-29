@@ -67,3 +67,57 @@ async def test_a_mode_chosen_while_planning_applies_when_the_plan_is_left():
     assert reply["ok"]
     assert service.mode is PermissionMode.DEFAULT  # Still planning.
     assert handler._pre_plan_permission_mode is PermissionMode.DONT_ASK
+
+
+@pytest.mark.asyncio
+async def test_complete_rpc_tags_kinds_and_supports_skills_mcp_and_shell_history(tmp_path):
+    from koder_agent.core.file_index import ProjectFileIndex
+    from koder_agent.harness.commands.registry import CommandRegistry
+
+    (tmp_path / "alpha.py").write_text("x = 1\n", encoding="utf-8")
+    channel = _Channel()
+    handler = SimpleNamespace(
+        registry=CommandRegistry.with_defaults(),
+        plan_mode_service=SimpleNamespace(is_plan_mode=lambda: False),
+        _pre_plan_permission_mode=PermissionMode.DEFAULT,
+    )
+    commands = {
+        "status": "Show status",
+        "code-review": "Review current diff",
+        "mcp__docs__search": "Search MCP docs",
+    }
+    prompt = WebPrompt(
+        channel,
+        commands,
+        file_index=ProjectFileIndex(cwd=tmp_path),
+        agents=[("Explore", "Explore codebase")],
+        command_handler=handler,
+    )
+    assert prompt.at_completer is not None
+    prompt.at_completer.update_mcp_resources([("docs:file://guide.md", "Guide")])
+    prompt.remember_input("!git status")
+
+    slash_reply = await _rpc(prompt, channel, "complete", text="/")
+    assert slash_reply["ok"]
+    slash_by_name = {item["text"]: item for item in slash_reply["value"]}
+    assert slash_by_name["status"]["kind"] == "command"
+    assert slash_by_name["code-review"]["kind"] == "skill"
+    assert slash_by_name["mcp__docs__search"]["kind"] == "mcp_prompt"
+
+    # Substring fallback finds `code-review` on `/review`
+    sub_reply = await _rpc(prompt, channel, "complete", text="/review")
+    assert sub_reply["ok"]
+    assert any(item["text"] == "code-review" for item in sub_reply["value"])
+
+    # `@` returns agents, MCP resources, and files with semantic kinds
+    at_reply = await _rpc(prompt, channel, "complete", text="@")
+    assert at_reply["ok"]
+    at_kinds = {item["kind"] for item in at_reply["value"]}
+    assert {"agent", "mcp_resource", "file"} <= at_kinds
+
+    # `!` combines extra_history (resumed session) and live history
+    bang_reply = await _rpc(prompt, channel, "complete", text="!", history=["!pytest -q"])
+    assert bang_reply["ok"]
+    texts = [item["text"] for item in bang_reply["value"]]
+    assert texts[:2] == ["git status", "pytest -q"]
+    assert all(item["kind"] == "shell_history" for item in bang_reply["value"][:2])

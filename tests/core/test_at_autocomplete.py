@@ -50,6 +50,12 @@ class TestFindAtTrigger:
     def test_empty_string(self):
         assert _find_at_trigger("") is None
 
+    def test_unclosed_quoted_path_with_spaces(self):
+        assert _find_at_trigger('check @"my docs/file') == 6
+
+    def test_closed_quoted_path_does_not_retrigger(self):
+        assert _find_at_trigger('check @"my docs/file" next') is None
+
 
 # ---------------------------------------------------------------------------
 # _fuzzy_score
