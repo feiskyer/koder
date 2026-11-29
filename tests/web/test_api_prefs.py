@@ -18,6 +18,24 @@ async def test_prefs_start_empty_and_round_trip_through_the_home_directory(api):
 
 
 @pytest.mark.asyncio
+async def test_prefs_round_trip_theme_config(api):
+    theme_config = {
+        "mode": "system",
+        "lightTheme": "claude-light",
+        "darkTheme": "tokyo-night",
+        "accent": "#2563eb",
+        "contrast": "high",
+        "overrides": {"--paper": "#ffffff"},
+    }
+    saved = await api.put("/api/prefs", json={"prefs": {"themeConfig": theme_config}})
+
+    assert saved.status == 200
+    stored = json.loads((api.home / ".koder" / "web.json").read_text())
+    assert stored["themeConfig"] == theme_config
+    assert (await (await api.get("/api/prefs")).json())["prefs"]["themeConfig"] == theme_config
+
+
+@pytest.mark.asyncio
 async def test_prefs_refuse_what_is_not_an_object_or_is_too_large(api):
     wrong = await api.put("/api/prefs", json={"prefs": ["a"]})
     large = await api.put("/api/prefs", json={"prefs": {"blob": "x" * 70_000}})

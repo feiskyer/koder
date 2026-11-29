@@ -7,16 +7,24 @@
     <title>Koder</title>
     <link rel="icon" href="/seal.svg" type="image/svg+xml" />
     <script>
-      // Apply the stored theme and language before first paint.
+      // Apply the stored theme config and language before first paint.
       (function () {
         try {
-          var theme = localStorage.getItem("koder.theme") || "system";
-          var dark = theme === "dark" || (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
-          document.documentElement.dataset.theme = dark ? "dark" : "light";
+          var raw = localStorage.getItem("koder.themeConfig");
+          var cfg = raw ? JSON.parse(raw) : null;
+          var mode = (cfg && cfg.mode) || localStorage.getItem("koder.theme") || "system";
+          var dark = mode === "dark" || (mode === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+          var root = document.documentElement;
+          root.dataset.theme = dark ? "dark" : "light";
+          root.dataset.palette = dark
+            ? (cfg && cfg.darkTheme) || "lacquer"
+            : (cfg && cfg.lightTheme) || "paper";
+          root.dataset.contrast = cfg && cfg.contrast === "high" ? "high" : "normal";
           var lang = localStorage.getItem("koder.lang") || (navigator.language || "en");
-          document.documentElement.lang = /^zh/i.test(lang) ? "zh-CN" : "en";
+          root.lang = /^zh/i.test(lang) ? "zh-CN" : "en";
         } catch (_) {
           document.documentElement.dataset.theme = "light";
+          document.documentElement.dataset.palette = "paper";
         }
       })();
     </script>

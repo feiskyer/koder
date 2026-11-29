@@ -5,8 +5,8 @@ import { setPrefs, type Detail } from "../core/prefs";
 import { navigate, sessionPath } from "../core/router";
 import { chordFor, printChord, type CommandId } from "../core/shortcuts";
 import { store, useStore } from "../core/store";
-import { setTheme } from "../core/theme";
-import { defineMessages, setLang, t } from "../i18n";
+import { ALL_THEMES, selectTheme, setTheme } from "../core/theme";
+import { defineMessages, setLang, t, useLang } from "../i18n";
 import { SECTIONS, settingsPath } from "./settings";
 
 const m = defineMessages(
@@ -23,6 +23,9 @@ const m = defineMessages(
     normal: "Normal",
     thinking: "Thinking",
     verbose: "Verbose",
+    themeMode: "Color mode",
+    light: "Light",
+    dark: "Dark",
   },
   {
     automations: "自动化",
@@ -37,6 +40,9 @@ const m = defineMessages(
     normal: "常规",
     thinking: "思考",
     verbose: "详尽",
+    themeMode: "色彩模式",
+    light: "亮色",
+    dark: "暗色",
   },
 );
 
@@ -59,6 +65,7 @@ interface Props {
 
 /** One place to reach a session, a command or an action by typing. */
 export function Palette({ current, onClose, onShortcuts }: Props) {
+  const lang = useLang();
   const sessions = useStore((s) => s.index);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
@@ -92,12 +99,19 @@ export function Palette({ current, onClose, onShortcuts }: Props) {
         hint: "",
         run: () => setPrefs({ detail }),
       })),
-      ...(["system", "light", "dark"] as const).map((theme) => ({
-        key: `a:theme:${theme}`,
+      ...(["system", "light", "dark"] as const).map((mode) => ({
+        key: `a:mode:${mode}`,
         group: t("palette.actions"),
-        label: `${t("settings.theme")}: ${t(`settings.theme.${theme}`)}`,
+        label: `${m("themeMode")}: ${t(`settings.theme.${mode}`)}`,
         hint: "",
-        run: () => setTheme(theme),
+        run: () => setTheme(mode),
+      })),
+      ...ALL_THEMES.map((spec) => ({
+        key: `a:theme:${spec.id}`,
+        group: t("palette.actions"),
+        label: `${t("settings.theme")}: ${lang === "zh" ? spec.labelZh : spec.label}`,
+        hint: `${m(spec.polarity)} · ${lang === "zh" ? spec.taglineZh : spec.tagline}`,
+        run: () => selectTheme(spec.id),
       })),
       { key: "a:en", group: t("palette.actions"), label: `${t("settings.language")}: English`, hint: "", run: () => setLang("en") },
       { key: "a:zh", group: t("palette.actions"), label: `${t("settings.language")}: 简体中文`, hint: "", run: () => setLang("zh") },
@@ -148,7 +162,7 @@ export function Palette({ current, onClose, onShortcuts }: Props) {
       .sort((a, b) => a.score - b.score || a.index - b.index)
       .slice(0, 60)
       .map((item) => item.entry);
-  }, [sessions, current, query, onShortcuts]);
+  }, [sessions, current, query, onShortcuts, lang]);
 
   useEffect(() => setActive(0), [query]);
   useEffect(() => {

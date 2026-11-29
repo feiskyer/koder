@@ -294,7 +294,7 @@ export function Terminal({ cwd, onInsert }: { cwd: string; onInsert?: (text: str
     });
     themeObserver.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme", "data-size"],
+      attributeFilter: ["data-theme", "data-palette", "data-contrast", "style", "data-size"],
     });
 
     scheduleFit();
