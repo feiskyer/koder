@@ -4,15 +4,12 @@
 
 import {
   ChevronRight,
-  RefreshCw,
   Send,
   Square,
-  Terminal as TerminalIcon,
   Users,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText, http } from "../../core/http";
-import { target } from "../../core/tools";
 import type { AgentRow, Block, ToolBlock } from "../../core/types";
 import { defineMessages, t, useLang, type MessageKey } from "../../i18n";
 import { Markdown } from "../../ui/Markdown";
@@ -25,7 +22,6 @@ const m = defineMessages(
     tabTasks: "Tasks",
     tabTeam: "Team",
     tabLabel: "Agents workspace view",
-    refresh: "Refresh",
     agentTools: "{count} tools",
     agentNone: "No sub-agents in this session yet.",
     loadingTranscript: "Loading transcript…",
@@ -61,7 +57,6 @@ const m = defineMessages(
     tabTasks: "后台任务",
     tabTeam: "团队",
     tabLabel: "代理工作区视图",
-    refresh: "刷新",
     agentTools: "{count} 次工具调用",
     agentNone: "此会话尚未运行子代理。",
     loadingTranscript: "加载子转录中…",
@@ -176,9 +171,17 @@ interface MergedAgent {
   toolUses: number;
   detail?: string | null;
   answer?: string | null;
+  hasTranscript: boolean;
 }
 
-const BG_TOOL_NAMES = new Set([
+const RUNTIME_TOOL_NAMES = new Set([
+  "agent_tool",
+  "task_delegate",
+  "run_shell",
+  "shell",
+  "bash",
+  "shell_output",
+  "shell_kill",
   "task_output",
   "task_stop",
   "agent_output",
@@ -190,16 +193,125 @@ const BG_TOOL_NAMES = new Set([
   "send_message",
 ]);
 
-function isBackgroundTaskTool(block: Block): block is ToolBlock {
-  if (block.kind !== "tool") return false;
-  if (BG_TOOL_NAMES.has(block.name)) return true;
-  if (
-    (block.name === "run_shell" || block.name === "shell" || block.name === "bash") &&
-    block.inputs?.run_in_background
-  ) {
-    return true;
+const SHELL_TOOL_NAMES = new Set(["run_shell", "shell", "bash"]);
+const SHELL_ID_RE = /shell_id:\s*([A-Za-z0-9_-]+)/i;
+const SHELL_STATUS_RE = /\n?\[status\]:\s*([A-Za-z0-9_-]+)/i;
+const SHELL_EXIT_RE = /\n?\[exit_code\]:\s*(-?\d+)/i;
+const SINGLE_DELEGATE_RE =
+  /^Delegated task '[^']*' (?:completed successfully|is awaiting approval):\n\n/;
+const MULTI_DELEGATE_RE = /(?:^|\n)## Task (\d+):[^\n]*\n\n/;
+
+function safeJsonObject(raw?: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
   }
-  return false;
+}
+
+function parseDelegatedAnswers(output: string, count: number): Map<number, string> {
+  const answers = new Map<number, string>();
+  if (!output) return answers;
+  if (count === 1) {
+    const match = SINGLE_DELEGATE_RE.exec(output);
+    if (match) answers.set(0, output.slice(match[0].length).trim());
+    return answers;
+  }
+  const parts = output.split(MULTI_DELEGATE_RE);
+  for (let index = 1; index < parts.length - 1; index += 2) {
+    const num = Number(parts[index]);
+    if (Number.isInteger(num) && num >= 1) {
+      answers.set(num - 1, parts[index + 1].trim());
+    }
+  }
+  return answers;
+}
+
+function formatAgentLabel(agentType: string, description: string, fallback: string): string {
+  const cleanType = agentType.trim();
+  const cleanDesc = description.trim();
+  if (cleanType && cleanDesc && !cleanDesc.startsWith(`${cleanType} ·`)) {
+    return `${cleanType} · ${cleanDesc}`;
+  }
+  return cleanDesc || cleanType || fallback;
+}
+
+function stripShellMeta(output: string): { text: string; status?: string; exitCode?: number } {
+  let status: string | undefined;
+  let exitCode: number | undefined;
+  let text = output;
+  const statusMatch = SHELL_STATUS_RE.exec(text);
+  if (statusMatch) {
+    status = statusMatch[1].toLowerCase();
+    text = text.replace(SHELL_STATUS_RE, "");
+  }
+  const exitMatch = SHELL_EXIT_RE.exec(text);
+  if (exitMatch) {
+    exitCode = Number(exitMatch[1]);
+    text = text.replace(SHELL_EXIT_RE, "");
+  }
+  text = text.trim();
+  if (text === "(no new output)" || text === "(no remaining output)") {
+    text = "";
+  }
+  return { text, status, exitCode };
+}
+
+function extractHistoricalShells(blocks: Block[]): BgTask[] {
+  const shells = new Map<string, BgTask>();
+  const order: string[] = [];
+
+  for (const block of blocks) {
+    if (block.kind !== "tool") continue;
+    const tool = block as ToolBlock;
+    if (SHELL_TOOL_NAMES.has(tool.name) && tool.inputs?.run_in_background) {
+      const idMatch = tool.output ? SHELL_ID_RE.exec(tool.output) : null;
+      const shellId = idMatch?.[1] || tool.call_id || tool.id;
+      const command = typeof tool.inputs.command === "string" ? tool.inputs.command : tool.name;
+      if (!shells.has(shellId)) order.push(shellId);
+      shells.set(shellId, {
+        id: shellId,
+        kind: "shell",
+        title: command,
+        status: tool.status === "failed" ? "failed" : tool.status === "running" ? "running" : "completed",
+        exit_code: null,
+        output: "",
+        can_stop: false,
+      });
+    } else if (tool.name === "shell_output" && typeof tool.inputs?.shell_id === "string") {
+      const shell = shells.get(tool.inputs.shell_id);
+      if (!shell || !tool.output) continue;
+      const parsed = stripShellMeta(tool.output);
+      if (parsed.status) shell.status = parsed.status;
+      if (parsed.exitCode !== undefined) shell.exit_code = parsed.exitCode;
+      if (parsed.text) {
+        shell.output = shell.output ? `${shell.output}\n${parsed.text}` : parsed.text;
+      }
+    } else if (tool.name === "shell_kill" && typeof tool.inputs?.shell_id === "string") {
+      const shell = shells.get(tool.inputs.shell_id);
+      if (!shell) continue;
+      shell.status = "terminated";
+      if (tool.output) {
+        const cleaned = tool.output.replace(/^Shell\s+\S+\s+terminated\.\n?/i, "");
+        const parsed = stripShellMeta(cleaned);
+        if (parsed.exitCode !== undefined) shell.exit_code = parsed.exitCode;
+        if (parsed.text) {
+          shell.output = shell.output ? `${shell.output}\n${parsed.text}` : parsed.text;
+        }
+      }
+    }
+  }
+
+  return order
+    .reverse()
+    .map((shellId) => shells.get(shellId))
+    .filter((item): item is BgTask => Boolean(item));
 }
 
 const KNOWN_STATUSES = new Set([
@@ -298,15 +410,6 @@ function SubagentDrawer({
       <div className="agent-transcript-meta mono">
         <span>{detail?.session_id || agentId}</span>
         <span className="agent-transcript-actions">
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={m("refresh")}
-            title={m("refresh")}
-            onClick={() => void fetchDetail()}
-          >
-            <RefreshCw size={12} strokeWidth={1.75} />
-          </button>
           {rawTail && <CopyButton text={rawTail} />}
           {onClose && (
             <button type="button" className="btn btn-quiet agent-close-btn" onClick={onClose}>
@@ -364,10 +467,12 @@ interface Props {
   id: string;
   blocks: Block[];
   cwd: string | null;
+  idle?: boolean;
+  revision?: number;
   onCommand?: (command: string) => void;
 }
 
-export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
+export function AgentsPanel({ id, blocks, cwd, idle = true, revision = 0, onCommand }: Props) {
   useLang();
   const [subTab, setSubTab] = useState<SubTab>("subagents");
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
@@ -406,9 +511,21 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
     if (teamRes.status === "fulfilled") setTeams(teamRes.value.teams ?? []);
   }, [id]);
 
+  const runtimeSignal = useMemo(() => {
+    let signal = `${blocks.length}`;
+    for (const block of blocks) {
+      if (block.kind === "agents") {
+        signal += `|a:${block.id}:${block.agents.map((a) => `${a.agent_id}:${a.status}:${a.tool_uses}`).join(",")}`;
+      } else if (block.kind === "tool" && RUNTIME_TOOL_NAMES.has(block.name)) {
+        signal += `|t:${block.id}:${block.status}:${block.output?.length ?? 0}`;
+      }
+    }
+    return signal;
+  }, [blocks]);
+
   useEffect(() => {
     void loadAll();
-  }, [loadAll, blocks.length]);
+  }, [loadAll, runtimeSignal, idle, revision]);
 
   const hasLiveWork = useMemo(() => {
     if (liveTasks.some((task) => task.status === "running" || task.status === "in_progress")) return true;
@@ -417,11 +534,12 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
     return false;
   }, [liveTasks, teams, apiSubagents]);
 
+  const shouldPoll = !idle || hasLiveWork;
   useEffect(() => {
-    if (!hasLiveWork) return;
-    const timer = window.setInterval(() => void loadAll(), 2200);
+    if (!shouldPoll) return;
+    const timer = window.setInterval(() => void loadAll(), 2000);
     return () => window.clearInterval(timer);
-  }, [hasLiveWork, loadAll]);
+  }, [shouldPoll, loadAll]);
 
   // Auto-scroll expanded task output when live updates arrive.
   useEffect(() => {
@@ -430,37 +548,148 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
     }
   }, [liveTasks, expandedTask]);
 
-  // Merge inline block subagents and persisted subagent records.
-  const { mergedAgents, legacyTaskBlocks } = useMemo(() => {
+  // Merge live inline subagents, persisted subagent records, and historical tool calls.
+  const mergedAgents = useMemo(() => {
     const out: MergedAgent[] = [];
     const seen = new Set<string>();
-    const legacy: ToolBlock[] = [];
+    const coveredCallIds = new Set<string>();
+    const apiById = new Map<string, SubagentRecord>();
+    for (const rec of apiSubagents) {
+      apiById.set(rec.id, rec);
+      apiById.set(rec.session_id, rec);
+    }
 
     for (let index = blocks.length - 1; index >= 0; index -= 1) {
       const block = blocks[index];
       if (block.kind === "agents") {
+        if (block.call_id) coveredCallIds.add(block.call_id);
         for (const agent of block.agents as AgentRow[]) {
           if (seen.has(agent.agent_id)) continue;
           seen.add(agent.agent_id);
+          const rec = apiById.get(agent.agent_id);
+          if (rec) {
+            seen.add(rec.id);
+            seen.add(rec.session_id);
+          }
+          const hasTranscript = Boolean(
+            rec || agent.agent_id.startsWith("agent-") || agent.agent_id.startsWith("subagent-"),
+          );
           out.push({
             key: `${block.id}:${agent.agent_id}`,
-            agentId: agent.agent_id,
+            agentId: rec?.id || agent.agent_id,
+            sessionId: rec?.session_id || (agent.agent_id.startsWith("subagent-") ? agent.agent_id : undefined),
             label: agent.label,
             status: agent.status,
             currentTool: agent.current_tool,
             toolUses: agent.tool_uses,
             detail: agent.detail,
-            answer: agent.answer || block.result,
+            answer: agent.answer || block.result || rec?.output_tail,
+            hasTranscript,
           });
         }
-      } else if (isBackgroundTaskTool(block)) {
-        legacy.push(block);
+      }
+    }
+
+    for (let index = blocks.length - 1; index >= 0; index -= 1) {
+      const block = blocks[index];
+      if (block.kind !== "tool") continue;
+      if (block.call_id && coveredCallIds.has(block.call_id)) continue;
+
+      if (block.name === "agent_tool") {
+        const parsed = safeJsonObject(block.output);
+        const agentId = typeof parsed?.agent_id === "string" ? parsed.agent_id : "";
+        const sessionId = typeof parsed?.session_id === "string" ? parsed.session_id : "";
+        const lookupKey = agentId || sessionId;
+        if (lookupKey && seen.has(lookupKey)) continue;
+
+        const rec = lookupKey ? apiById.get(lookupKey) : undefined;
+        if (rec) {
+          seen.add(rec.id);
+          seen.add(rec.session_id);
+        }
+        if (agentId) seen.add(agentId);
+        if (sessionId) seen.add(sessionId);
+
+        const inputDesc = typeof block.inputs?.description === "string" ? block.inputs.description : "";
+        const parsedDesc = typeof parsed?.description === "string" ? parsed.description : "";
+        const agentType =
+          (typeof parsed?.agent_type === "string" ? parsed.agent_type : "") ||
+          (typeof block.inputs?.subagent_type === "string" ? block.inputs.subagent_type : "") ||
+          rec?.profile ||
+          "";
+        const label = formatAgentLabel(
+          agentType,
+          inputDesc || parsedDesc || (rec?.description && rec.description !== rec.id ? rec.description : ""),
+          lookupKey || "agent",
+        );
+        const rawStatus =
+          rec?.state ||
+          (parsed?.status === "error"
+            ? "failed"
+            : parsed?.status === "awaiting_approval"
+              ? "awaiting_approval"
+              : parsed?.status === "async_launched" || parsed?.status === "async_resumed"
+                ? "completed"
+                : block.status);
+        const answer =
+          (typeof parsed?.result === "string" && parsed.result) ||
+          (typeof parsed?.error === "string" && parsed.error) ||
+          rec?.output_tail ||
+          block.output ||
+          null;
+
+        out.push({
+          key: `tool:${block.id}`,
+          agentId: rec?.id || agentId || sessionId || block.call_id || block.id,
+          sessionId: rec?.session_id || sessionId || undefined,
+          label,
+          status: rawStatus,
+          toolUses: 0,
+          detail: rec?.summary,
+          answer,
+          hasTranscript: Boolean(rec || agentId || sessionId),
+        });
+      } else if (block.name === "task_delegate") {
+        const rawTasks = block.inputs?.tasks;
+        const taskList = Array.isArray(rawTasks)
+          ? rawTasks
+          : rawTasks && typeof rawTasks === "object"
+            ? [rawTasks]
+            : [];
+        const answers = parseDelegatedAnswers(block.output || "", taskList.length || 1);
+        if (taskList.length === 0) {
+          out.push({
+            key: `delegate:${block.id}`,
+            agentId: block.call_id || block.id,
+            label: "task_delegate",
+            status: block.status,
+            toolUses: 0,
+            answer: block.output || null,
+            hasTranscript: false,
+          });
+        } else {
+          for (let taskIndex = taskList.length - 1; taskIndex >= 0; taskIndex -= 1) {
+            const entry = taskList[taskIndex] as Record<string, unknown>;
+            const desc = typeof entry?.description === "string" ? entry.description : `Task ${taskIndex + 1}`;
+            const agentType = typeof entry?.agent_type === "string" ? entry.agent_type : "";
+            out.push({
+              key: `delegate:${block.id}:${taskIndex}`,
+              agentId: `${block.call_id || block.id}:${taskIndex}`,
+              label: formatAgentLabel(agentType, desc, `Task ${taskIndex + 1}`),
+              status: block.status,
+              toolUses: 0,
+              answer: answers.get(taskIndex) || (taskList.length === 1 ? block.output : null),
+              hasTranscript: false,
+            });
+          }
+        }
       }
     }
 
     for (const rec of apiSubagents) {
       if (seen.has(rec.id) || seen.has(rec.session_id)) continue;
       seen.add(rec.id);
+      seen.add(rec.session_id);
       out.push({
         key: `rec:${rec.id}`,
         agentId: rec.id,
@@ -470,11 +699,24 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
         toolUses: 0,
         detail: rec.summary,
         answer: rec.output_tail,
+        hasTranscript: true,
       });
     }
 
-    return { mergedAgents: out, legacyTaskBlocks: legacy };
+    return out;
   }, [blocks, apiSubagents]);
+
+  // Merge live worker tasks with historical background shells reconstructed from transcript blocks.
+  const mergedTasks = useMemo(() => {
+    const out: BgTask[] = [...liveTasks];
+    const seenIds = new Set(liveTasks.map((task) => task.id));
+    for (const shell of extractHistoricalShells(blocks)) {
+      if (seenIds.has(shell.id)) continue;
+      seenIds.add(shell.id);
+      out.push(shell);
+    }
+    return out;
+  }, [liveTasks, blocks]);
 
   const handleStopTask = async (task: BgTask) => {
     if (stopping) return;
@@ -515,7 +757,7 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
     return lanes.filter((lane) => lane.items.length > 0);
   }, [activeTeam]);
 
-  const tasksTotal = liveTasks.length || legacyTaskBlocks.length;
+  const tasksTotal = mergedTasks.length;
   const teamCount = teams.length ? activeTeam?.tasks.length || teams.length : 0;
 
   return (
@@ -540,15 +782,6 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
           ]}
           onChange={setSubTab}
         />
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label={m("refresh")}
-          title={m("refresh")}
-          onClick={() => void loadAll()}
-        >
-          <RefreshCw size={13} strokeWidth={1.75} />
-        </button>
       </div>
 
       {subTab === "subagents" && (
@@ -587,16 +820,33 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
                       </span>
                     </button>
                     {agent.detail && !isOpen && <p className="quiet agent-detail">{agent.detail}</p>}
-                    {isOpen && (
-                      <SubagentDrawer
-                        sessionId={id}
-                        agentId={agent.sessionId || agent.agentId}
-                        label={agent.label}
-                        status={agent.status}
-                        fallbackBody={agent.answer}
-                        cwd={cwd}
-                      />
-                    )}
+                    {isOpen &&
+                      (agent.hasTranscript ? (
+                        <SubagentDrawer
+                          sessionId={id}
+                          agentId={agent.sessionId || agent.agentId}
+                          label={agent.label}
+                          status={agent.status}
+                          fallbackBody={agent.answer}
+                          cwd={cwd}
+                        />
+                      ) : (
+                        <div className="agent-transcript">
+                          <div className="agent-transcript-meta mono">
+                            <span>{agent.label}</span>
+                            {agent.answer && <CopyButton text={agent.answer} />}
+                          </div>
+                          <div className="subagent-stream">
+                            {agent.answer ? (
+                              <div className="subagent-fallback">
+                                <Markdown source={agent.answer} />
+                              </div>
+                            ) : (
+                              <p className="quiet">{m("noTranscript")}</p>
+                            )}
+                          </div>
+                        </div>
+                      ))}
                   </li>
                 );
               })}
@@ -614,11 +864,11 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
               </button>
             </div>
           )}
-          {liveTasks.length === 0 && legacyTaskBlocks.length === 0 ? (
+          {mergedTasks.length === 0 ? (
             <p className="quiet">{m("tasksNone")}</p>
           ) : (
             <ul className="agent-list agent-tree">
-              {liveTasks.map((task) => {
+              {mergedTasks.map((task) => {
                 const isOpen = expandedTask === task.id;
                 const dotStatus = normalizeDotStatus(task.status);
                 return (
@@ -680,43 +930,6 @@ export function AgentsPanel({ id, blocks, cwd, onCommand }: Props) {
                   </li>
                 );
               })}
-              {liveTasks.length === 0 &&
-                legacyTaskBlocks.map((task) => {
-                  const key = `bg:${task.id}`;
-                  const isOpen = expandedTask === key;
-                  const sub = target(task);
-                  return (
-                    <li key={key} className="agent-node">
-                      <button
-                        type="button"
-                        className="agent-row-btn"
-                        aria-expanded={task.output ? isOpen : undefined}
-                        onClick={() => task.output && setExpandedTask(isOpen ? null : key)}
-                      >
-                        <ChevronRight
-                          size={12}
-                          strokeWidth={2}
-                          className="agent-chev"
-                          data-open={isOpen || undefined}
-                          style={{ opacity: task.output ? 1 : 0.25 }}
-                        />
-                        <TerminalIcon size={12} strokeWidth={1.75} aria-hidden />
-                        <span className="bg-task-name mono">{task.name}</span>
-                        {sub && <span className="bg-task-sub mono">{sub}</span>}
-                        <span className="mono agent-state">{statusText(task.status)}</span>
-                      </button>
-                      {isOpen && task.output && (
-                        <div className="agent-transcript">
-                          <div className="agent-transcript-meta mono">
-                            <span>{task.call_id ?? task.name}</span>
-                            <CopyButton text={task.output} />
-                          </div>
-                          <pre className="agent-answer">{task.output}</pre>
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
             </ul>
           )}
         </section>

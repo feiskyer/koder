@@ -1345,6 +1345,7 @@ class AgentService:
         seed_layout: PromptLayout | None = None,
         fork_prefix: ForkPrefix | None = None,
         skill_request=None,
+        session_id: str | None = None,
     ) -> str:
         self._ensure_open()
         with agent_session_scope(None):
@@ -1359,6 +1360,7 @@ class AgentService:
                     display_label=display_label,
                     fork_prefix=fork_prefix,
                     skill_request=skill_request,
+                    session_id=session_id,
                 )
             )
         self._sync_tasks.add(task)
@@ -1386,6 +1388,7 @@ class AgentService:
         seed_layout: PromptLayout | None = None,
         fork_prefix: ForkPrefix | None = None,
         skill_request=None,
+        session_id: str | None = None,
     ) -> str:
         effective_cwd = str(cwd) if cwd is not None else None
         from koder_agent.harness.sandbox_settings import inherited_settings_origin
@@ -1393,7 +1396,6 @@ class AgentService:
         settings_origin = inherited_settings_origin(cwd or get_execution_cwd())
         worktree_service: WorktreeService | None = None
         worktree_created = None
-        session_id = None
         paused = False
         if agent_definition.isolation == "worktree" and cwd is not None:
             cwd_path = Path(cwd).resolve()
@@ -1414,7 +1416,7 @@ class AgentService:
                 agent_service_scope(self),
                 deferred_tool_scope(),
             ):
-                session_id = f"subagent-sync-{uuid.uuid4().hex[:8]}"
+                session_id = session_id or f"subagent-sync-{uuid.uuid4().hex[:8]}"
                 display_identity = _sync_display_identity(
                     agent_definition,
                     session_id,
