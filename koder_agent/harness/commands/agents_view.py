@@ -25,10 +25,8 @@ def _agent_file_path(agent: AgentDefinition) -> str | None:
 
 
 def _agent_tools_display(agent: AgentDefinition) -> str:
-    if agent.tools is None:
+    if agent.tools is None or not agent.tools:
         return "all"
-    if not agent.tools:
-        return "none"
     return ", ".join(agent.tools)
 
 
@@ -87,6 +85,8 @@ def render_agent_details(matches: list[AgentDefinition], *, requested_name: str)
             lines.append(f"path: {file_path}")
         lines.append(f"description: {agent.when_to_use}")
         lines.append(f"tools: {_agent_tools_display(agent)}")
+        if agent.disallowed_tools:
+            lines.append(f"disallowed_tools: {', '.join(agent.disallowed_tools)}")
         lines.append(f"model: {agent.model or 'inherit'}")
         if agent.permission_mode:
             lines.append(f"permission_mode: {agent.permission_mode}")

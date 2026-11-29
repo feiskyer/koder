@@ -135,9 +135,10 @@ def _cron_for_seconds(seconds: int) -> str:
                     "unsupported schedule: this @every interval cannot be represented as a 5-field cron expression."
                 )
             return "0 * * * *" if hours == 1 else f"0 */{hours} * * *"
-        if hours == 24:
+        if hours % 24 == 0:
             days = hours // 24
-            return "0 0 * * *" if days == 1 else f"0 0 */{days} * *"
+            if 1 <= days <= 31:
+                return "0 0 * * *" if days == 1 else f"0 0 */{days} * *"
 
     raise LoopSpecError(
         "unsupported schedule: this @every interval cannot be represented as a 5-field cron expression."
