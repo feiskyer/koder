@@ -82,5 +82,7 @@ List surviving findings as markdown, most severe first, within the level's cap:
     to call).
   - Verdict: CONFIRMED or PLAUSIBLE (high effort only).
 
-If nothing survives, output exactly `(none)`. An empty review is a valid result;
-padding it with style commentary makes the real findings harder to trust.
+If nothing survives, report `(none)` as the findings body (followed by any
+required runner verdict line if appended below). An empty review is a valid
+result; padding it with style commentary makes the real findings harder to
+trust.

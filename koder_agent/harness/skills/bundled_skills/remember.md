@@ -5,7 +5,9 @@ argument_hint: "<what to remember>"
 ---
 
 Save the following to persistent memory: $ARGUMENTS
-If that is empty, ask what should be remembered before writing anything.
+If no explicit argument was passed (or `$ARGUMENTS` is empty/unexpanded), use
+the durable fact, preference, or correction from the user's current request;
+only ask the user to clarify if it is genuinely unclear what should be saved.
 
 Done means: the fact lives in exactly one memory file, `MEMORY.md` points to it, and no
 existing memory contradicts or duplicates it.

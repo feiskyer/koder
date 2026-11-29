@@ -269,12 +269,20 @@ class SkillRestrictions:
             git_args = args.get("command", "")
             if not isinstance(git_args, str):
                 return False
+            # Normalize optional leading "git " prefix on both command and pattern
+            # to match git_command() and PermissionService normalization.
+            norm_args = git_args.strip()
+            if norm_args.startswith("git "):
+                norm_args = norm_args[4:].lstrip()
+            norm_pattern = pattern.strip()
+            if norm_pattern.startswith("git "):
+                norm_pattern = norm_pattern[4:].lstrip()
             # ``git_command`` runs a single ``git <args>`` invocation, but the
             # args string can still smuggle chained commands (``status; rm -rf /``)
             # if consumed by a shell. Reject any segment that does not match the
             # pattern, and reject operators/substitutions the pattern didn't
             # account for -- same defense as the shell matcher below.
-            return _command_matches_pattern(git_args, pattern)
+            return _command_matches_pattern(norm_args, norm_pattern)
         except (json.JSONDecodeError, TypeError, AttributeError):
             return False
 

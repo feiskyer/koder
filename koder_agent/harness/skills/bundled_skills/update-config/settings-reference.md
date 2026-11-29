@@ -8,6 +8,8 @@
 | `~/.koder/settings.json` | JSON | hooks, permissions, statusLine, sandbox, disableAllHooks | user, all projects |
 | `.koder/settings.json` | JSON | same keys, committed to git | project, team-wide |
 | `.koder/settings.local.json` | JSON | same keys, gitignored | project, this machine only |
+| `~/.koder/permissions.json` | JSON | persisted interactive "always allow" rules (`PermissionStore`) | user |
+| `~/.koder/hook-project-approvals.json` | JSON | SHA-256 trust approvals for project/local hooks (managed via `/hooks approve`) | user |
 | `/env` / `~/.koder/session-env/<session-id>.sh` | shell exports | session-scoped environment variables for the active session and child commands | session |
 | `~/.koder/managed-settings.json` | JSON | managed hooks and sandbox/disableAllHooks policy | local policy, inspect only |
 
@@ -83,6 +85,9 @@ for known schema keys can raise validation errors.
 
 - JSON check: `python3 -c "import json; json.load(open('<file>'))"` via run_shell.
 - YAML must load cleanly.
+- Hook config changes in `.koder/settings.json` or `.koder/settings.local.json`
+  are skipped until the user approves their current digest via `/hooks review`
+  and `/hooks approve <digest>`.
 - Model/provider config and the permission hierarchy are generally resolved at
   session/runtime setup, so they need a new session. Hooks, sandbox, and
   statusLine are read by their runtime helpers when invoked. `/env` applies to

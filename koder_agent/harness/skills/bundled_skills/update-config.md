@@ -39,6 +39,10 @@ prefer tabs") belong in memory. Typical mappings:
 For hook changes, verify event names against `HOOK_EVENTS` in
 `koder_agent/harness/hooks/runtime.py`. Matchers use Koder tool names
 (`run_shell`, `edit_file`); `*` or an empty matcher matches everything.
+Project-scoped hooks in `.koder/settings.json` or `.koder/settings.local.json`
+stay inactive until the user approves their digest interactively with
+`/hooks review` and `/hooks approve <digest>` — always remind the user to run
+that step after editing project hooks.
 
 ## Where things live
 
