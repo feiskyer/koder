@@ -1,4 +1,4 @@
-"""``/api/personalization``: output style, terminal theme and status line."""
+"""``/api/personalization``: terminal theme and status line."""
 
 import json
 
@@ -15,13 +15,6 @@ def _stored(client):
     return json.loads(_user_settings(client).read_text())
 
 
-def _write_style(folder, name, description, body="Answer briefly."):
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"{name}.md").write_text(
-        f"---\nname: {name}\ndescription: {description}\n---\n{body}\n"
-    )
-
-
 async def _get(client, **query):
     response = await client.get("/api/personalization", params=query)
     assert response.status == 200, await response.text()
@@ -35,80 +28,9 @@ async def test_nothing_configured_reads_as_the_defaults(api):
     assert payload == {
         "cwd": str(api.project.resolve()),
         "settings": {"path": str(_user_settings(api)), "exists": False, "error": None},
-        "styles": [],
-        "style": None,
-        "style_missing": False,
         "theme": "adaptive",
         "statusLine": {"user": None, "effective": None},
     }
-
-
-@pytest.mark.asyncio
-async def test_styles_come_from_the_user_and_the_project_and_the_project_wins(api):
-    _write_style(api.home / ".koder" / "output-styles", "Terse", "Short answers.")
-    _write_style(api.home / ".koder" / "output-styles", "Reviewer", "From the user.")
-    _write_style(api.project / ".koder" / "output-styles", "Reviewer", "From the project.")
-    (api.home / ".koder" / "output-styles" / "bare.md").write_text("No frontmatter at all.\n")
-
-    payload = await _get(api, cwd=str(api.project))
-
-    assert [(item["name"], item["source"]) for item in payload["styles"]] == [
-        ("bare", "user"),
-        ("Reviewer", "project"),
-        ("Terse", "user"),
-    ]
-    reviewer = payload["styles"][1]
-    assert reviewer["description"] == "From the project."
-    assert reviewer["path"].endswith("/project/.koder/output-styles/Reviewer.md")
-    assert payload["styles"][0]["description"] == ""
-
-
-@pytest.mark.asyncio
-async def test_a_style_is_chosen_by_name_and_cleared_with_null(api):
-    from koder_agent.harness.output_styles import load_active_output_style_name
-
-    _write_style(api.home / ".koder" / "output-styles", "Terse", "Short answers.")
-    _user_settings(api).write_text('{"hooks": {}, "outputStyle": {"theme": "dark"}}')
-
-    chosen = await api.patch("/api/personalization", json={"style": "terse"})
-    payload = await chosen.json()
-
-    assert chosen.status == 200, payload
-    assert payload["style"] == "Terse" and payload["style_missing"] is False
-    assert _stored(api) == {"hooks": {}, "outputStyle": {"theme": "dark", "style": "Terse"}}
-    assert load_active_output_style_name() == "Terse"
-
-    cleared = await api.patch("/api/personalization", json={"style": None})
-
-    assert cleared.status == 200 and (await cleared.json())["style"] is None
-    assert _stored(api) == {"hooks": {}, "outputStyle": {"theme": "dark"}}
-
-
-@pytest.mark.asyncio
-async def test_a_project_style_needs_the_project_it_lives_in(api, tmp_path):
-    _write_style(api.project / ".koder" / "output-styles", "Reviewer", "From the project.")
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-
-    refused = await api.patch(
-        "/api/personalization", json={"style": "Reviewer", "cwd": str(elsewhere)}
-    )
-    accepted = await api.patch(
-        "/api/personalization", json={"style": "Reviewer", "cwd": str(api.project)}
-    )
-
-    assert refused.status == 400 and "Reviewer" in (await refused.json())["error"]
-    assert accepted.status == 200 and _stored(api)["outputStyle"]["style"] == "Reviewer"
-
-
-@pytest.mark.asyncio
-async def test_a_saved_style_whose_file_is_gone_is_reported_as_missing(api):
-    _user_settings(api).parent.mkdir()
-    _user_settings(api).write_text('{"outputStyle": {"style": "Pirate"}}')
-
-    payload = await _get(api)
-
-    assert payload["style"] == "Pirate" and payload["style_missing"] is True
 
 
 @pytest.mark.asyncio
@@ -198,9 +120,7 @@ async def test_a_project_status_line_is_reported_as_the_effective_one(api):
         {"cwd": "/"},
         {"theme": "sepia"},
         {"theme": ["dark"]},
-        {"style": ""},
-        {"style": 7},
-        {"style": "x" * 300},
+        {"style": "terse"},
         {"statusLine": "echo hi"},
         {"statusLine": {}},
         {"statusLine": {"command": "   "}},
@@ -222,9 +142,12 @@ async def test_invalid_changes_are_refused_without_writing(api, body):
 
 @pytest.mark.asyncio
 async def test_one_invalid_part_stops_the_whole_change(api):
-    response = await api.patch("/api/personalization", json={"theme": "dark", "style": "nope"})
+    response = await api.patch(
+        "/api/personalization",
+        json={"theme": "dark", "statusLine": {"command": "echo hi", "padding": -1}},
+    )
 
-    assert response.status == 400 and "nope" in (await response.json())["error"]
+    assert response.status == 400 and "padding" in (await response.json())["error"]
     assert not _user_settings(api).exists()
 
 
@@ -236,7 +159,7 @@ async def test_a_damaged_settings_file_is_reported_and_never_replaced(api):
     payload = await _get(api)
     refused = await api.patch(
         "/api/personalization",
-        json={"theme": "dark", "statusLine": {"command": "echo hi"}, "style": None},
+        json={"theme": "dark", "statusLine": {"command": "echo hi"}},
     )
 
     assert "JSON" in payload["settings"]["error"] and payload["theme"] == "adaptive"
@@ -246,21 +169,21 @@ async def test_a_damaged_settings_file_is_reported_and_never_replaced(api):
 
 @pytest.mark.asyncio
 async def test_other_settings_survive_every_kind_of_change(api):
-    _write_style(api.home / ".koder" / "output-styles", "Terse", "Short answers.")
+    _user_settings(api).parent.mkdir(parents=True, exist_ok=True)
     _user_settings(api).write_text(
         json.dumps({"permissions": {"allow": ["run_shell(ls)"]}, "sandbox": {"enabled": True}})
     )
 
     response = await api.patch(
         "/api/personalization",
-        json={"style": "Terse", "theme": "dark", "statusLine": {"command": "echo hi"}},
+        json={"theme": "dark", "statusLine": {"command": "echo hi"}},
     )
 
     assert response.status == 200, await response.text()
     assert _stored(api) == {
         "permissions": {"allow": ["run_shell(ls)"]},
         "sandbox": {"enabled": True},
-        "outputStyle": {"style": "Terse", "theme": "dark"},
+        "outputStyle": {"theme": "dark"},
         "statusLine": {"type": "command", "command": "echo hi", "padding": 0},
     }
 

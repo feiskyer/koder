@@ -1252,7 +1252,7 @@ def _startup_issue_line(onboarding_steps: list[str], mcp_issues: int) -> Text | 
     from koder_agent.ui.copy import plural
     from koder_agent.ui.theme import rich_style
 
-    command = "/mcp" if mcp_issues else "/onboarding"
+    command = "/mcp" if mcp_issues else "/doctor"
     return Text(f"⚠ {plural(count, 'startup issue')} · {command}", style=rich_style("warning"))
 
 

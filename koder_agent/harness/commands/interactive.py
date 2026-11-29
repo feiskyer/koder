@@ -10,7 +10,6 @@ import subprocess
 import sys
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -23,7 +22,7 @@ from rich.table import Table
 from koder_agent.auth.client_integration import map_provider_to_oauth
 from koder_agent.config import get_config, get_config_manager
 from koder_agent.core.keybindings import DEFAULT_KEYBINDINGS, KeybindingManager
-from koder_agent.core.session import EnhancedSQLiteSession, migrate_legacy_sessions
+from koder_agent.core.session import EnhancedSQLiteSession
 from koder_agent.core.terminal_reflow import next_output_active, print_reflowable
 from koder_agent.core.usage_collector import (
     ADVISOR,
@@ -55,7 +54,6 @@ from koder_agent.harness.agents.teams.runtime import (
     resolve_teammate_mode,
 )
 from koder_agent.harness.agents.teams.service import TeamService
-from koder_agent.harness.commands.advisor import run_advisor_review
 from koder_agent.harness.commands.agents_view import (
     render_agent_details,
     render_agent_runtime_summaries,
@@ -69,8 +67,6 @@ from koder_agent.harness.commands.registry import CommandRegistry
 from koder_agent.harness.commands.review_context import session_transcript_from_items
 from koder_agent.harness.commands.workflow_helpers import (
     current_branch,
-    recent_commits,
-    remote_url,
     status_short,
 )
 from koder_agent.harness.config.service import RuntimeConfigService
@@ -86,12 +82,6 @@ from koder_agent.harness.memory.compact import (
     compacted_head_count,
     compacted_prompt_layout,
     llm_compact_messages,
-)
-from koder_agent.harness.output_styles import (
-    discover_output_styles,
-    find_output_style,
-    load_active_output_style_name,
-    save_active_output_style_name,
 )
 from koder_agent.harness.paths import (
     harness_home_dir,
@@ -114,13 +104,6 @@ from koder_agent.harness.reasoning_display import (
     VALID_REASONING_DISPLAY_MODES,
     normalize_reasoning_display_mode,
 )
-from koder_agent.harness.release_notes import (
-    fetch_and_store_changelog,
-    format_release_notes,
-    get_all_release_notes,
-    get_recent_release_note_groups,
-    get_stored_changelog,
-)
 from koder_agent.harness.sandbox_settings import (
     add_excluded_command,
     resolve_sandbox_settings,
@@ -134,12 +117,11 @@ from koder_agent.harness.session_env import (
     set_session_env_var,
 )
 from koder_agent.harness.statusline_settings import (
-    resolve_statusline_config,
     update_user_statusline_config,
 )
 from koder_agent.harness.statusline_setup import auto_configure_statusline_from_shell_prompt
 from koder_agent.harness.tasks.service import TaskService
-from koder_agent.harness.version_info import render_command_version, resolve_runtime_version
+from koder_agent.harness.version_info import resolve_runtime_version
 from koder_agent.harness.voice.service import (
     SUPPORTED_VOICE_PROVIDERS,
     VoiceDictationError,
@@ -274,9 +256,6 @@ def _redact_sensitive_debug_text(text: object) -> str:
 
 InteractiveCommand = Callable[[object, list[str]], Awaitable[str]]
 
-AGENT_COLORS = ("red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan")
-RESET_COLOR_ALIASES = {"default", "reset", "none", "gray", "grey"}
-
 
 def _split_model_selection(model: str) -> tuple[str | None, str]:
     selected = model.strip()
@@ -365,7 +344,6 @@ class HarnessInteractiveCommandHandler:
         self._pre_plan_permission_mode = self.permission_service.mode
         self.teammate_mode_override = teammate_mode
         self.additional_skill_dirs: list[Path] = []
-        self.current_color = "default"
         self.current_theme = _load_output_theme()
         self.vim_enabled = _load_vim_enabled()
         config = get_config()
@@ -389,10 +367,7 @@ class HarnessInteractiveCommandHandler:
             "rename": self._execute_rename,
             "skills": self._execute_skills,
             "plugin": self._execute_plugin,
-            "reload-plugins": self._execute_reload_plugins,
-            "files": self._execute_files,
             "goal": self._execute_goal,
-            "magic-docs": self._execute_magic_docs,
             "diff": self._execute_diff,
             "context": self._execute_context,
             "doctor": self._execute_doctor,
@@ -401,13 +376,11 @@ class HarnessInteractiveCommandHandler:
             "permissions": self._execute_permissions,
             "theme": self._execute_theme,
             "keybindings": self._execute_keybindings,
-            "output-style": self._execute_output_style,
             "usage": self._execute_usage,
             "effort": self._execute_effort,
             "reasoning": self._execute_reasoning,
             "export": self._execute_export,
             "review": self._execute_review,
-            "advisor": self._execute_advisor,
             "brief": self._execute_brief,
             "compact": self._execute_compact,
             "branch": self._execute_branch,
@@ -416,15 +389,11 @@ class HarnessInteractiveCommandHandler:
             "plan": self._execute_plan,
             "hooks": self._execute_hooks,
             "vim": self._execute_vim,
-            "release-notes": self._execute_release_notes,
-            "version": self._execute_version,
             "env": self._execute_env,
             "add-dir": self._execute_add_dir,
             "agents": self._execute_agents,
             "peers": self._execute_peers,
-            "feedback": self._execute_feedback,
             "statusline": self._execute_statusline,
-            "color": self._execute_color,
             "btw": self._execute_btw,
             "sandbox": self._execute_sandbox,
             "vault": self._execute_vault,
@@ -432,8 +401,6 @@ class HarnessInteractiveCommandHandler:
             "fork": self._execute_fork,
             "pr-comments": self._execute_pr_comments,
             "voice": self._execute_voice,
-            "onboarding": self._execute_onboarding,
-            "backfill-sessions": self._execute_backfill_sessions,
             "debug-tool-call": self._execute_debug_tool_call,
         }
         missing = set(self.registry.list_names()) - self.commands.keys()
@@ -703,40 +670,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
             return "init: the init skill is unavailable. Check whether skills are enabled."
         return await self._execute_dynamic_skill(skill, scheduler, _args)
 
-    async def _execute_magic_docs(self, _scheduler, args: list[str]) -> str:
-        from koder_agent.harness.magic_docs import (
-            format_magic_docs_status,
-            refresh_tracked_magic_docs,
-        )
-
-        if args and args[0] not in {"status", "list", "refresh"}:
-            return "Usage: /magic-docs [status|refresh]"
-
-        if args and args[0] == "refresh":
-            results = refresh_tracked_magic_docs(
-                "Manual /magic-docs refresh",
-                "Koder refreshed tracked Magic Docs from the current TUI session.",
-                cwd=Path.cwd(),
-                include_untracked=True,
-            )
-            changed = sum(1 for result in results if result.changed)
-            lines = [
-                "magic_docs: refresh",
-                f"  checked: {len(results)}",
-                f"  updated: {changed}",
-            ]
-            if results:
-                lines.append("  docs:")
-                for result in results:
-                    try:
-                        display_path = result.path.relative_to(Path.cwd())
-                    except ValueError:
-                        display_path = result.path
-                    lines.append(f"    - {display_path}: {result.status} ({result.message})")
-            return "\n".join(lines)
-
-        return format_magic_docs_status(Path.cwd())
-
     async def _execute_clear(self, _scheduler, _args: list[str]) -> str:
         from koder_agent.utils import default_session_local_ms
 
@@ -876,21 +809,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
             lines.append(f"Logs: {log_dir}")
         return "\n".join(lines)
 
-    async def _get_session_color(self, scheduler) -> Optional[str]:
-        session = getattr(scheduler, "session", None) if scheduler is not None else None
-        if session is None:
-            return None
-        if hasattr(session, "get_color"):
-            return await session.get_color()
-        return None
-
-    async def _set_session_color(self, scheduler, color: Optional[str]) -> None:
-        session = getattr(scheduler, "session", None) if scheduler is not None else None
-        if session is None:
-            return
-        if hasattr(session, "set_color"):
-            await session.set_color(color)
-
     async def _get_session_cwd(self, scheduler) -> Optional[str]:
         session = getattr(scheduler, "session", None) if scheduler is not None else None
         if session is None:
@@ -923,9 +841,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
             current_tag = await session.get_tag()
         if current_tag:
             lines.append(f"tag: {current_tag}")
-        current_color = await self._get_session_color(scheduler)
-        if current_color:
-            lines.append(f"color: {current_color}")
         current_cwd = await self._get_session_cwd(scheduler)
         if current_cwd:
             lines.append(f"cwd: {current_cwd}")
@@ -937,7 +852,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
     async def _list_resume_candidates(
         self, *, current_session_id: str | None = None
     ) -> list[tuple[str, str | None]]:
-        from koder_agent.core.session import EnhancedSQLiteSession
 
         sessions = await EnhancedSQLiteSession.list_sessions_with_titles()
         if current_session_id is not None:
@@ -1239,8 +1153,8 @@ Koder understands your codebase, edits files with your permission, and runs loca
             f"configured: {len(entries)}",
             f"development_channels: {'true' if get_has_dev_channels() else 'false'}",
             "runtime: MCP servers that declare channel capability can deliver messages into the active session.",
-            "usage: uv run koder --channels server:<name>",
-            "plugin_usage: uv run koder --channels plugin:<name>@<marketplace>",
+            "usage: koder --channels server:<name>",
+            "plugin_usage: koder --channels plugin:<name>@<marketplace>",
         ]
         if entries:
             lines.append("entries:")
@@ -1272,11 +1186,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 ]
             )
         return "\n".join(lines)
-
-    async def _execute_reload_plugins(self, _scheduler, _args: list[str]) -> str:
-        lifecycle = PluginLifecycleService(self.plugin_root)
-        registry = PluginRegistry.from_lifecycle(lifecycle, include_disabled=True)
-        return f"Reloaded {len(registry.list_names())} plugins."
 
     @staticmethod
     def _extract_tool_argument_path(tool_name: str, payload: object) -> str | None:
@@ -1554,23 +1463,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
             total_removed += removed
             files.append({"path": path, "added": added, "removed": removed})
         return {"files": len(files), "added": total_added, "removed": total_removed}, files
-
-    async def _execute_files(self, _scheduler, _args: list[str]) -> str:
-        if _scheduler is None or not hasattr(_scheduler, "session"):
-            return "No files in context"
-        if not hasattr(_scheduler.session, "get_items"):
-            return "No files in context"
-
-        items = await _scheduler.session.get_items()
-        files = self._collect_context_file_paths(items)
-        if not files:
-            return "No files in context"
-        lines = ["Files in context:"]
-        for display_path in files:
-            absolute_path = (Path.cwd() / display_path).resolve()
-            status = "exists" if absolute_path.exists() else "missing"
-            lines.append(f"- {display_path} ({status})")
-        return "\n".join(lines)
 
     @staticmethod
     def _parse_goal_objective_args(args: list[str]) -> tuple[str, str | None, int | None]:
@@ -2299,129 +2191,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
 
         return "Usage: /keybindings [list|set <action> <key>|unset <action>|reset <action|all>]"
 
-    async def _execute_output_style(self, scheduler, args: list[str]) -> str:
-        if not args or args[0] in {"status", "list"}:
-            session_color = await self._get_session_color(scheduler)
-            current_color = session_color or self.current_color
-            self.current_color = current_color
-            if self.interactive_prompt is not None:
-                self.vim_enabled = self.interactive_prompt.vim_mode_manager.enabled
-            else:
-                self.vim_enabled = _load_vim_enabled()
-            statusline = resolve_statusline_config(Path.cwd())
-            active_style = load_active_output_style_name()
-            lines = [
-                "output-style:",
-                f"theme: {self.current_theme}",
-                f"color: {current_color}",
-                f"vim_mode: {str(self.vim_enabled).lower()}",
-                f"style: {active_style if active_style else 'none'}",
-            ]
-            if statusline is None:
-                lines.append("statusline: not configured")
-            else:
-                lines.append(f"statusline: {statusline.command}")
-                lines.append(f"statusline_source: {statusline.source_path}")
-            lines.append("controls: /theme, /color, /statusline, /vim, /output-style set <name>")
-            return "\n".join(lines)
-
-        action = args[0]
-        if action == "theme":
-            if len(args) < 2:
-                return "Usage: /output-style theme <name>"
-            return await self._execute_theme(scheduler, args[1:])
-        if action == "color":
-            if len(args) < 2:
-                return "Usage: /output-style color <name>"
-            return await self._execute_color(scheduler, args[1:])
-        if action == "statusline":
-            return await self._execute_statusline(scheduler, args[1:])
-        if action == "vim":
-            return await self._execute_vim(scheduler, args[1:])
-        if action in {"styles", "list-styles"}:
-            return self._render_output_styles_listing()
-        if action == "set":
-            if len(args) < 2:
-                return "Usage: /output-style set <name>"
-            return await self._execute_output_style_set(scheduler, " ".join(args[1:]))
-        if action in {"unset", "clear"}:
-            return await self._execute_output_style_set(scheduler, None)
-        if action == "reset":
-            self.current_theme = "adaptive"
-            self.current_color = "default"
-            await self._set_session_color(scheduler, None)
-            self.vim_enabled = False
-            if self.interactive_prompt is not None:
-                self.interactive_prompt.set_vim_mode(False)
-                vim_settings_path = _vim_state_path()
-            else:
-                vim_settings_path = _save_vim_enabled(False)
-            theme_settings_path = _save_output_theme(self.current_theme)
-            style_settings_path = save_active_output_style_name(None)
-            await self._reset_scheduler_agent(scheduler)
-            settings_path = update_user_statusline_config(None)
-            return (
-                "output-style: reset\n"
-                "theme: adaptive\n"
-                "color: default\n"
-                "vim_mode: false\n"
-                "style: none\n"
-                f"theme_settings_path: {theme_settings_path}\n"
-                f"vim_settings_path: {vim_settings_path}\n"
-                f"style_settings_path: {style_settings_path}\n"
-                f"statusline_settings_path: {settings_path}"
-            )
-        return (
-            "Usage: /output-style [status|theme <name>|color <name>|statusline ...|"
-            "vim [on|off]|styles|set <name>|unset|reset]"
-        )
-
-    def _render_output_styles_listing(self) -> str:
-        styles = discover_output_styles(Path.cwd())
-        active = load_active_output_style_name()
-        active_key = active.lower() if active else None
-        lines = ["output-style styles:"]
-        if not styles:
-            lines.append("(no output styles found)")
-            lines.append(
-                "hint: add markdown personas to .koder/output-styles/ or ~/.koder/output-styles/"
-            )
-            return "\n".join(lines)
-        for key in sorted(styles):
-            style = styles[key]
-            marker = "* " if key == active_key else "- "
-            summary = style.description or "(no description)"
-            lines.append(f"{marker}{style.name} [{style.source}]: {summary}")
-        lines.append(f"active: {active if active else 'none'}")
-        return "\n".join(lines)
-
-    async def _execute_output_style_set(self, scheduler, name: Optional[str]) -> str:
-        if name is None:
-            style_settings_path = save_active_output_style_name(None)
-            agent_reloaded = await self._reset_scheduler_agent(scheduler)
-            return (
-                "output-style: style cleared\n"
-                "style: none\n"
-                f"settings_path: {style_settings_path}\n"
-                f"agent_reloaded: {agent_reloaded}"
-            )
-        requested = name.strip()
-        if not requested:
-            return "Usage: /output-style set <name>"
-        style = find_output_style(requested, Path.cwd())
-        if style is None:
-            available = sorted(discover_output_styles(Path.cwd()))
-            available_display = ", ".join(available) if available else "(none)"
-            return f"output-style: unknown style {requested}\navailable: {available_display}"
-        style_settings_path = save_active_output_style_name(style.name)
-        agent_reloaded = await self._reset_scheduler_agent(scheduler)
-        return (
-            f"output-style: style set to {style.name}\n"
-            f"source: {style.source}\n"
-            f"settings_path: {style_settings_path}\n"
-            f"agent_reloaded: {agent_reloaded}"
-        )
-
     async def _execute_usage(self, scheduler, _args: list[str]) -> str:
         if _args not in ([], ["details"]):
             return "Usage: /usage [details]"
@@ -2781,29 +2550,12 @@ Koder understands your codebase, edits files with your permission, and runs loca
         )
         return result.text
 
-    async def _execute_advisor(self, _scheduler, _args: list[str]) -> str:
-        focus = " ".join(_args).strip() or None
-        session_items = None
-        if (
-            _scheduler is not None
-            and hasattr(_scheduler, "session")
-            and hasattr(_scheduler.session, "get_items")
-        ):
-            try:
-                session_items = await _scheduler.session.get_items()
-            except Exception:
-                session_items = None
-        return await run_advisor_review(
-            cwd=Path.cwd(),
-            session_items=session_items,
-            focus=focus,
-            config=self.config_service.load(),
-        )
-
-    async def _execute_brief(self, _scheduler, _args: list[str]) -> str:
+    async def _execute_brief(self, scheduler, _args: list[str]) -> str:
         if _args:
             return "Usage: /brief"
-        return await run_brief(config_service=self.config_service)
+        message = await run_brief(config_service=self.config_service)
+        await self._reset_scheduler_agent(scheduler)
+        return message
 
     @staticmethod
     async def _replace_runtime_session_items(
@@ -3366,36 +3118,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 vim_manager.save()
                 self.vim_enabled = vim_manager.enabled
         return f"vim: {'enabled' if self.vim_enabled else 'disabled'}\nsettings_path: {state_path}"
-
-    async def _execute_release_notes(self, _scheduler, _args: list[str]) -> str:
-        config = self.config_service.load()
-        current_version = resolve_runtime_version()
-        changelog = get_stored_changelog()
-        if not changelog:
-            changelog = fetch_and_store_changelog(timeout_seconds=0.5)
-
-        if changelog:
-            groups = get_recent_release_note_groups(
-                current_version,
-                config.harness.last_release_notes_seen,
-                changelog,
-                max_versions=3,
-            )
-            if not groups:
-                groups = list(reversed(get_all_release_notes(changelog)[-3:]))
-            if groups:
-                if config.harness.last_release_notes_seen != current_version:
-                    config.harness.last_release_notes_seen = current_version
-                    try:
-                        self.config_service.save(config)
-                    except Exception:
-                        pass
-                return format_release_notes(groups)
-
-        return recent_commits(cwd=os.getcwd(), limit=10)
-
-    async def _execute_version(self, _scheduler, _args: list[str]) -> str:
-        return render_command_version()
 
     async def _execute_env(self, _scheduler, _args: list[str]) -> str:
         if _args:
@@ -4096,49 +3818,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
             f"tasks_root: {service.tasks_root}"
         )
 
-    async def _execute_feedback(self, _scheduler, _args: list[str]) -> str:
-        raw_message = " ".join(_args).strip()
-        cwd = str(Path.cwd())
-        repo = remote_url(cwd=cwd)
-        if repo.lower().startswith("error:"):
-            repo = "No git remote configured."
-        branch = current_branch(cwd=cwd)
-        if not raw_message:
-            return "\n".join(
-                [
-                    "feedback: capture and review feedback through the harness runtime.",
-                    "saved: false",
-                    "message: <empty>",
-                    "usage: /feedback <message>",
-                    f"repo: {repo}",
-                    f"branch: {branch}",
-                    f"cwd: {cwd}",
-                ]
-            )
-
-        message = _redact_sensitive_debug_text(raw_message)
-        feedback_path = harness_home_dir() / "feedback" / "feedback.jsonl"
-        feedback_path.parent.mkdir(parents=True, exist_ok=True)
-        record = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "message": message,
-            "cwd": cwd,
-            "repo": repo,
-            "branch": branch,
-            "git_status": _redact_sensitive_debug_text(status_short(cwd=cwd)),
-        }
-        with feedback_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        lines = [
-            "feedback: saved",
-            f"message: {message}",
-            f"repo: {repo}",
-            f"branch: {branch}",
-            f"cwd: {cwd}",
-            f"path: {feedback_path}",
-        ]
-        return "\n".join(lines)
-
     async def _execute_statusline(self, scheduler, _args: list[str]) -> str:
         if _args and _args[0].strip().lower() in {"clear", "delete", "remove", "off", "disable"}:
             settings_path = update_user_statusline_config(None)
@@ -4164,23 +3843,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return await self._execute_dynamic_skill(
             skill, scheduler, ["Configure the Koder statusLine:", *_args]
         )
-
-    async def _execute_color(self, scheduler, _args: list[str]) -> str:
-        color_list = ", ".join(AGENT_COLORS)
-        if not _args or not _args[0].strip():
-            return f"Please provide a color. Available colors: {color_list}, default"
-
-        desired = _args[0].strip().lower()
-        if desired in RESET_COLOR_ALIASES:
-            self.current_color = "default"
-            await self._set_session_color(scheduler, None)
-            return "Session color reset to default"
-        if desired not in AGENT_COLORS:
-            return f'Invalid color "{desired}". Available colors: {color_list}, default'
-
-        self.current_color = desired
-        await self._set_session_color(scheduler, desired)
-        return f"Session color set to: {desired}"
 
     async def _execute_btw(self, _scheduler, _args: list[str]) -> str:
         question = " ".join(_args).strip()
@@ -5386,27 +5048,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
     async def _execute_pr_comments(self, _scheduler, _args: list[str]) -> str:
         return await run_pr_comments(cwd=Path.cwd())
 
-    async def _execute_onboarding(self, _scheduler, _args: list[str]) -> str:
-        from koder_agent.harness.onboarding import check_onboarding_state, get_onboarding_steps
-
-        env = os.environ.copy()
-        session_id = getattr(getattr(_scheduler, "session", None), "session_id", None)
-        if isinstance(session_id, str) and session_id:
-            env.update(load_session_env(session_id))
-        state = check_onboarding_state(Path.cwd(), env=env)
-        steps = get_onboarding_steps(state)
-        if not steps:
-            return "✓ Setup complete! All configuration is in place."
-        lines = ["Setup checklist:"]
-        for i, step in enumerate(steps, 1):
-            lines.append(f"  {i}. {step}")
-        lines.append(
-            f"\nCompleted: API key={'✓' if state.api_key_configured else '✗'}, "
-            f"Model={'✓' if state.model_selected else '✗'}, "
-            f"Workspace={'✓' if state.workspace_trusted else '✗'}"
-        )
-        return "\n".join(lines)
-
     def _collect_tool_call_records(self, items: list[dict]) -> list[dict[str, str]]:
         records: list[dict[str, str]] = []
         for item in items:
@@ -5479,28 +5120,6 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 f"{index}. {record['kind']} {record['name']} id={record['id']} preview={record['preview']}"
             )
         return "\n".join(lines)
-
-    async def _execute_backfill_sessions(self, scheduler, _args: list[str]) -> str:
-        try:
-            session = getattr(scheduler, "session", None) if scheduler is not None else None
-            db_path = getattr(session, "db_path", None) or EnhancedSQLiteSession._resolve_db_path()
-            migrated = await migrate_legacy_sessions(str(db_path))
-            sessions = await EnhancedSQLiteSession.list_sessions_with_titles()
-            lines = ["backfill_sessions:", f"migrated: {migrated}"]
-            if not sessions:
-                lines.append("sessions: 0")
-                return "\n".join(lines)
-            lines.append(f"sessions: {len(sessions)}")
-            for session_id, title in sessions[:20]:
-                title_display = title or "untitled"
-                sid = session_id if session_id else "unknown"
-                lines.append(f"- session_id: {sid}")
-                lines.append(f"  title: {title_display}")
-            if len(sessions) > 20:
-                lines.append(f"  ... and {len(sessions) - 20} more")
-            return "\n".join(lines)
-        except Exception as e:
-            return f"Session listing failed: {e}"
 
     async def _execute_voice(self, _scheduler, _args: list[str]) -> str:
         if _args and _args[0] == "status":

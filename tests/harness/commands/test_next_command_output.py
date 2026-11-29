@@ -55,7 +55,9 @@ def test_help_in_next_prints_clean_view_with_next_keybindings(printed):
 
 def test_help_for_one_command_is_unchanged_in_next(printed):
     handler = HarnessInteractiveCommandHandler()
-    assert _run(handler, "/help hooks") == "/hooks: List configured runtime hooks"
+    assert (
+        _run(handler, "/help hooks") == "/hooks: List and manage trust approvals for runtime hooks"
+    )
     assert printed == []
 
 

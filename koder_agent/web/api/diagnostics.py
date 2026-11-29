@@ -164,12 +164,30 @@ def _doctor_report() -> dict[str, object]:
 
 
 def _doctor_checks(report: dict[str, object]) -> list[dict[str, str]]:
-    """The report as checks: a fact that was read is ``ok``; ripgrep is what can fail."""
-    checks = [
-        {"name": name, "status": "ok", "detail": str(value)}
-        for name, value in report.items()
-        if not name.startswith("ripgrep_")
-    ]
+    """The report as checks: facts are ``ok``; ripgrep and auth can report ``fail``."""
+    checks: list[dict[str, str]] = []
+    for name, value in report.items():
+        if name.startswith("ripgrep_") or name == "setup_steps":
+            continue
+        if name == "auth_configured":
+            checks.append(
+                {
+                    "name": name,
+                    "status": "ok" if value else "fail",
+                    "detail": "true" if value else "false",
+                }
+            )
+            continue
+        if name == "workspace_trusted":
+            checks.append(
+                {
+                    "name": name,
+                    "status": "ok",
+                    "detail": "true" if value else "false",
+                }
+            )
+            continue
+        checks.append({"name": name, "status": "ok", "detail": str(value)})
     if "ripgrep_working" in report:
         checks.append(
             {

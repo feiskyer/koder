@@ -1,10 +1,9 @@
-"""How Koder writes and what its terminal shows: output style, theme and status line.
+"""What Koder's terminal shows: theme and status line.
 
-All three live in the user's ``settings.json`` and are written by the functions
-behind the terminal's ``/output-style``, ``/theme`` and ``/statusline`` commands,
-so both clients store them the same way. An output style is a persona appended
-to the system prompt; the theme and the status line belong to the terminal
-interface and change nothing in the browser.
+Both live in the user's ``settings.json`` and are written by the functions
+behind the terminal's ``/theme`` and ``/statusline`` commands, so both clients
+store them the same way. Both belong to the terminal interface and change
+nothing in the browser.
 """
 
 from __future__ import annotations
@@ -21,20 +20,8 @@ from ..jsonfile import get_path, read_object, settings_file
 
 # The values ``/theme`` accepts; ``adaptive`` follows the terminal.
 THEMES = ("adaptive", "dark", "light")
-MAX_STYLES = 200
-MAX_STYLE_NAME_CHARS = 200
-MAX_DESCRIPTION_CHARS = 400
 MAX_COMMAND_CHARS = 4096
 MAX_PADDING = 200
-
-
-def _style_entry(style: Any) -> dict[str, Any]:
-    return {
-        "name": style.name,
-        "description": style.description[:MAX_DESCRIPTION_CHARS],
-        "source": style.source,
-        "path": str(style.path),
-    }
 
 
 def _stored_status_line(settings: dict[str, Any]) -> dict[str, Any] | None:
@@ -68,37 +55,18 @@ def _effective_status_line(cwd: str) -> dict[str, Any] | None:
 
 
 def _describe(cwd: str) -> dict[str, Any]:
-    from koder_agent.harness.output_styles import (
-        discover_output_styles,
-        load_active_output_style_name,
-    )
-
     path = settings_file("user")
     settings, error = read_object(path)
-    styles = discover_output_styles(cwd)
-    stored = load_active_output_style_name()
-    active = styles.get(stored.lower()) if stored else None
     theme = get_path(settings, "outputStyle.theme")
     return {
         "cwd": cwd,
         "settings": {"path": str(path), "exists": path.exists(), "error": error},
-        "styles": [_style_entry(styles[key]) for key in sorted(styles)[:MAX_STYLES]],
-        "style": active.name if active else stored,
-        "style_missing": bool(stored) and active is None,
         "theme": theme if theme in THEMES else "adaptive",
         "statusLine": {
             "user": _stored_status_line(settings),
             "effective": _effective_status_line(cwd),
         },
     }
-
-
-def _style_change(value: Any) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str) or not value.strip() or len(value) > MAX_STYLE_NAME_CHARS:
-        raise ApiError(400, "`style` must be the name of an output style, or null for none.")
-    return value.strip()
 
 
 def _status_line_change(value: Any) -> dict[str, Any] | None:
@@ -119,8 +87,6 @@ def _status_line_change(value: Any) -> dict[str, Any] | None:
 def _parse_change(body: dict[str, Any]) -> dict[str, Any]:
     """The requested edits, each checked as far as it can be without reading files."""
     change: dict[str, Any] = {}
-    if "style" in body:
-        change["style"] = _style_change(body["style"])
     if "theme" in body:
         if body["theme"] not in THEMES:
             raise ApiError(400, f"`theme` must be one of: {', '.join(THEMES)}.")
@@ -151,22 +117,14 @@ def _save_theme(theme: str) -> None:
 
 
 def _apply(cwd: str, change: dict[str, Any]) -> dict[str, Any]:
-    from koder_agent.harness.output_styles import find_output_style, save_active_output_style_name
     from koder_agent.harness.statusline_settings import update_user_statusline_config
 
-    if change.get("style"):
-        style = find_output_style(change["style"], cwd)
-        if style is None:
-            raise ApiError(400, f"Unknown output style: {change['style']}")
-        change["style"] = style.name
     path = settings_file("user")
     with _locked(path):
         _, error = read_object(path)
         if error:
             # The runtime's writers start from an empty object when the file cannot be read.
             raise ApiError(409, f"{path} cannot be edited until it is repaired: {error}")
-        if "style" in change:
-            save_active_output_style_name(change["style"])
         if "theme" in change:
             _save_theme(change["theme"])
         if "statusLine" in change:

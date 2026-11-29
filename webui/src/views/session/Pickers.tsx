@@ -137,9 +137,6 @@ interface RawConfigSummary {
       reasoning_effort?: string | null;
       small_model?: string | null;
     };
-    harness?: {
-      advisor_model?: string | null;
-    };
   };
   effective?: Record<string, string>;
 }
@@ -159,7 +156,7 @@ export async function readConfigModelSummary(): Promise<ConfigModelSummary> {
   const provider = (modelCfg?.provider || "").trim();
   const seen = new Set<string>();
   const candidates: string[] = [];
-  for (const raw of [effectiveModel, modelCfg?.name, modelCfg?.small_model, data.values?.harness?.advisor_model]) {
+  for (const raw of [effectiveModel, modelCfg?.name, modelCfg?.small_model]) {
     const value = (raw || "").trim();
     if (value && !seen.has(value)) {
       seen.add(value);

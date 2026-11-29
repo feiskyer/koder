@@ -134,6 +134,8 @@ async def test_doctor_returns_the_command_lines_report_as_checks(api, monkeypatc
         "model",
         "provider",
         "permission_mode",
+        "auth_configured",
+        "workspace_trusted",
         "mcp_servers",
         "ripgrep",
     ]
@@ -142,6 +144,7 @@ async def test_doctor_returns_the_command_lines_report_as_checks(api, monkeypatc
     assert checks["model"]["detail"] == "claude-demo"
     assert checks["provider"]["detail"] == "anthropic"
     assert checks["config_path"]["detail"] == str(api.home / ".koder" / "config.yaml")
+    assert checks["auth_configured"]["detail"] == "true"
     assert checks["mcp_servers"]["detail"] == "0"
     assert checks["ripgrep"] == {
         "name": "ripgrep",
@@ -150,7 +153,7 @@ async def test_doctor_returns_the_command_lines_report_as_checks(api, monkeypatc
     }
     # What `koder doctor` prints, as printed.
     assert payload["output"].splitlines()[5:7] == ["model: claude-demo", "provider: anthropic"]
-    assert payload["output"].endswith("ripgrep_path: /usr/bin/rg")
+    assert "ripgrep_path: /usr/bin/rg" in payload["output"]
 
 
 @pytest.mark.asyncio
@@ -165,6 +168,7 @@ async def test_doctor_fails_the_check_it_measured(api, monkeypatch):
     statuses = {check["name"]: check["status"] for check in payload["checks"]}
 
     assert statuses.pop("ripgrep") == "fail"
+    assert statuses.pop("auth_configured") == "fail"
     assert set(statuses.values()) == {"ok"}
     assert payload["checks"][-1]["detail"] == "not found (missing)"
     assert "ripgrep_working: false" in payload["output"]
