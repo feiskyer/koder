@@ -220,7 +220,8 @@ def test_get_skill_reports_missing_when_no_skills(tmp_path, monkeypatch):
     result = invoke_get_skill({"skill_name": "unknown-skill"})
 
     assert "Skill 'unknown-skill' not found. Available skills:" in result
-    assert "batch" in result
+    assert "code-review" in result
+    assert "batch" not in result
 
 
 def test_project_skills_override_user_skills(tmp_path, monkeypatch):

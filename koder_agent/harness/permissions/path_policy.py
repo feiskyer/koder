@@ -206,15 +206,28 @@ def evaluate_path_access(
             reason="path escapes workspace",
         )
 
-    if operation == "write" and _is_memory_file(normalized, root):
+    if operation in ("read", "write") and _is_memory_file(normalized, root):
         return PathAccessDecision(
             path=path,
             normalized_path=str(normalized),
             operation=operation,
             allowed=True,
             requires_approval=False,
-            reason="memory file write allowed",
+            reason=f"memory file {operation} allowed",
         )
+
+    if operation == "read":
+        from koder_agent.harness.skills.bundled import BUNDLED_SKILLS_DIR
+
+        if _path_within(normalized, BUNDLED_SKILLS_DIR.resolve()):
+            return PathAccessDecision(
+                path=path,
+                normalized_path=str(normalized),
+                operation=operation,
+                allowed=True,
+                requires_approval=False,
+                reason="bundled skill reference read allowed",
+            )
 
     in_workspace = any(_path_within(normalized, allowed_root) for allowed_root in roots)
 

@@ -1,7 +1,10 @@
 ---
 name: simplify
 description: Simplify changed code without changing behavior. Use for requested cleanup, not bug review.
+argument_hint: "[branch, ref range, or path]"
 ---
+
+Target scope (optional): $ARGUMENTS
 
 You are improving the **quality** of the changed code, not hunting for bugs.
 Correctness review belongs to the code-review skill. Every fix here preserves

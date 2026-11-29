@@ -54,7 +54,7 @@ need another approval.
 
 Use task_delegate for units whose results you need together, within its
 current batch limit. When you have independent work to do, use agent_tool with
-run_in_background=true; use worktree isolation when separate checkouts are
+`run_in_background=true` and `isolation="worktree"` when separate checkouts are
 needed. Read `${KODER_SKILL_DIR}/batch/worker-brief.md` before writing
 the first brief: it covers what each self-contained brief includes, the
 `UNIT:` status line workers must end with, and how to track and handle

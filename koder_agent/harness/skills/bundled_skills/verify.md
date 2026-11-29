@@ -13,9 +13,9 @@ Distinguish runtime evidence from other useful checks:
 
 - Tests and typecheckers can complement this work, and required repository checks
   still apply, but they do not replace observing the changed runtime path.
-- Importing an internal function and printing its return value. That is a unit test written
-  on the spot; the app never ran. Whatever calls that code ends at a CLI, a server endpoint, or
-  a UI, and that is where to observe.
+- Do not merely import an internal function and print its return value. That is a
+  unit test written on the spot; the app never ran. Whatever calls that code ends
+  at a CLI, a server endpoint, or a UI, and that is where to observe.
 
 ## Establish the change
 
@@ -23,8 +23,8 @@ The diff is ground truth. A commit message, PR body, or $ARGUMENTS is a claim ab
 read both and treat a mismatch as a finding. Find the full range with `git_command`, since a
 branch may hold several commits and the change may be uncommitted:
 
-- `git log --oneline @{u}..` then `git diff @{u}.. --stat` if an upstream is set
-- `git diff main...HEAD --stat` with no upstream, committed against the default branch
+- `git log --oneline @{upstream}..HEAD` then `git diff @{upstream}...HEAD --stat` if an upstream is set
+- `git diff origin/main...HEAD --stat` (or `git diff main...HEAD --stat`) with no upstream, committed against the default branch
 - `git diff HEAD --stat` for uncommitted working-tree changes
 
 State how many commits are in scope and read the full diff, not just the stat. If nothing shows
