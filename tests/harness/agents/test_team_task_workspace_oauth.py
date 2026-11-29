@@ -37,7 +37,7 @@ async def test_task_creation_and_completion_use_workspace_oauth(
     monkeypatch.setattr(OAuthTokens, "is_expired", lambda self, *args: self.access_token == old)
     observed = []
 
-    async def create_agent(tools, *, name, model_override=None):
+    async def create_agent(tools, *, name, model_override=None, **_kwargs):
         observed.append((current_workspace_owner(), asyncio.get_running_loop()))
         return Agent(
             name=name,

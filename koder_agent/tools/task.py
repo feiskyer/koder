@@ -295,17 +295,23 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                             resolve_agent_mcp_server_configs,
                             resolve_agent_model,
                         )
-                        from ..harness.agents.runtime_context import agent_session_scope
+                        from ..harness.agents.hooks import SubagentLifecycleHooks
+                        from ..harness.agents.runtime_context import (
+                            agent_session_scope,
+                        )
                         from ..harness.agents.service import (
                             _cleanup_agent_mcp_servers,
                             _deny_approver,
                         )
+                        from ..harness.plan.mode import PlanModeService
                         from ..utils.async_tasks import run_sync_owned
                         from . import get_all_tools
                         from .permission_context import (
+                            get_tool_permission_context,
                             reset_tool_permission_context,
                             subagent_permission_scope,
                         )
+                        from .plan_mode import plan_service_scope
                         from .todo import get_todo_store
 
                         agent_definitions = get_agent_definitions(cwd=get_execution_cwd())
@@ -332,7 +338,10 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                             selected_agent.handoffs or selected_agent.agent_tools
                         )
 
-                        tools = [tool for tool in get_all_tools() if tool.name != "task_delegate"]
+                        spawning_tools = frozenset({"agent_tool", "task_delegate"})
+                        tools = [
+                            tool for tool in get_all_tools() if tool.name not in spawning_tools
+                        ]
                         if selected_agent is not None:
                             tools = filter_tools_for_agent_definition(selected_agent, tools)
 
@@ -464,11 +473,33 @@ async def _task_delegate_impl(tasks: TaskInput) -> str:
                                 max_turns = selected_agent.max_turns
                             else:
                                 max_turns = get_max_turns()
+                            scoped_plan = PlanModeService()
+                            if (
+                                selected_agent is not None
+                                and selected_agent.permission_mode == "plan"
+                            ):
+                                scoped_plan.enter_plan_mode(permission_mode="plan")
+                            active_perm_ctx = get_tool_permission_context()
+                            lifecycle_hooks = (
+                                SubagentLifecycleHooks(
+                                    agent_definition=selected_agent,
+                                    cwd=get_execution_cwd(),
+                                    wrapped_hooks=display_hooks,
+                                    permission_service=(
+                                        active_perm_ctx.permission_service
+                                        if active_perm_ctx is not None
+                                        else None
+                                    ),
+                                )
+                                if selected_agent is not None
+                                else display_hooks
+                            )
                             # Recorded for the parent session's owner as subagent
                             # requests, outside the parent's own run.
                             with (
+                                plan_service_scope(scoped_plan),
                                 agent_session_scope(delegated_session),
-                                skill_run_scope(display_hooks) as run_hooks,
+                                skill_run_scope(lifecycle_hooks) as run_hooks,
                                 usage_operation(SUBAGENT, agent_run=True),
                                 request_context_scope(prompt_cache),
                                 composition.invocation()

@@ -47,7 +47,7 @@ async def test_teammate_idle_completion_and_shutdown_hooks_use_rebound_parent_oa
     identity = binding.owner.identity
     first_consumer = binding.helper._consumer
 
-    async def hook_agent(tools, *, name, model_override=None):
+    async def hook_agent(tools, *, name, model_override=None, **_kwargs):
         owner = current_workspace_owner()
         hook_owners.append((owner, owner.control.identity))
         hook_consumers.append(oauth_session._consumers.get())

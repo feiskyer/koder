@@ -2315,6 +2315,12 @@ async def run_harness_session_flow(
     ui_output_token = None
     ui_elicitation_token = None
     ui_input_token = None
+    from koder_agent.harness.agents.runtime_context import (
+        reset_cli_agents_json,
+        set_cli_agents_json,
+    )
+
+    cli_agents_token = set_cli_agents_json(cli_agents_json)
 
     exit_summary: list[str] | None = None
     unsent_queue_line: str | None = None
@@ -3346,6 +3352,7 @@ async def run_harness_session_flow(
             unsent_queue_line = _unsent_queue_line(scheduler_state.scheduler)
             exit_summary = await _collect_exit_summary(scheduler_state.scheduler)
     finally:
+        reset_cli_agents_json(cli_agents_token)
         if ui_output_token is not None:
             from koder_agent.ui.output import reset_output
 

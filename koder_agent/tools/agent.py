@@ -382,12 +382,12 @@ async def agent_tool(
     Args:
         description: A short (3-5 word) description of the task.
         prompt: The task for the agent to perform.
-        subagent_type: The type of specialized agent to use (e.g. 'Explore', 'Plan').
+        subagent_type: The type of specialized agent to use (e.g. 'Explore', 'verification', 'general-purpose').
         model: Optional model override ('sonnet', 'opus', 'haiku').
         run_in_background: Set to true to run this agent in the background.
         name: Name for the spawned agent. Makes it addressable via send_message.
         team_name: Team name for spawning within a team context.
-        mode: Permission mode for spawned teammate (e.g. 'plan').
+        mode: Optional permission mode override for the spawned agent (e.g. 'plan').
         isolation: Isolation mode ('worktree' for isolated git worktree).
         context: Context inheritance mode ('fork' to share parent conversation history).
         resume: Existing agent ID or registered name to continue asynchronously.

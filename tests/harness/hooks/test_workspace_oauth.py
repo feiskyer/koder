@@ -61,7 +61,7 @@ async def test_model_hook_refreshes_on_its_workspace_loop(
     monkeypatch.setattr(OAuthTokens, "is_expired", lambda self, *args: self.access_token == old)
     model_loops = []
 
-    async def create_agent(tools, *, name, model_override=None):
+    async def create_agent(tools, *, name, model_override=None, **_kwargs):
         model_loops.append(asyncio.get_running_loop())
         if name == "HookAgent" and len(model_loops) == 1:
             nested = await hooks.dispatch_command_hooks_async(

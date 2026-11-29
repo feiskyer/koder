@@ -770,6 +770,7 @@ def _run_prompt_hook(
     from koder_agent.agentic.agent import create_dev_agent
     from koder_agent.core.usage_collector import HOOK, usage_operation
     from koder_agent.harness.agents.service import _cleanup_agent_mcp_servers
+    from koder_agent.mcp import MCPServerSet
 
     async def _run() -> str:
         hook_prompt = (
@@ -778,7 +779,15 @@ def _run_prompt_hook(
             f"Hook prompt:\n{prompt_text}\n\n"
             f"Hook input JSON:\n{payload_text}"
         )
-        agent = await create_dev_agent([], name="HookPrompt", model_override=model)
+        agent = await create_dev_agent(
+            [],
+            name="HookPrompt",
+            instructions_override=(
+                "You are a hook condition evaluator. Return only valid JSON without tool calls."
+            ),
+            model_override=model,
+            _mcp_servers=MCPServerSet(),
+        )
         try:
             # The hook agent's requests record for the session in scope as its
             # own run, never as requests of the run that dispatched the hook.
@@ -802,6 +811,7 @@ def _run_agent_hook(
     from koder_agent.agentic.agent import create_dev_agent
     from koder_agent.core.usage_collector import HOOK, usage_operation
     from koder_agent.harness.agents.service import _cleanup_agent_mcp_servers
+    from koder_agent.mcp import MCPServerSet
     from koder_agent.tools import get_all_tools
     from koder_agent.tools.skill_context import skill_run_scope
 
@@ -812,12 +822,35 @@ def _run_agent_hook(
             f"Hook prompt:\n{prompt_text}\n\n"
             f"Hook input JSON:\n{payload_text}"
         )
-        tools = [
-            tool
-            for tool in get_all_tools()
-            if tool.name not in {"task_delegate", "todo_read", "todo_write"}
-        ]
-        agent = await create_dev_agent(tools, name="HookAgent", model_override=model)
+        excluded_hook_tools = frozenset(
+            {
+                "agent_tool",
+                "task_delegate",
+                "todo_read",
+                "todo_write",
+                "team_create",
+                "team_delete",
+                "send_message",
+                "cron_create",
+                "cron_delete",
+                "config_tool",
+                "enter_worktree",
+                "exit_worktree",
+                "create_goal",
+                "update_goal",
+            }
+        )
+        tools = [tool for tool in get_all_tools() if tool.name not in excluded_hook_tools]
+        agent = await create_dev_agent(
+            tools,
+            name="HookAgent",
+            instructions_override=(
+                "You are an agent-based hook evaluator. Inspect relevant workspace state "
+                "using the provided tools and return only valid JSON."
+            ),
+            model_override=model,
+            _mcp_servers=MCPServerSet(),
+        )
         try:
             # Recorded like a prompt hook: its own run, for the session in scope.
             with skill_run_scope() as run_hooks, usage_operation(HOOK, agent_run=True):
