@@ -20,7 +20,7 @@
     "marked": "18.2.0",
     "mermaid": "12.3.0",
     "react": "19.1.10",
-    "react-dom": "19.1.10"
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@types/react": "19.3.0",
