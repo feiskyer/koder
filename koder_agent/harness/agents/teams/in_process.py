@@ -129,7 +129,13 @@ class InProcessTeammateRunner:
         hook_identity = hook_control.identity if hook_control is not None else None
         admission = parent_context.team_service if parent_context else self._team_service
         admission.validate_member_name(team_id, name)
-        generation = admission.get(team_id).generation
+        team_record = admission.get(team_id)
+        generation = team_record.generation
+        from koder_agent.harness.agents.runtime_context import get_runtime_agent_session
+
+        parent_session_id = (
+            getattr(get_runtime_agent_session(), "session_id", None) or team_record.lead_session_id
+        )
         permission_mode = (
             "plan"
             if plan_mode_required
@@ -179,6 +185,7 @@ class InProcessTeammateRunner:
             seed_layout=seed_layout,
             team_context_builder=register_member,
             executor=self._guarded_executor(prompt),
+            parent_session_id=parent_session_id,
         )
         assert member_service is not None
 

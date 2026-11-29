@@ -623,7 +623,18 @@ class WebPrompt:
             )
         agent_service = getattr(self._command_handler, "agent_service", None)
         if agent_service is not None:
+            scheduler = self._scheduler()
+            current_session_id = (
+                getattr(getattr(scheduler, "session", None), "session_id", None) or self.session_id
+            )
+            owned_agents = getattr(agent_service, "_owned_agents", ())
             for record in agent_service.list_records():
+                parent_id = getattr(record, "parent_session_id", None)
+                if parent_id is not None:
+                    if not current_session_id or parent_id != current_session_id:
+                        continue
+                elif record.id not in owned_agents:
+                    continue
                 output = agent_service._read_output(record) or ""
                 tasks.append(
                     {

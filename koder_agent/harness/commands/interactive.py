@@ -3575,7 +3575,8 @@ Koder understands your codebase, edits files with your permission, and runs loca
             if action == "create":
                 if len(_args) < 2:
                     return "peers: usage /peers create <team-name>"
-                team_id = service.create_team(_args[1])
+                lead_session_id = getattr(getattr(_scheduler, "session", None), "session_id", None)
+                team_id = service.create_team(_args[1], lead_session_id=lead_session_id)
                 return (
                     "peers: created\n"
                     f"team_id: {team_id}\n"
@@ -3798,12 +3799,16 @@ Koder understands your codebase, edits files with your permission, and runs loca
                         f"pane_id: {pane.pane_id}"
                     )
                 else:
+                    parent_session_id = getattr(
+                        getattr(_scheduler, "session", None), "session_id", None
+                    )
                     record = await self.agent_service.launch_background(
                         agent_definition=selected,
                         prompt=prompt,
                         description=prompt[:80],
                         cwd=Path.cwd(),
                         permission_mode=member_mode,
+                        parent_session_id=parent_session_id,
                     )
                     member = service.add_member(
                         team_id,

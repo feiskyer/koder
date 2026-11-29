@@ -38,6 +38,7 @@ class AgentRecord:
     runtime_owner: str | None = None
     execution_id: str | None = None
     settings_origin: str | None = None
+    parent_session_id: str | None = None
 
     @classmethod
     def create(
@@ -60,6 +61,7 @@ class AgentRecord:
         origin_cwd: str | None = None,
         definition_provenance: dict[str, Any] | None = None,
         settings_origin: str | None = None,
+        parent_session_id: str | None = None,
     ) -> "AgentRecord":
         timestamp = _utc_now_iso()
         return cls(
@@ -82,6 +84,7 @@ class AgentRecord:
             origin_cwd=origin_cwd,
             definition_provenance=definition_provenance,
             settings_origin=settings_origin,
+            parent_session_id=parent_session_id,
         )
 
 

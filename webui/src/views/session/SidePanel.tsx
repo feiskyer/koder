@@ -3,12 +3,15 @@
 // Its width is the reader's to set, and it can split into two panes side by side.
 
 import { Columns2, Maximize2, Minimize2, X } from "lucide-react";
-import { lazy, Suspense, useRef, useState, type ComponentType } from "react";
+import { lazy, Suspense, useRef, type ComponentType } from "react";
 import { setPrefs, usePrefs } from "../../core/prefs";
 import type { Block, Status } from "../../core/types";
 import { defineMessages, useLang } from "../../i18n";
 import { ChangesTab, FilesTab, PlanTab } from "../Inspector";
 import { AgentsPanel } from "./AgentsPanel";
+import { fallbackSecondTab, PANEL_TABS, type PanelTab } from "./panelState";
+
+export { PANEL_TABS, type PanelTab };
 
 const m = defineMessages(
   {
@@ -47,9 +50,6 @@ const m = defineMessages(
   },
 );
 
-export type PanelTab = "plan" | "review" | "files" | "terminal" | "agents" | "browser";
-export const PANEL_TABS: PanelTab[] = ["plan", "review", "files", "terminal", "agents", "browser"];
-
 export interface FileTarget {
   path: string;
   line?: number;
@@ -83,6 +83,10 @@ interface Props {
   id: string;
   tab: PanelTab;
   onTab: (tab: PanelTab) => void;
+  split: boolean;
+  onSplit: (value: boolean) => void;
+  secondTab: PanelTab;
+  onSecondTab: (tab: PanelTab) => void;
   status: Status;
   cwd: string | null;
   home?: string;
@@ -101,18 +105,15 @@ interface Props {
 }
 
 export const MIN_PANEL = 300;
-const SPLIT_KEY = "koder.panel.splitTab";
-
-function defaultSplitTab(primary: PanelTab): PanelTab {
-  const saved = localStorage.getItem(SPLIT_KEY) as PanelTab | null;
-  if (saved && PANEL_TABS.includes(saved) && saved !== primary) return saved;
-  return primary === "terminal" ? "files" : "terminal";
-}
 
 export function SidePanel({
   id,
   tab,
   onTab,
+  split,
+  onSplit,
+  secondTab,
+  onSecondTab,
   status,
   cwd,
   home,
@@ -129,20 +130,13 @@ export function SidePanel({
 }: Props) {
   useLang();
   const prefs = usePrefs();
-  const [split, setSplit] = useState(false);
-  const [secondTab, setSecondTabState] = useState<PanelTab>(() => defaultSplitTab(tab));
   const drag = useRef<{ x: number; width: number } | null>(null);
-
-  const setSecondTab = (next: PanelTab) => {
-    setSecondTabState(next);
-    localStorage.setItem(SPLIT_KEY, next);
-  };
 
   const toggleSplit = () => {
     const next = !split;
-    setSplit(next);
+    onSplit(next);
     if (next) {
-      if (secondTab === tab) setSecondTab(defaultSplitTab(tab));
+      if (secondTab === tab) onSecondTab(fallbackSecondTab(tab));
       // Make room for two readable panes when the panel is narrow.
       if (!maximized && prefs.dockWidth < 680) {
         const limit = Math.max(MIN_PANEL, window.innerWidth - 480);
@@ -261,13 +255,13 @@ export function SidePanel({
                     key={name}
                     role="tab"
                     aria-selected={secondTab === name}
-                    onClick={() => setSecondTab(name)}
+                    onClick={() => onSecondTab(name)}
                   >
                     {m(name)}
                   </button>
                 ))}
               </div>
-              <button className="icon-btn" onClick={() => setSplit(false)} aria-label={m("unsplit")} title={m("unsplit")}>
+              <button className="icon-btn" onClick={() => onSplit(false)} aria-label={m("unsplit")} title={m("unsplit")}>
                 <X size={13} strokeWidth={1.75} />
               </button>
             </div>
