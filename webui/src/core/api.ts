@@ -1,5 +1,5 @@
 import { ApiError, call } from "./http";
-import type { Block, Bootstrap, Completion, SessionItem, Snapshot } from "./types";
+import type { Block, Bootstrap, Command, Completion, SessionItem, Snapshot } from "./types";
 
 export { ApiError };
 
@@ -107,13 +107,23 @@ export const api = {
     call("POST", session(id, "queue"), { op, id: entry, text }),
   rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}) =>
     call<{ value: T }>("POST", session(id, "rpc"), { method, params }).then((r) => r.value),
-  complete: (id: string, text: string) => api.rpc<Completion[]>(id, "complete", { text }),
-  completeGlobal: (text: string, cwd?: string, sessionId?: string) =>
-    call<{ items: Completion[] }>("POST", "/api/complete", {
+  complete: (id: string, text: string, history?: string[]) =>
+    api.rpc<Completion[]>(id, "complete", {
+      text,
+      ...(history?.length ? { history } : {}),
+    }),
+  completeGlobal: (text: string, cwd?: string, sessionId?: string, history?: string[]) =>
+    call<{ items: Completion[]; exact?: boolean }>("POST", "/api/complete", {
       text,
       cwd,
       ...(sessionId ? { session: sessionId } : {}),
-    }).then((r) => r.items),
+      ...(history?.length ? { history } : {}),
+    }),
+  completeCommands: (cwd?: string) =>
+    call<{ commands: Command[] }>(
+      "GET",
+      `/api/complete/commands${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ""}`,
+    ).then((r) => r.commands),
   stop: (id: string) => call("POST", session(id, "stop"), {}),
   changes: (id: string) => call<Changes>("GET", session(id, "changes")),
   fileDiff: (id: string, path: string) =>

@@ -285,12 +285,30 @@ class WebPrompt:
         self.publish_commands()
         self.publish_status()
 
+    def _command_kinds(self) -> dict[str, str]:
+        registry = getattr(self._command_handler, "registry", None)
+        registered = set(registry.list_names()) if registry is not None else None
+        kinds: dict[str, str] = {}
+        for name in self.commands:
+            if name.startswith("mcp__"):
+                kinds[name] = "mcp_prompt"
+            elif registered is None or name in registered:
+                kinds[name] = "command"
+            else:
+                kinds[name] = "skill"
+        return kinds
+
     def publish_commands(self) -> None:
+        kinds = self._command_kinds()
         self.channel.send(
             {
                 "type": "commands",
                 "commands": [
-                    {"name": name, "description": description}
+                    {
+                        "name": name,
+                        "description": description,
+                        "kind": kinds.get(name, "command"),
+                    }
                     for name, description in self.commands.items()
                 ],
                 "agents": [
@@ -298,6 +316,13 @@ class WebPrompt:
                 ],
             }
         )
+
+    def update_agents(self, agents: list[tuple[str, str]]) -> None:
+        self._agents = list(agents)
+        if self.at_completer is not None:
+            self.at_completer.update_agents(self._agents)
+        if self._terminal_host is not None and self._terminal_host._ready:
+            self.publish_commands()
 
     def _scheduler(self) -> Any:
         return getattr(self._scheduler_state, "scheduler", None)
@@ -472,11 +497,42 @@ class WebPrompt:
 
     # -- remote procedure calls ------------------------------------------------
 
-    def _complete(self, text: str) -> list[dict[str, Any]]:
+    def _complete(
+        self, text: str, *, extra_history: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         from prompt_toolkit.completion import CompleteEvent
         from prompt_toolkit.document import Document
 
-        from ..api.complete import session_completions
+        from ..api.complete import (
+            MAX_SHELL_COMPLETIONS,
+            MAX_SLASH_COMPLETIONS,
+            classify_at_completion,
+            collect_shell_completions,
+            collect_slash_completions,
+            session_completions,
+        )
+
+        if not text:
+            return []
+
+        if text == "/" or (text.startswith("/") and " " not in text):
+            return collect_slash_completions(
+                text,
+                self.commands,
+                command_kinds=self._command_kinds(),
+                usage_tracker=self.usage_tracker_skills,
+                turn_running=lambda: self._terminal_host is not None and self._terminal_host.busy,
+                limit=MAX_SLASH_COMPLETIONS,
+            )
+
+        if text.startswith("!"):
+            combined_history = [*(extra_history or ()), *self.history]
+            return collect_shell_completions(
+                text,
+                Path.cwd(),
+                history=combined_history,
+                limit=MAX_SHELL_COMPLETIONS,
+            )
 
         document = Document(text, cursor_position=len(text))
         event = CompleteEvent(completion_requested=True)
@@ -490,20 +546,21 @@ class WebPrompt:
             found.append(item)
             if len(found) >= MAX_COMPLETIONS:
                 return found
-        for completer in (self.slash_completer, self.at_completer, self.shell_completer):
-            if completer is None:
-                continue
-            for completion in completer.get_completions(document, event):
+        if self.at_completer is not None:
+            for completion in self.at_completer.get_completions(document, event):
                 key = (completion.text, completion.start_position)
                 if key in seen:
                     continue
                 seen.add(key)
+                display = _plain(completion.display) or completion.text
+                meta = _plain(completion.display_meta)
                 found.append(
                     {
                         "text": completion.text,
                         "start": completion.start_position,
-                        "display": _plain(completion.display) or completion.text,
-                        "meta": _plain(completion.display_meta),
+                        "display": display,
+                        "meta": meta,
+                        "kind": classify_at_completion(display, meta),
                     }
                 )
                 if len(found) >= MAX_COMPLETIONS:
@@ -513,7 +570,13 @@ class WebPrompt:
     async def _rpc(self, method: str, params: dict[str, Any]) -> Any:
         if method == "complete":
             text = str(params.get("text") or "")[:8192]
-            return await asyncio.to_thread(self._complete, text)
+            raw_history = params.get("history")
+            extra_history = (
+                [str(item) for item in raw_history[-200:] if isinstance(item, str)]
+                if isinstance(raw_history, list)
+                else None
+            )
+            return await asyncio.to_thread(self._complete, text, extra_history=extra_history)
         if method == "status":
             return self._status_payload()
         if method == "refresh":

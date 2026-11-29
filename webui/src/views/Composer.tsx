@@ -20,21 +20,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../core/api";
 import { useCommand } from "../core/commands";
 import { setPrefs, usePrefs } from "../core/prefs";
-import type { Command, Completion, QueueEntry, Status } from "../core/types";
+import type { Command, QueueEntry, Status } from "../core/types";
 import { defineMessages, t, useLang } from "../i18n";
 import { Menu } from "../ui/Menu";
+import { CompletionMenu } from "./composer/CompletionMenu";
 import {
-  applyCompletion,
   fileSize,
-  insertTrigger,
   MAX_FILE_BYTES,
   readFile,
   readImage,
-  wantsCompletion,
   type Attachment,
   type FileAttachment,
 } from "./composer/shared";
 import { TemplateManager } from "./composer/TemplateManager";
+import { useCompletion } from "./composer/useCompletion";
 import { useDictation } from "./composer/useDictation";
 import { initialVim, vimKey } from "./composer/vim";
 import { ContextRing } from "./session/ContextRing";
@@ -120,6 +119,7 @@ function writeDraft(session: string, text: string) {
 
 interface Props {
   session: string;
+  live?: boolean;
   cwd?: string | null;
   running: boolean;
   queue: QueueEntry[];
@@ -137,6 +137,7 @@ interface Props {
 
 export function Composer({
   session,
+  live = false,
   cwd,
   running,
   queue,
@@ -158,19 +159,35 @@ export function Composer({
   const [files, setFiles] = useState<FileAttachment[]>([]);
   const [vim, setVim] = useState(initialVim);
   const [dragging, setDragging] = useState(false);
-  const [items, setItems] = useState<Completion[]>([]);
-  const [active, setActive] = useState(0);
-  // Whether the person moved through the menu themselves.
-  const [chosen, setChosen] = useState(false);
-  const [head, setHead] = useState("");
   // Position in the sent-message history while browsing it; null when not.
   const [recall, setRecall] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const root = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const ticket = useRef(0);
   const warmed = useRef(false);
   const lastSession = useRef(session);
+
+  // Starting the runtime when the composer is first used keeps opening a
+  // session to read it free of side effects.
+  const warm = useCallback(() => {
+    if (warmed.current) return;
+    warmed.current = true;
+    void api.warm(session).catch(() => (warmed.current = false));
+  }, [session]);
+
+  const completion = useCompletion({
+    area,
+    text,
+    setText,
+    session,
+    live,
+    cwd,
+    commands,
+    history,
+    suggestion,
+    onWarm: warm,
+  });
 
   // Restore saved draft when switching between sessions.
   useEffect(() => {
@@ -178,11 +195,11 @@ export function Composer({
       lastSession.current = session;
       warmed.current = false;
       setText(readDraft(session));
-      setItems([]);
+      completion.close();
       setRecall(null);
       setError("");
     }
-  }, [session]);
+  }, [session, completion.close]);
 
   // Persist draft per session so switching views or reloading never loses work.
   useEffect(() => {
@@ -220,72 +237,11 @@ export function Composer({
     element.style.height = `${Math.min(element.scrollHeight, 260)}px`;
   }, [text]);
 
-  // Starting the runtime when the composer is first used keeps opening a
-  // session to read it free of side effects.
-  const warm = useCallback(() => {
-    if (warmed.current) return;
-    warmed.current = true;
-    void api.warm(session).catch(() => (warmed.current = false));
-  }, [session]);
-
-  const complete = useCallback(
-    (value: string, cursor: number) => {
-      const prefix = value.slice(0, cursor);
-      const mine = ++ticket.current;
-      if (!wantsCompletion(prefix)) {
-        setItems([]);
-        return;
-      }
-      const query = status.model
-        ? api.complete(session, prefix).catch(() => api.completeGlobal(prefix, cwd ?? undefined, session))
-        : api.completeGlobal(prefix, cwd ?? undefined, session);
-      void query
-        .then((found) => {
-          if (mine !== ticket.current) return; // A newer keystroke owns the menu.
-          setItems(found.slice(0, 15));
-          setActive(0);
-          setChosen(false);
-        })
-        .catch(() => {
-          if (mine === ticket.current) setItems([]);
-        });
-    },
-    [session, cwd, status.model],
-  );
-
-  const triggerSymbol = (symbol: "@" | "/") => {
-    const element = area.current;
-    const cursor = element ? element.selectionStart : text.length;
-    const { next, cursor: at } = insertTrigger(text, cursor, symbol);
-    setText(next);
-    setHead(next.slice(0, at));
-    warm();
-    complete(next, at);
-    requestAnimationFrame(() => {
-      element?.focus();
-      element?.setSelectionRange(at, at);
-    });
-  };
-
-  const accept = (item: Completion) => {
-    const element = area.current!;
-    const cursor = element.selectionStart;
-    const { next, cursor: at, drillDown } = applyCompletion(text, cursor, item);
-    setText(next);
-    setHead(next.slice(0, at));
-    if (!drillDown) setItems([]);
-    requestAnimationFrame(() => {
-      element.setSelectionRange(at, at);
-      element.focus();
-      if (drillDown) complete(next, at);
-    });
-  };
-
   const send = async () => {
     const value = text.trim();
     if (!value || disabled) return;
     setText("");
-    setItems([]);
+    completion.close();
     const attached = images;
     const documents = files;
     setImages([]);
@@ -321,15 +277,9 @@ export function Composer({
     if (accepted.length) setFiles([...files, ...(await Promise.all(accepted.map(readFile)))].slice(0, 10));
   };
 
-  // Enter runs what is typed when that is already a whole command or a shell
-  // line; otherwise the first suggestion is highlighted and Enter takes it.
-  const typed = /^\/(\S*)$/.exec(head)?.[1];
-  const whole = head.startsWith("!") || commands.some((command) => command.name === typed);
-  const highlighted = chosen || !whole;
-
   const onKey = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return;
-    if (prefs.vim && !items.length && !event.metaKey && !event.altKey) {
+    if (prefs.vim && !completion.items.length && !event.metaKey && !event.altKey) {
       const element = event.currentTarget;
       const result = vimKey(vim, event.key, text, element.selectionStart, event.ctrlKey);
       if (result.state !== vim) setVim(result.state);
@@ -344,30 +294,7 @@ export function Composer({
         return;
       }
     }
-    if (items.length) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        const step = event.key === "ArrowDown" ? 1 : -1;
-        setActive(chosen ? (active + step + items.length) % items.length : step > 0 ? 0 : items.length - 1);
-        setChosen(true);
-        return;
-      }
-      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && highlighted)) {
-        event.preventDefault();
-        accept(items[active]);
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setItems([]);
-        return;
-      }
-    }
-    if (event.key === "Tab" && !text && suggestion) {
-      event.preventDefault();
-      setText(suggestion);
-      return;
-    }
+    if (completion.handleKeyDown(event)) return;
     if (event.key === "?" && !text) {
       event.preventDefault();
       onShortcuts();
@@ -415,19 +342,19 @@ export function Composer({
   const canSend = Boolean(text.trim()) && !disabled;
 
   return (
-    <div className="composer">
-      {items.length > 0 && (
-        <ul className="completions" role="listbox">
-          {items.map((item, index) => (
-            <li key={`${item.text}:${index}`} role="option" aria-selected={highlighted && index === active}>
-              <button type="button" onMouseDown={(event) => (event.preventDefault(), accept(item))}>
-                <span className="mono">{item.display}</span>
-                <span className="completion-meta">{item.meta}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
+    <div className="composer" ref={root}>
+      <CompletionMenu
+        anchor={root}
+        items={completion.items}
+        active={completion.active}
+        highlighted={completion.highlighted}
+        head={completion.head}
+        onHover={(index) => {
+          completion.setActive(index);
+          completion.setChosen(true);
+        }}
+        onSelect={completion.accept}
+      />
       {(error || dictation.error) && <p className="inline-error">{error || dictation.error}</p>}
       <input
         ref={picker}
@@ -491,29 +418,45 @@ export function Composer({
             ))}
           </ul>
         )}
-        <textarea
-          ref={area}
-          rows={2}
-          value={text}
-          disabled={disabled}
-          placeholder={
-            !text && suggestion
-              ? `${suggestion}  ·  ${t("composer.suggestion")}`
-              : running
-                ? t("composer.placeholderRunning")
-                : t("composer.placeholder")
-          }
-          aria-label={t("composer.placeholder")}
-          onFocus={warm}
-          onChange={(event) => {
-            setText(event.target.value);
-            setHead(event.target.value.slice(0, event.target.selectionStart));
-            warm();
-            complete(event.target.value, event.target.selectionStart);
-          }}
-          onKeyDown={onKey}
-          onPaste={(event) => void addFiles(event.clipboardData.files)}
-        />
+        <div className="composer-field">
+          {completion.ghostSuffix && (
+            <div className="composer-ghost" aria-hidden>
+              <span className="composer-ghost-lead">{text}</span>
+              <span className="composer-ghost-tail">{completion.ghostSuffix}</span>
+            </div>
+          )}
+          <textarea
+            ref={area}
+            rows={2}
+            value={text}
+            disabled={disabled}
+            placeholder={
+              !text && suggestion
+                ? `${suggestion}  ·  ${t("composer.suggestion")}`
+                : running
+                  ? t("composer.placeholderRunning")
+                  : t("composer.placeholder")
+            }
+            aria-label={t("composer.placeholder")}
+            onFocus={warm}
+            onBlur={() => completion.close()}
+            onChange={(event) => {
+              setText(event.target.value);
+              warm();
+              completion.query(event.target.value, event.target.selectionStart);
+            }}
+            onClick={(event) =>
+              completion.syncCursor(event.currentTarget.value, event.currentTarget.selectionStart)
+            }
+            onKeyUp={(event) => {
+              if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+                completion.syncCursor(event.currentTarget.value, event.currentTarget.selectionStart);
+              }
+            }}
+            onKeyDown={onKey}
+            onPaste={(event) => void addFiles(event.clipboardData.files)}
+          />
+        </div>
         <div className="composer-row">
           <div className="composer-left">
             <Menu
@@ -533,13 +476,13 @@ export function Composer({
                       label: cm("mention"),
                       icon: <AtSign size={14} strokeWidth={1.75} aria-hidden />,
                       hint: "@",
-                      onSelect: () => triggerSymbol("@"),
+                      onSelect: () => completion.triggerSymbol("@"),
                     },
                     {
                       label: cm("slashCmd"),
                       icon: <Terminal size={14} strokeWidth={1.75} aria-hidden />,
                       hint: "/",
-                      onSelect: () => triggerSymbol("/"),
+                      onSelect: () => completion.triggerSymbol("/"),
                     },
                   ],
                 },

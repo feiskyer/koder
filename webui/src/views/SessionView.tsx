@@ -516,6 +516,7 @@ export function SessionView({ id, home, onNav, onGone, onOpen, onShortcuts }: Pr
           )}
           <Composer
             session={id}
+            live={view.live && Boolean(snapshot.ready)}
             cwd={view.cwd}
             running={running}
             queue={snapshot.queue}
