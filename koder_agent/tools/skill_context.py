@@ -505,6 +505,7 @@ class SkillPolicyRunHooks(RunHooks):
     def __init__(self, state: _SkillRunState, wrapped_hooks: RunHooks | None = None):
         self.state = state
         self.wrapped_hooks = wrapped_hooks
+        self.completed_tool_calls = 0
 
     def __getattr__(self, name: str) -> Any:
         if self.wrapped_hooks is None:
@@ -540,6 +541,7 @@ class SkillPolicyRunHooks(RunHooks):
             await self.wrapped_hooks.on_tool_start(context, agent, tool)
 
     async def on_tool_end(self, context, agent, tool, result) -> None:
+        self.completed_tool_calls += 1
         if self.wrapped_hooks is not None:
             await self.wrapped_hooks.on_tool_end(context, agent, tool, result)
 
