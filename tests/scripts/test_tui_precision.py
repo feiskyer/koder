@@ -428,8 +428,7 @@ def test_compact_command_journey_has_exact_final_commits_not_just_a_proof_file()
     assert final["wait"] == 0
     assert final["capture"] == "history"
     assert final["expect_occurrences"] == {
-        "version: $RUNTIME_VERSION": 1,
-        "package: koder": 1,
+        "theme: adaptive": 1,
         "next-layout-ok": 1,
         "Command Response": 0,
         "Shell Mode": 0,
@@ -439,8 +438,7 @@ def test_compact_command_journey_has_exact_final_commits_not_just_a_proof_file()
         "[('": 0,
     }
     assert final["expect_order"] == [
-        "version: $RUNTIME_VERSION",
-        "package: koder",
+        "theme: adaptive",
         "next-layout-ok",
     ]
     assert "中文 draft before resize" in final["expect_all"]

@@ -111,9 +111,9 @@ def test_tmux_files_lists_session_context_files(tmp_path):
         _tmux("new-session", "-d", "-s", tmux_session, launch)
         _wait_for_prompt(tmux_session)
 
-        _send(tmux_session, "/files")
-        output = _wait_for_output(tmux_session, "Files in context:")
-        assert "Files in context:" in output
+        _send(tmux_session, "/context")
+        output = _wait_for_output(tmux_session, "Files in context")
+        assert "Files in context" in output
         assert "AGENTS.md" in output
     finally:
         subprocess.run(

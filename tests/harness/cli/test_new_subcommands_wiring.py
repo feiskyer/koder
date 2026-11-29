@@ -46,7 +46,7 @@ def test_parser_parses_review_flags():
     assert args.uncommitted is False
 
     args2 = parser.parse_args(["review", "#77", "--uncommitted"])
-    assert args2.target == "#77"
+    assert args2.target == ["#77"]
     assert args2.uncommitted is True
 
 

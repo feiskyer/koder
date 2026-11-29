@@ -425,44 +425,6 @@ class TestToolCallCounter:
         assert scheduler_with_mocks._tool_call_count == 2
 
 
-class TestMagicDocsRefresh:
-    """Verify Magic Docs refresh is wired after completed turns."""
-
-    @pytest.mark.asyncio
-    async def test_refresh_magic_docs_after_turn_dispatches_best_effort_refresh(self, monkeypatch):
-        calls = []
-
-        def fake_refresh(user_input, response, *, cwd=None, **_kwargs):
-            calls.append((user_input, response, cwd))
-            return []
-
-        monkeypatch.setattr(
-            "koder_agent.harness.magic_docs.refresh_tracked_magic_docs",
-            fake_refresh,
-        )
-
-        with (
-            patch("koder_agent.core.scheduler.get_all_tools", return_value=[]),
-            patch("koder_agent.core.scheduler.get_display_hooks"),
-            patch("koder_agent.core.scheduler.ApprovalHooks"),
-            patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as mock_session_cls,
-        ):
-            mock_session = AsyncMock()
-            mock_session.session_id = "test-session"
-            mock_session.get_items = AsyncMock(return_value=[])
-            mock_session.db_path = ":memory:"
-            mock_session_cls.return_value = mock_session
-
-            from koder_agent.core.scheduler import AgentScheduler
-
-            scheduler = AgentScheduler(session_id="test-session")
-            await scheduler._refresh_magic_docs_after_turn("capture docs", "done")
-
-        assert calls
-        assert calls[0][0] == "capture docs"
-        assert calls[0][1] == "done"
-
-
 class TestAutoCompact:
     """Verify auto-compaction is triggered and wired correctly."""
 

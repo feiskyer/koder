@@ -99,7 +99,7 @@ Koder starts from the current working directory. Add another workspace root only
 /add-dir /path/to/other/workspace
 ```
 
-Use `/files`, `/context`, and `/context details` to see what the session has loaded.
+Use `/context` and `/context details` to see what the session has loaded.
 
 An in-process subagent binds its own execution directory without changing the
 parent process's cwd. Its relative file targets and shell/sandbox execution are
@@ -245,7 +245,6 @@ Use these commands when you want to verify what Koder can see:
 
 ```bash
 /status
-/files
 /context
 /memory
 /agents summary
@@ -263,7 +262,7 @@ koder config import ~/koder-settings.json --dry-run
 
 Before giving Koder a sensitive repository, check:
 
-- Run `/files` and `/context` to see which workspace files are loaded.
+- Run `/context` to see which workspace files are loaded.
 - Run `/memory` to inspect project and user memories that may influence prompts.
 - Run `/permissions` and `/sandbox status` to see command policy and backend availability.
 - Run `/mcp`, `/plugin`, and `/channels` to inspect external tool surfaces.
