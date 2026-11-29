@@ -1,5 +1,6 @@
 import { Palette } from "lucide-react";
-import { Appearance, pageTitle } from "../pages";
+import { Appearance } from "../Appearance";
+import { pageTitle } from "../pages";
 import type { SectionDef } from "../section";
 
 export const section: SectionDef = {

@@ -4,6 +4,14 @@
 
 import { useSyncExternalStore } from "react";
 import { http } from "./http";
+import {
+  cleanThemeConfig,
+  DEFAULT_THEME_CONFIG,
+  getThemeConfig,
+  hydrateThemeConfig,
+  registerThemeSync,
+  type ThemeConfig,
+} from "./theme";
 
 export type Detail = "compact" | "normal" | "thinking" | "verbose";
 
@@ -44,6 +52,8 @@ export interface Prefs {
   sessionGroups: boolean;
   /** User-defined prompt templates shown in the composer `+` menu. */
   promptTemplates: PromptTemplate[];
+  /** Web UI theme & custom palette configuration. */
+  themeConfig: ThemeConfig;
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -64,6 +74,7 @@ export const DEFAULT_PREFS: Prefs = {
   sessionSort: "recent",
   sessionGroups: true,
   promptTemplates: [],
+  themeConfig: DEFAULT_THEME_CONFIG,
 };
 
 const KEY = "koder.prefs";
@@ -95,6 +106,12 @@ function clean(value: unknown): Partial<Prefs> {
       if (Array.isArray(item)) result[name] = cleanTemplates(item);
       continue;
     }
+    if (name === "themeConfig") {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        result[name] = cleanThemeConfig(item);
+      }
+      continue;
+    }
     if (typeof item === typeof fallback && !Array.isArray(item)) result[name] = item;
   }
   return result as Partial<Prefs>;
@@ -108,7 +125,7 @@ function local(): Partial<Prefs> {
   }
 }
 
-let current: Prefs = { ...DEFAULT_PREFS, ...local() };
+let current: Prefs = { ...DEFAULT_PREFS, ...local(), themeConfig: getThemeConfig() };
 let saving: number | undefined;
 
 function apply() {
@@ -142,8 +159,10 @@ export function setPrefs(change: Partial<Prefs>) {
 export async function loadPrefs() {
   try {
     const { prefs } = await http.get<{ prefs: unknown }>("/api/prefs");
-    current = { ...current, ...clean(prefs) };
+    const cleaned = clean(prefs);
+    current = { ...current, ...cleaned };
     localStorage.setItem(KEY, JSON.stringify(current));
+    if (cleaned.themeConfig) hydrateThemeConfig(cleaned.themeConfig);
     publish();
   } catch {
     // Offline or signed out: the local copy stands.
@@ -160,4 +179,5 @@ export function usePrefs(): Prefs {
   );
 }
 
+registerThemeSync((themeConfig) => setPrefs({ themeConfig }));
 apply();

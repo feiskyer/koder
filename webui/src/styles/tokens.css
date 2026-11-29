@@ -1,5 +1,5 @@
-/* Seal Editorial (印 · 雅): paper, ink, cinnabar, ochre gold.
-   One red, reserved for the human's decision and primary act. */
+/* Seal Editorial (印 · 雅): paper, ink, cinnabar, ochre gold,
+   plus curated light & dark ADE palettes. */
 @font-face {
   font-family: "Commit Mono";
   font-style: normal;
@@ -56,8 +56,14 @@
   --measure: 72ch;
 }
 
+/* =========================================================================
+   LIGHT THEMES (9)
+   ========================================================================= */
+
+/* 1. Seal Paper (default light) ------------------------------------------- */
 :root,
-:root[data-theme="light"] {
+:root[data-theme="light"],
+:root[data-palette="paper"] {
   color-scheme: light;
   --paper: #fcfbf9;
   --paper-2: #f5f2ed;
@@ -86,13 +92,11 @@
   --ring-focus: 0 0 0 3px rgb(26 24 22 / 0.08);
   --backdrop: rgb(26 22 18 / 0.34);
   --selection: #f3d9b0;
-  /* Agent identity hues: warm and distinct, never green or blue. */
   --agent-1: #8a6212;
   --agent-2: #9c3b2a;
   --agent-3: #6f4a5e;
   --agent-4: #5c5a55;
   --agent-5: #a0672c;
-  /* Syntax: ink weights plus the two world colours. */
   --syn-keyword: #9c3b2a;
   --syn-string: #7a5a12;
   --syn-number: #8a4b1c;
@@ -101,7 +105,357 @@
   --syn-meta: #6f4a5e;
 }
 
-:root[data-theme="dark"] {
+/* 2. Claude Warm ---------------------------------------------------------- */
+:root[data-palette="claude-light"] {
+  color-scheme: light;
+  --paper: #faf9f5;
+  --paper-2: #f3f1ea;
+  --paper-3: #e9e5dc;
+  --rule: #e2ddd2;
+  --rule-strong: #ccc5b8;
+  --ink: #191917;
+  --ink-2: #57554e;
+  --ink-3: #7a776e;
+  --cinnabar: #d97757;
+  --cinnabar-ink: #b55638;
+  --cinnabar-wash: #faece6;
+  --cinnabar-rule: #ecc2b3;
+  --gold: #2e7d5b;
+  --gold-fill: #3b946d;
+  --gold-wash: #e6f3ec;
+  --gold-rule: #b6dcc8;
+  --on-cinnabar: #fffdf9;
+  --add-wash: #e7f4ec;
+  --del-wash: #fae8e2;
+  --shadow-sm: 0 1px 2px rgb(35 30 22 / 0.04), 0 1px 3px rgb(35 30 22 / 0.025);
+  --shadow: 0 2px 6px rgb(35 30 22 / 0.05), 0 12px 30px rgb(35 30 22 / 0.08);
+  --shadow-lg: 0 6px 16px rgb(35 30 22 / 0.08), 0 24px 56px rgb(35 30 22 / 0.13);
+  --composer-shadow: 0 1px 2px rgb(35 30 22 / 0.04), 0 6px 20px rgb(35 30 22 / 0.05);
+  --composer-shadow-focus: 0 2px 6px rgb(35 30 22 / 0.06), 0 10px 28px rgb(35 30 22 / 0.08);
+  --ring-focus: 0 0 0 3px rgb(217 119 87 / 0.18);
+  --backdrop: rgb(25 23 20 / 0.34);
+  --selection: #f3d5c6;
+  --agent-1: #2e7d5b;
+  --agent-2: #b55638;
+  --agent-3: #6b5b95;
+  --agent-4: #4a6b8a;
+  --agent-5: #a67428;
+  --syn-keyword: #b55638;
+  --syn-string: #2d7254;
+  --syn-number: #9e6524;
+  --syn-comment: #868278;
+  --syn-title: #191917;
+  --syn-meta: #6b5b95;
+}
+
+/* 3. Cursor Light --------------------------------------------------------- */
+:root[data-palette="cursor-light"] {
+  color-scheme: light;
+  --paper: #ffffff;
+  --paper-2: #f7f7f8;
+  --paper-3: #ededf0;
+  --rule: #e4e4e7;
+  --rule-strong: #d1d1d6;
+  --ink: #18181b;
+  --ink-2: #52525b;
+  --ink-3: #71717a;
+  --cinnabar: #2563eb;
+  --cinnabar-ink: #1d4ed8;
+  --cinnabar-wash: #eff6ff;
+  --cinnabar-rule: #bfdbfe;
+  --gold: #15803d;
+  --gold-fill: #22c55e;
+  --gold-wash: #ecfdf3;
+  --gold-rule: #bbf7d0;
+  --on-cinnabar: #ffffff;
+  --add-wash: #e6f9ed;
+  --del-wash: #feecee;
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.04), 0 1px 3px rgb(15 23 42 / 0.025);
+  --shadow: 0 2px 6px rgb(15 23 42 / 0.05), 0 12px 30px rgb(15 23 42 / 0.08);
+  --shadow-lg: 0 6px 16px rgb(15 23 42 / 0.08), 0 24px 56px rgb(15 23 42 / 0.13);
+  --composer-shadow: 0 1px 2px rgb(15 23 42 / 0.04), 0 6px 20px rgb(15 23 42 / 0.05);
+  --composer-shadow-focus: 0 2px 6px rgb(15 23 42 / 0.06), 0 10px 28px rgb(15 23 42 / 0.08);
+  --ring-focus: 0 0 0 3px rgb(37 99 235 / 0.14);
+  --backdrop: rgb(15 23 42 / 0.34);
+  --selection: #dbeafe;
+  --agent-1: #2563eb;
+  --agent-2: #7c3aed;
+  --agent-3: #0891b2;
+  --agent-4: #15803d;
+  --agent-5: #d97706;
+  --syn-keyword: #7c3aed;
+  --syn-string: #15803d;
+  --syn-number: #c2410c;
+  --syn-comment: #71717a;
+  --syn-title: #1d4ed8;
+  --syn-meta: #0891b2;
+}
+
+/* 4. GitHub Light --------------------------------------------------------- */
+:root[data-palette="github-light"] {
+  color-scheme: light;
+  --paper: #ffffff;
+  --paper-2: #f6f8fa;
+  --paper-3: #eaeef2;
+  --rule: #d8dee4;
+  --rule-strong: #bbc4ce;
+  --ink: #1f2328;
+  --ink-2: #57606a;
+  --ink-3: #6e7781;
+  --cinnabar: #0969da;
+  --cinnabar-ink: #0550ae;
+  --cinnabar-wash: #ddf4ff;
+  --cinnabar-rule: #9cd3ff;
+  --gold: #1a7f37;
+  --gold-fill: #2da44e;
+  --gold-wash: #dafbe1;
+  --gold-rule: #aceebb;
+  --on-cinnabar: #ffffff;
+  --add-wash: #dafbe1;
+  --del-wash: #ffebe9;
+  --shadow-sm: 0 1px 2px rgb(31 35 40 / 0.04), 0 1px 3px rgb(31 35 40 / 0.025);
+  --shadow: 0 2px 6px rgb(31 35 40 / 0.05), 0 12px 30px rgb(31 35 40 / 0.08);
+  --shadow-lg: 0 6px 16px rgb(31 35 40 / 0.08), 0 24px 56px rgb(31 35 40 / 0.13);
+  --composer-shadow: 0 1px 2px rgb(31 35 40 / 0.04), 0 6px 20px rgb(31 35 40 / 0.05);
+  --composer-shadow-focus: 0 2px 6px rgb(31 35 40 / 0.06), 0 10px 28px rgb(31 35 40 / 0.08);
+  --ring-focus: 0 0 0 3px rgb(9 105 218 / 0.16);
+  --backdrop: rgb(31 35 40 / 0.34);
+  --selection: #b6e3ff;
+  --agent-1: #0969da;
+  --agent-2: #8250df;
+  --agent-3: #1a7f37;
+  --agent-4: #bf3989;
+  --agent-5: #9a6700;
+  --syn-keyword: #cf222e;
+  --syn-string: #0a3069;
+  --syn-number: #0550ae;
+  --syn-comment: #6e7781;
+  --syn-title: #8250df;
+  --syn-meta: #953800;
+}
+
+/* 5. Catppuccin Latte ----------------------------------------------------- */
+:root[data-palette="catppuccin-latte"] {
+  color-scheme: light;
+  --paper: #eff1f5;
+  --paper-2: #e6e9ef;
+  --paper-3: #dce0e8;
+  --rule: #ccd0da;
+  --rule-strong: #bcc0cc;
+  --ink: #4c4f69;
+  --ink-2: #5c5f77;
+  --ink-3: #6c6f85;
+  --cinnabar: #8839ef;
+  --cinnabar-ink: #722ad4;
+  --cinnabar-wash: #efe4fd;
+  --cinnabar-rule: #d4b5f9;
+  --gold: #40a02b;
+  --gold-fill: #40a02b;
+  --gold-wash: #e2f3dd;
+  --gold-rule: #b4dea6;
+  --on-cinnabar: #ffffff;
+  --add-wash: #dff3db;
+  --del-wash: #f7dfe5;
+  --shadow-sm: 0 1px 2px rgb(76 79 105 / 0.05), 0 1px 3px rgb(76 79 105 / 0.03);
+  --shadow: 0 2px 6px rgb(76 79 105 / 0.06), 0 12px 30px rgb(76 79 105 / 0.1);
+  --shadow-lg: 0 6px 16px rgb(76 79 105 / 0.09), 0 24px 56px rgb(76 79 105 / 0.15);
+  --composer-shadow: 0 1px 2px rgb(76 79 105 / 0.05), 0 6px 20px rgb(76 79 105 / 0.06);
+  --composer-shadow-focus: 0 2px 6px rgb(76 79 105 / 0.07), 0 10px 28px rgb(76 79 105 / 0.1);
+  --ring-focus: 0 0 0 3px rgb(136 57 239 / 0.16);
+  --backdrop: rgb(44 46 64 / 0.34);
+  --selection: #d8cbf2;
+  --agent-1: #8839ef;
+  --agent-2: #1e66f5;
+  --agent-3: #179299;
+  --agent-4: #df8e1d;
+  --agent-5: #d20f39;
+  --syn-keyword: #8839ef;
+  --syn-string: #40a02b;
+  --syn-number: #fe640b;
+  --syn-comment: #8c8fa1;
+  --syn-title: #1e66f5;
+  --syn-meta: #df8e1d;
+}
+
+/* 6. Tokyo Night Day ------------------------------------------------------ */
+:root[data-palette="tokyo-night-day"] {
+  color-scheme: light;
+  --paper: #eff0f5;
+  --paper-2: #e5e7ef;
+  --paper-3: #d9dce7;
+  --rule: #cfd3e0;
+  --rule-strong: #b4bacd;
+  --ink: #283457;
+  --ink-2: #546080;
+  --ink-3: #737f9e;
+  --cinnabar: #2e7de9;
+  --cinnabar-ink: #2164c4;
+  --cinnabar-wash: #e2edfc;
+  --cinnabar-rule: #adcbf7;
+  --gold: #387068;
+  --gold-fill: #489186;
+  --gold-wash: #dfefec;
+  --gold-rule: #aed6cf;
+  --on-cinnabar: #ffffff;
+  --add-wash: #ddf0ea;
+  --del-wash: #f8e2e6;
+  --shadow-sm: 0 1px 2px rgb(40 52 87 / 0.05), 0 1px 3px rgb(40 52 87 / 0.03);
+  --shadow: 0 2px 6px rgb(40 52 87 / 0.06), 0 12px 30px rgb(40 52 87 / 0.1);
+  --shadow-lg: 0 6px 16px rgb(40 52 87 / 0.09), 0 24px 56px rgb(40 52 87 / 0.15);
+  --composer-shadow: 0 1px 2px rgb(40 52 87 / 0.05), 0 6px 20px rgb(40 52 87 / 0.06);
+  --composer-shadow-focus: 0 2px 6px rgb(40 52 87 / 0.07), 0 10px 28px rgb(40 52 87 / 0.1);
+  --ring-focus: 0 0 0 3px rgb(46 125 233 / 0.16);
+  --backdrop: rgb(26 33 56 / 0.34);
+  --selection: #c5d8f7;
+  --agent-1: #2e7de9;
+  --agent-2: #7847bd;
+  --agent-3: #387068;
+  --agent-4: #8c6c3e;
+  --agent-5: #c64343;
+  --syn-keyword: #7847bd;
+  --syn-string: #587539;
+  --syn-number: #b15c00;
+  --syn-comment: #7a84a1;
+  --syn-title: #2e7de9;
+  --syn-meta: #007197;
+}
+
+/* 7. Rosé Pine Dawn ------------------------------------------------------- */
+:root[data-palette="rose-pine-dawn"] {
+  color-scheme: light;
+  --paper: #faf4ed;
+  --paper-2: #f2e9e1;
+  --paper-3: #ebe0d6;
+  --rule: #dfdad9;
+  --rule-strong: #cecacd;
+  --ink: #575279;
+  --ink-2: #797593;
+  --ink-3: #9893a5;
+  --cinnabar: #b4637a;
+  --cinnabar-ink: #9b4c63;
+  --cinnabar-wash: #f7e6ea;
+  --cinnabar-rule: #e5bcc7;
+  --gold: #286983;
+  --gold-fill: #286983;
+  --gold-wash: #e3eff3;
+  --gold-rule: #b3d2dd;
+  --on-cinnabar: #fffaf3;
+  --add-wash: #e3eff2;
+  --del-wash: #f7e4e8;
+  --shadow-sm: 0 1px 2px rgb(87 82 121 / 0.05), 0 1px 3px rgb(87 82 121 / 0.03);
+  --shadow: 0 2px 6px rgb(87 82 121 / 0.06), 0 12px 30px rgb(87 82 121 / 0.09);
+  --shadow-lg: 0 6px 16px rgb(87 82 121 / 0.09), 0 24px 56px rgb(87 82 121 / 0.14);
+  --composer-shadow: 0 1px 2px rgb(87 82 121 / 0.04), 0 6px 20px rgb(87 82 121 / 0.05);
+  --composer-shadow-focus: 0 2px 6px rgb(87 82 121 / 0.06), 0 10px 28px rgb(87 82 121 / 0.09);
+  --ring-focus: 0 0 0 3px rgb(180 99 122 / 0.16);
+  --backdrop: rgb(52 48 74 / 0.34);
+  --selection: #ead8dc;
+  --agent-1: #b4637a;
+  --agent-2: #286983;
+  --agent-3: #907aa9;
+  --agent-4: #ea9d34;
+  --agent-5: #56949f;
+  --syn-keyword: #286983;
+  --syn-string: #c47e1c;
+  --syn-number: #b4637a;
+  --syn-comment: #9893a5;
+  --syn-title: #575279;
+  --syn-meta: #907aa9;
+}
+
+/* 8. Solarized Light ------------------------------------------------------ */
+:root[data-palette="solarized-light"] {
+  color-scheme: light;
+  --paper: #fdf6e3;
+  --paper-2: #f5eed9;
+  --paper-3: #eee8d5;
+  --rule: #e1dac5;
+  --rule-strong: #cbc3ab;
+  --ink: #073642;
+  --ink-2: #586e75;
+  --ink-3: #788a90;
+  --cinnabar: #268bd2;
+  --cinnabar-ink: #1d6fa8;
+  --cinnabar-wash: #e4f0f5;
+  --cinnabar-rule: #afd4e8;
+  --gold: #859900;
+  --gold-fill: #859900;
+  --gold-wash: #eff2d6;
+  --gold-rule: #cfd795;
+  --on-cinnabar: #fdf6e3;
+  --add-wash: #edf2d5;
+  --del-wash: #fbe7df;
+  --shadow-sm: 0 1px 2px rgb(7 54 66 / 0.05), 0 1px 3px rgb(7 54 66 / 0.03);
+  --shadow: 0 2px 6px rgb(7 54 66 / 0.06), 0 12px 30px rgb(7 54 66 / 0.09);
+  --shadow-lg: 0 6px 16px rgb(7 54 66 / 0.09), 0 24px 56px rgb(7 54 66 / 0.14);
+  --composer-shadow: 0 1px 2px rgb(7 54 66 / 0.04), 0 6px 20px rgb(7 54 66 / 0.05);
+  --composer-shadow-focus: 0 2px 6px rgb(7 54 66 / 0.06), 0 10px 28px rgb(7 54 66 / 0.09);
+  --ring-focus: 0 0 0 3px rgb(38 139 210 / 0.18);
+  --backdrop: rgb(7 42 52 / 0.34);
+  --selection: #e2dcbf;
+  --agent-1: #268bd2;
+  --agent-2: #2aa198;
+  --agent-3: #859900;
+  --agent-4: #b58900;
+  --agent-5: #cb4b16;
+  --syn-keyword: #859900;
+  --syn-string: #2aa198;
+  --syn-number: #d33682;
+  --syn-comment: #93a1a1;
+  --syn-title: #268bd2;
+  --syn-meta: #cb4b16;
+}
+
+/* 9. Gruvbox Light -------------------------------------------------------- */
+:root[data-palette="gruvbox-light"] {
+  color-scheme: light;
+  --paper: #fbf1c7;
+  --paper-2: #f2e5bc;
+  --paper-3: #ebdbb2;
+  --rule: #dfd0a8;
+  --rule-strong: #c9b991;
+  --ink: #282828;
+  --ink-2: #504945;
+  --ink-3: #7c6f64;
+  --cinnabar: #af3a03;
+  --cinnabar-ink: #9d0006;
+  --cinnabar-wash: #f8e2d2;
+  --cinnabar-rule: #e4b496;
+  --gold: #79740e;
+  --gold-fill: #98971a;
+  --gold-wash: #eef0c9;
+  --gold-rule: #d1d291;
+  --on-cinnabar: #fbf1c7;
+  --add-wash: #eceec6;
+  --del-wash: #f7dcd4;
+  --shadow-sm: 0 1px 2px rgb(40 40 40 / 0.05), 0 1px 3px rgb(40 40 40 / 0.03);
+  --shadow: 0 2px 6px rgb(40 40 40 / 0.06), 0 12px 30px rgb(40 40 40 / 0.1);
+  --shadow-lg: 0 6px 16px rgb(40 40 40 / 0.09), 0 24px 56px rgb(40 40 40 / 0.15);
+  --composer-shadow: 0 1px 2px rgb(40 40 40 / 0.05), 0 6px 20px rgb(40 40 40 / 0.06);
+  --composer-shadow-focus: 0 2px 6px rgb(40 40 40 / 0.07), 0 10px 28px rgb(40 40 40 / 0.1);
+  --ring-focus: 0 0 0 3px rgb(175 58 3 / 0.16);
+  --backdrop: rgb(40 34 28 / 0.34);
+  --selection: #e5d09b;
+  --agent-1: #af3a03;
+  --agent-2: #076678;
+  --agent-3: #79740e;
+  --agent-4: #8f3f71;
+  --agent-5: #b57614;
+  --syn-keyword: #9d0006;
+  --syn-string: #79740e;
+  --syn-number: #8f3f71;
+  --syn-comment: #928374;
+  --syn-title: #076678;
+  --syn-meta: #b57614;
+}
+
+/* =========================================================================
+   DARK THEMES (9)
+   ========================================================================= */
+
+/* 1. Seal Lacquer (default dark) ------------------------------------------ */
+:root[data-theme="dark"],
+:root[data-palette="lacquer"] {
   color-scheme: dark;
   --paper: #171412;
   --paper-2: #1f1b18;
@@ -141,4 +495,348 @@
   --syn-comment: #8a8277;
   --syn-title: #efe9e0;
   --syn-meta: #c9a0b6;
+}
+
+/* 2. Claude Dark ---------------------------------------------------------- */
+:root[data-palette="claude-dark"] {
+  color-scheme: dark;
+  --paper: #1c1b19;
+  --paper-2: #242320;
+  --paper-3: #2e2c29;
+  --rule: #36342f;
+  --rule-strong: #4c4942;
+  --ink: #ecebe4;
+  --ink-2: #b7b4aa;
+  --ink-3: #8e8b82;
+  --cinnabar: #da7756;
+  --cinnabar-ink: #eb977a;
+  --cinnabar-wash: #36221b;
+  --cinnabar-rule: #6b3c2d;
+  --gold: #76b390;
+  --gold-fill: #5ca07a;
+  --gold-wash: #1c2d24;
+  --gold-rule: #355a45;
+  --on-cinnabar: #191715;
+  --add-wash: #1c2d24;
+  --del-wash: #38201b;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3), inset 0 1px 0 rgb(255 250 240 / 0.03);
+  --shadow: 0 4px 12px rgb(0 0 0 / 0.4), 0 14px 36px rgb(0 0 0 / 0.46), inset 0 1px 0 rgb(255 250 240 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(0 0 0 / 0.5), 0 28px 64px rgb(0 0 0 / 0.6), inset 0 1px 0 rgb(255 250 240 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(0 0 0 / 0.28), 0 8px 22px rgb(0 0 0 / 0.22), inset 0 1px 0 rgb(255 250 240 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(0 0 0 / 0.36), 0 12px 28px rgb(0 0 0 / 0.32), inset 0 1px 0 rgb(255 250 240 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(218 119 86 / 0.22);
+  --backdrop: rgb(10 9 8 / 0.58);
+  --selection: #553a2a;
+  --agent-1: #da7756;
+  --agent-2: #76b390;
+  --agent-3: #d4a857;
+  --agent-4: #9b95c9;
+  --agent-5: #79a7c7;
+  --syn-keyword: #eb977a;
+  --syn-string: #8bc4a3;
+  --syn-number: #dfb36a;
+  --syn-comment: #87837a;
+  --syn-title: #ecebe4;
+  --syn-meta: #b5aedb;
+}
+
+/* 3. Cursor Dark ---------------------------------------------------------- */
+:root[data-palette="cursor-dark"] {
+  color-scheme: dark;
+  --paper: #141416;
+  --paper-2: #1b1b1f;
+  --paper-3: #24242a;
+  --rule: #2a2a32;
+  --rule-strong: #3f3f4a;
+  --ink: #ededef;
+  --ink-2: #a1a1aa;
+  --ink-3: #787885;
+  --cinnabar: #3b82f6;
+  --cinnabar-ink: #60a5fa;
+  --cinnabar-wash: #172542;
+  --cinnabar-rule: #27447a;
+  --gold: #34d399;
+  --gold-fill: #10b981;
+  --gold-wash: #122c25;
+  --gold-rule: #1f5947;
+  --on-cinnabar: #ffffff;
+  --add-wash: #132d24;
+  --del-wash: #36191f;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.36), inset 0 1px 0 rgb(255 255 255 / 0.03);
+  --shadow: 0 4px 12px rgb(0 0 0 / 0.46), 0 14px 36px rgb(0 0 0 / 0.52), inset 0 1px 0 rgb(255 255 255 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(0 0 0 / 0.56), 0 28px 64px rgb(0 0 0 / 0.66), inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(0 0 0 / 0.34), 0 8px 22px rgb(0 0 0 / 0.28), inset 0 1px 0 rgb(255 255 255 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(0 0 0 / 0.42), 0 12px 28px rgb(0 0 0 / 0.38), inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(59 130 246 / 0.22);
+  --backdrop: rgb(5 5 8 / 0.6);
+  --selection: #243b66;
+  --agent-1: #60a5fa;
+  --agent-2: #a78bfa;
+  --agent-3: #34d399;
+  --agent-4: #fbbf24;
+  --agent-5: #f472b6;
+  --syn-keyword: #c084fc;
+  --syn-string: #4ade80;
+  --syn-number: #fb923c;
+  --syn-comment: #71717a;
+  --syn-title: #60a5fa;
+  --syn-meta: #38bdf8;
+}
+
+/* 4. GitHub Dark ---------------------------------------------------------- */
+:root[data-palette="github-dark"] {
+  color-scheme: dark;
+  --paper: #0d1117;
+  --paper-2: #161b22;
+  --paper-3: #21262d;
+  --rule: #30363d;
+  --rule-strong: #484f58;
+  --ink: #e6edf3;
+  --ink-2: #9198a1;
+  --ink-3: #768390;
+  --cinnabar: #4493f8;
+  --cinnabar-ink: #79c0ff;
+  --cinnabar-wash: #15253d;
+  --cinnabar-rule: #26497a;
+  --gold: #3fb950;
+  --gold-fill: #2ea043;
+  --gold-wash: #132a1d;
+  --gold-rule: #255c37;
+  --on-cinnabar: #0d1117;
+  --add-wash: #142e1f;
+  --del-wash: #381b1e;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4), inset 0 1px 0 rgb(255 255 255 / 0.03);
+  --shadow: 0 4px 12px rgb(0 0 0 / 0.5), 0 14px 36px rgb(0 0 0 / 0.56), inset 0 1px 0 rgb(255 255 255 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(0 0 0 / 0.6), 0 28px 64px rgb(0 0 0 / 0.7), inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(0 0 0 / 0.36), 0 8px 22px rgb(0 0 0 / 0.3), inset 0 1px 0 rgb(255 255 255 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(0 0 0 / 0.44), 0 12px 28px rgb(0 0 0 / 0.4), inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(68 147 248 / 0.24);
+  --backdrop: rgb(1 4 9 / 0.64);
+  --selection: #21416b;
+  --agent-1: #79c0ff;
+  --agent-2: #d2a8ff;
+  --agent-3: #56d364;
+  --agent-4: #e3b341;
+  --agent-5: #ff7b72;
+  --syn-keyword: #ff7b72;
+  --syn-string: #a5d6ff;
+  --syn-number: #79c0ff;
+  --syn-comment: #8b949e;
+  --syn-title: #d2a8ff;
+  --syn-meta: #ffa657;
+}
+
+/* 5. Catppuccin Mocha ----------------------------------------------------- */
+:root[data-palette="catppuccin-mocha"] {
+  color-scheme: dark;
+  --paper: #1e1e2e;
+  --paper-2: #181825;
+  --paper-3: #313244;
+  --rule: #383a4f;
+  --rule-strong: #4e516b;
+  --ink: #cdd6f4;
+  --ink-2: #a6adc8;
+  --ink-3: #878ea8;
+  --cinnabar: #cba6f7;
+  --cinnabar-ink: #dcc0fa;
+  --cinnabar-wash: #2e2542;
+  --cinnabar-rule: #5a4580;
+  --gold: #a6e3a1;
+  --gold-fill: #8fd689;
+  --gold-wash: #1f3028;
+  --gold-rule: #3d634c;
+  --on-cinnabar: #181825;
+  --add-wash: #21332a;
+  --del-wash: #3b222e;
+  --shadow-sm: 0 1px 2px rgb(10 10 18 / 0.34), inset 0 1px 0 rgb(205 214 244 / 0.03);
+  --shadow: 0 4px 12px rgb(10 10 18 / 0.44), 0 14px 36px rgb(10 10 18 / 0.5), inset 0 1px 0 rgb(205 214 244 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(10 10 18 / 0.54), 0 28px 64px rgb(10 10 18 / 0.64), inset 0 1px 0 rgb(205 214 244 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(10 10 18 / 0.32), 0 8px 22px rgb(10 10 18 / 0.26), inset 0 1px 0 rgb(205 214 244 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(10 10 18 / 0.4), 0 12px 28px rgb(10 10 18 / 0.36), inset 0 1px 0 rgb(205 214 244 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(203 166 247 / 0.22);
+  --backdrop: rgb(12 12 20 / 0.6);
+  --selection: #463b66;
+  --agent-1: #cba6f7;
+  --agent-2: #89b4fa;
+  --agent-3: #a6e3a1;
+  --agent-4: #fab387;
+  --agent-5: #f38ba8;
+  --syn-keyword: #cba6f7;
+  --syn-string: #a6e3a1;
+  --syn-number: #fab387;
+  --syn-comment: #7f849c;
+  --syn-title: #89b4fa;
+  --syn-meta: #f9e2af;
+}
+
+/* 6. Tokyo Night ---------------------------------------------------------- */
+:root[data-palette="tokyo-night"] {
+  color-scheme: dark;
+  --paper: #1a1b26;
+  --paper-2: #16161e;
+  --paper-3: #24283b;
+  --rule: #292e42;
+  --rule-strong: #3f4663;
+  --ink: #c0caf5;
+  --ink-2: #9aa5ce;
+  --ink-3: #737aa2;
+  --cinnabar: #7aa2f7;
+  --cinnabar-ink: #9bb9fa;
+  --cinnabar-wash: #1d2845;
+  --cinnabar-rule: #354b82;
+  --gold: #9ece6a;
+  --gold-fill: #84ba52;
+  --gold-wash: #212e21;
+  --gold-rule: #405e36;
+  --on-cinnabar: #131624;
+  --add-wash: #1e2e26;
+  --del-wash: #381f29;
+  --shadow-sm: 0 1px 2px rgb(8 9 16 / 0.36), inset 0 1px 0 rgb(192 202 245 / 0.03);
+  --shadow: 0 4px 12px rgb(8 9 16 / 0.46), 0 14px 36px rgb(8 9 16 / 0.52), inset 0 1px 0 rgb(192 202 245 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(8 9 16 / 0.56), 0 28px 64px rgb(8 9 16 / 0.66), inset 0 1px 0 rgb(192 202 245 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(8 9 16 / 0.34), 0 8px 22px rgb(8 9 16 / 0.28), inset 0 1px 0 rgb(192 202 245 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(8 9 16 / 0.42), 0 12px 28px rgb(8 9 16 / 0.38), inset 0 1px 0 rgb(192 202 245 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(122 162 247 / 0.22);
+  --backdrop: rgb(10 11 18 / 0.62);
+  --selection: #2e3c64;
+  --agent-1: #7aa2f7;
+  --agent-2: #bb9af7;
+  --agent-3: #7dcfff;
+  --agent-4: #9ece6a;
+  --agent-5: #e0af68;
+  --syn-keyword: #bb9af7;
+  --syn-string: #9ece6a;
+  --syn-number: #ff9e64;
+  --syn-comment: #636da6;
+  --syn-title: #7aa2f7;
+  --syn-meta: #2ac3de;
+}
+
+/* 7. Nord ----------------------------------------------------------------- */
+:root[data-palette="nord"] {
+  color-scheme: dark;
+  --paper: #2e3440;
+  --paper-2: #272c36;
+  --paper-3: #3b4252;
+  --rule: #3f4758;
+  --rule-strong: #4c566a;
+  --ink: #eceff4;
+  --ink-2: #d8dee9;
+  --ink-3: #9aa5b8;
+  --cinnabar: #88c0d0;
+  --cinnabar-ink: #a3d4e2;
+  --cinnabar-wash: #283b45;
+  --cinnabar-rule: #436675;
+  --gold: #a3be8c;
+  --gold-fill: #93b37a;
+  --gold-wash: #2b382f;
+  --gold-rule: #4b644e;
+  --on-cinnabar: #1f242d;
+  --add-wash: #2b3a30;
+  --del-wash: #402c32;
+  --shadow-sm: 0 1px 2px rgb(16 19 25 / 0.3), inset 0 1px 0 rgb(236 239 244 / 0.03);
+  --shadow: 0 4px 12px rgb(16 19 25 / 0.4), 0 14px 36px rgb(16 19 25 / 0.46), inset 0 1px 0 rgb(236 239 244 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(16 19 25 / 0.5), 0 28px 64px rgb(16 19 25 / 0.6), inset 0 1px 0 rgb(236 239 244 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(16 19 25 / 0.28), 0 8px 22px rgb(16 19 25 / 0.22), inset 0 1px 0 rgb(236 239 244 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(16 19 25 / 0.36), 0 12px 28px rgb(16 19 25 / 0.32), inset 0 1px 0 rgb(236 239 244 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(136 192 208 / 0.22);
+  --backdrop: rgb(18 22 29 / 0.58);
+  --selection: #43526b;
+  --agent-1: #88c0d0;
+  --agent-2: #81a1c1;
+  --agent-3: #a3be8c;
+  --agent-4: #ebcb8b;
+  --agent-5: #b48ead;
+  --syn-keyword: #81a1c1;
+  --syn-string: #a3be8c;
+  --syn-number: #b48ead;
+  --syn-comment: #7b88a1;
+  --syn-title: #88c0d0;
+  --syn-meta: #ebcb8b;
+}
+
+/* 8. Gruvbox Dark --------------------------------------------------------- */
+:root[data-palette="gruvbox-dark"] {
+  color-scheme: dark;
+  --paper: #282828;
+  --paper-2: #1f1f1f;
+  --paper-3: #3c3836;
+  --rule: #3e3a37;
+  --rule-strong: #554e49;
+  --ink: #ebdbb2;
+  --ink-2: #cbbba0;
+  --ink-3: #9c8f7d;
+  --cinnabar: #fe8019;
+  --cinnabar-ink: #fabd2f;
+  --cinnabar-wash: #3e2918;
+  --cinnabar-rule: #734923;
+  --gold: #b8bb26;
+  --gold-fill: #a9ad20;
+  --gold-wash: #303219;
+  --gold-rule: #5a5e27;
+  --on-cinnabar: #1d2021;
+  --add-wash: #2e331b;
+  --del-wash: #3d2220;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.34), inset 0 1px 0 rgb(235 219 178 / 0.03);
+  --shadow: 0 4px 12px rgb(0 0 0 / 0.44), 0 14px 36px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(235 219 178 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(0 0 0 / 0.54), 0 28px 64px rgb(0 0 0 / 0.64), inset 0 1px 0 rgb(235 219 178 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(0 0 0 / 0.32), 0 8px 22px rgb(0 0 0 / 0.26), inset 0 1px 0 rgb(235 219 178 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(0 0 0 / 0.4), 0 12px 28px rgb(0 0 0 / 0.36), inset 0 1px 0 rgb(235 219 178 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(254 128 25 / 0.22);
+  --backdrop: rgb(12 11 10 / 0.6);
+  --selection: #544636;
+  --agent-1: #fe8019;
+  --agent-2: #b8bb26;
+  --agent-3: #83a598;
+  --agent-4: #fabd2f;
+  --agent-5: #d3869b;
+  --syn-keyword: #fb4934;
+  --syn-string: #b8bb26;
+  --syn-number: #d3869b;
+  --syn-comment: #928374;
+  --syn-title: #83a598;
+  --syn-meta: #fabd2f;
+}
+
+/* 9. Dracula -------------------------------------------------------------- */
+:root[data-palette="dracula"] {
+  color-scheme: dark;
+  --paper: #282a36;
+  --paper-2: #21222c;
+  --paper-3: #343746;
+  --rule: #3b3f52;
+  --rule-strong: #4d526b;
+  --ink: #f8f8f2;
+  --ink-2: #c5c8dc;
+  --ink-3: #8e94b5;
+  --cinnabar: #bd93f9;
+  --cinnabar-ink: #d2b4fc;
+  --cinnabar-wash: #32284a;
+  --cinnabar-rule: #5e478c;
+  --gold: #50fa7b;
+  --gold-fill: #42d968;
+  --gold-wash: #1c3528;
+  --gold-rule: #2f6b47;
+  --on-cinnabar: #1b1c24;
+  --add-wash: #1d3729;
+  --del-wash: #41232d;
+  --shadow-sm: 0 1px 2px rgb(10 10 16 / 0.34), inset 0 1px 0 rgb(248 248 242 / 0.03);
+  --shadow: 0 4px 12px rgb(10 10 16 / 0.44), 0 14px 36px rgb(10 10 16 / 0.5), inset 0 1px 0 rgb(248 248 242 / 0.04);
+  --shadow-lg: 0 8px 24px rgb(10 10 16 / 0.54), 0 28px 64px rgb(10 10 16 / 0.64), inset 0 1px 0 rgb(248 248 242 / 0.05);
+  --composer-shadow: 0 2px 6px rgb(10 10 16 / 0.32), 0 8px 22px rgb(10 10 16 / 0.26), inset 0 1px 0 rgb(248 248 242 / 0.03);
+  --composer-shadow-focus: 0 4px 10px rgb(10 10 16 / 0.4), 0 12px 28px rgb(10 10 16 / 0.36), inset 0 1px 0 rgb(248 248 242 / 0.05);
+  --ring-focus: 0 0 0 3px rgb(189 147 249 / 0.24);
+  --backdrop: rgb(12 12 18 / 0.6);
+  --selection: #44475a;
+  --agent-1: #bd93f9;
+  --agent-2: #ff79c6;
+  --agent-3: #8be9fd;
+  --agent-4: #50fa7b;
+  --agent-5: #ffb86c;
+  --syn-keyword: #ff79c6;
+  --syn-string: #f1fa8c;
+  --syn-number: #bd93f9;
+  --syn-comment: #7e88b0;
+  --syn-title: #50fa7b;
+  --syn-meta: #8be9fd;
 }
