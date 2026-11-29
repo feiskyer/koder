@@ -85,7 +85,12 @@ from .definitions import (
 )
 from .messages import AgentMessage
 from .models import AgentRecord, DelayedWorkerResult
-from .runtime_context import agent_service_scope, agent_session_scope, set_agent_session
+from .runtime_context import (
+    agent_service_scope,
+    agent_session_scope,
+    get_runtime_agent_session,
+    set_agent_session,
+)
 from .summary import summarize_agent_record
 from .teams.context import TeamToolContext, team_tool_context
 
@@ -1108,11 +1113,19 @@ class AgentService:
             finally:
                 self._foreground_sessions.pop(agent_id, None)
 
-    def spawn(self, profile: str) -> str:
+    def spawn(self, profile: str, *, parent_session_id: str | None = None) -> str:
         self._ensure_open()
         agent_id = f"agent-{uuid.uuid4().hex}"
+        resolved_parent = parent_session_id or getattr(
+            get_runtime_agent_session(), "session_id", None
+        )
         record = replace(
-            AgentRecord.create(agent_id=agent_id, profile=profile), runtime_owner=self._runtime_id
+            AgentRecord.create(
+                agent_id=agent_id,
+                profile=profile,
+                parent_session_id=resolved_parent,
+            ),
+            runtime_owner=self._runtime_id,
         )
         self._agents[agent_id] = self._with_summary(record)
         self._mailboxes[agent_id] = []
@@ -1211,9 +1224,13 @@ class AgentService:
         executor: AgentRunExecutor | None = None,
         seed_layout: PromptLayout | None = None,
         fork_prefix: ForkPrefix | None = None,
+        parent_session_id: str | None = None,
     ) -> AgentRecord:
         self._ensure_open()
         agent_id = f"agent-{uuid.uuid4().hex}"
+        resolved_parent = parent_session_id or getattr(
+            get_runtime_agent_session(), "session_id", None
+        )
         async with self._reserve_run_async(agent_id):
             if self._record_path(agent_id).exists():
                 raise RuntimeError("Generated agent ID already exists")
@@ -1229,6 +1246,7 @@ class AgentService:
                 team_context_builder=team_context_builder,
                 executor=executor,
                 fork_prefix=fork_prefix,
+                parent_session_id=resolved_parent,
             )
 
     async def _launch_background_reserved(
@@ -1245,6 +1263,7 @@ class AgentService:
         executor: AgentRunExecutor | None,
         seed_layout: PromptLayout | None = None,
         fork_prefix: ForkPrefix | None = None,
+        parent_session_id: str | None = None,
     ) -> AgentRecord:
         session_id = f"subagent-{agent_id}"
         output_path = self.output_root / f"{agent_id}.output"
@@ -1268,6 +1287,9 @@ class AgentService:
             worktree_branch = created.branch
             effective_cwd = worktree_path
 
+        resolved_parent = parent_session_id or getattr(
+            get_runtime_agent_session(), "session_id", None
+        )
         record = AgentRecord.create(
             agent_id=agent_id,
             profile=agent_definition.agent_type,
@@ -1283,6 +1305,7 @@ class AgentService:
             origin_cwd=str(origin_cwd),
             settings_origin=str(settings_origin),
             definition_provenance=agent_definition_provenance(agent_definition),
+            parent_session_id=resolved_parent,
         )
         record = self._with_summary(
             replace(record, runtime_owner=self._runtime_id, execution_id=uuid.uuid4().hex)
