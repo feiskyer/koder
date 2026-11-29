@@ -1,9 +1,8 @@
 import asyncio
 import json
 import os
-import sqlite3
 import subprocess
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -75,40 +74,6 @@ class _ResettableScheduler(SimpleNamespace):
         self._agent_initialized = False
 
 
-def test_live_color_command_sets_resets_and_persists_session_color(
-    tmp_path, monkeypatch, session_factory
-):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    session = session_factory("color-session")
-    scheduler = SimpleNamespace(session=session)
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-
-    assert "Please provide a color" in _run_with_scheduler(
-        "/color", handler=handler, scheduler=scheduler
-    )
-    assert "Invalid color" in _run_with_scheduler(
-        "/color chartreuse", handler=handler, scheduler=scheduler
-    )
-
-    set_output = _run_with_scheduler("/color red", handler=handler, scheduler=scheduler)
-    session_output = _run_with_scheduler("/session", handler=handler, scheduler=scheduler)
-    style_output = _run_with_scheduler("/output-style", handler=handler, scheduler=scheduler)
-
-    assert set_output == "Session color set to: red"
-    assert asyncio.run(session.get_color()) == "red"
-    assert asyncio.run(session_factory("color-session").get_color()) == "red"
-    assert "color: red" in session_output
-    assert "color: red" in style_output
-
-    reset_output = _run_with_scheduler("/color default", handler=handler, scheduler=scheduler)
-    style_output = _run_with_scheduler("/output-style", handler=handler, scheduler=scheduler)
-
-    assert reset_output == "Session color reset to default"
-    assert asyncio.run(session.get_color()) is None
-    assert asyncio.run(session_factory("color-session").get_color()) is None
-    assert "color: default" in style_output
-
-
 def test_keybindings_command_persists_valid_keys_and_rejects_invalid_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     handler = HarnessInteractiveCommandHandler(emit_console=False)
@@ -168,88 +133,6 @@ def test_theme_command_persists_valid_theme_and_rejects_invalid_theme(tmp_path, 
     assert "theme: adaptive" in reset_output
 
 
-def test_output_style_resets_all_style_controls_and_persists_state(
-    tmp_path, monkeypatch, session_factory
-):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    session = session_factory("output-style-session")
-    scheduler = SimpleNamespace(session=session)
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-
-    default_output = _run_with_scheduler("/output-style", handler=handler, scheduler=scheduler)
-    theme_output = _run_with_scheduler(
-        "/output-style theme dark", handler=handler, scheduler=scheduler
-    )
-    color_output = _run_with_scheduler(
-        "/output-style color cyan", handler=handler, scheduler=scheduler
-    )
-    vim_output = _run_with_scheduler("/output-style vim on", handler=handler, scheduler=scheduler)
-
-    settings_path = tmp_path / ".koder" / "settings.json"
-    saved = json.loads(settings_path.read_text())
-    saved["statusLine"] = {
-        "type": "command",
-        "command": "printf style-ready",
-        "padding": 0,
-    }
-    settings_path.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
-
-    configured_output = _run_with_scheduler("/output-style", handler=handler, scheduler=scheduler)
-    reset_output = _run_with_scheduler("/output-style reset", handler=handler, scheduler=scheduler)
-    reset_status_output = _run_with_scheduler("/output-style", handler=handler, scheduler=scheduler)
-
-    saved_after_reset = json.loads(settings_path.read_text())
-    vim_state = json.loads((tmp_path / ".koder" / "vim_state.json").read_text())
-    reloaded_output = _run_with_scheduler(
-        "/output-style",
-        handler=HarnessInteractiveCommandHandler(emit_console=False),
-        scheduler=scheduler,
-    )
-
-    assert "theme: adaptive" in default_output
-    assert "color: default" in default_output
-    assert "vim_mode: false" in default_output
-    assert "statusline: not configured" in default_output
-    assert "theme: dark" in theme_output
-    assert color_output == "Session color set to: cyan"
-    assert "vim: enabled" in vim_output
-    assert "theme: dark" in configured_output
-    assert "color: cyan" in configured_output
-    assert "vim_mode: true" in configured_output
-    assert "statusline: printf style-ready" in configured_output
-    assert "output-style: reset" in reset_output
-    assert "theme: adaptive" in reset_output
-    assert "color: default" in reset_output
-    assert "vim_mode: false" in reset_output
-    assert "theme_settings_path:" in reset_output
-    assert "vim_settings_path:" in reset_output
-    assert "statusline_settings_path:" in reset_output
-    assert saved_after_reset["outputStyle"]["theme"] == "adaptive"
-    assert "statusLine" not in saved_after_reset
-    assert vim_state == {"vim_enabled": False}
-    assert asyncio.run(session.get_color()) is None
-    assert "theme: adaptive" in reset_status_output
-    assert "color: default" in reset_status_output
-    assert "vim_mode: false" in reset_status_output
-    assert "statusline: not configured" in reset_status_output
-    assert "vim_mode: false" in reloaded_output
-
-
-def test_version_command_reports_runtime_source_build_and_cli_banner(monkeypatch):
-    monkeypatch.setenv("KODER_BUILD_TIME", "scenario-build")
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-
-    output = _run("/version", handler=handler)
-
-    assert "version: " in output
-    assert "package: koder" in output
-    assert "source: " in output
-    assert "build_time: scenario-build" in output
-    assert "cli_banner: " in output
-    assert "(Koder)" in output
-    assert "python:" not in output
-
-
 def test_live_resume_resolves_existing_sessions_and_rejects_missing_targets(
     tmp_path, monkeypatch, session_factory
 ):
@@ -273,40 +156,6 @@ def test_live_resume_resolves_existing_sessions_and_rejects_missing_targets(
     assert by_id == "session_switch:resume-target"
     assert missing == "Session missing-session was not found."
     assert "Found 2 sessions matching duplicate-title" in duplicate
-
-
-def test_live_backfill_sessions_migrates_legacy_ctx_rows(tmp_path, monkeypatch, session_factory):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    session = session_factory("backfill-current")
-    scheduler = SimpleNamespace(session=session)
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    db_path = Path(session.db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db_path)) as conn, conn:
-        conn.execute("create table ctx (sid text primary key, msgs text, title text)")
-        conn.execute(
-            "insert into ctx values (?, ?, ?)",
-            (
-                "legacy-session",
-                json.dumps([{"role": "user", "content": "legacy hello"}]),
-                "legacy-title",
-            ),
-        )
-
-    first = _run_with_scheduler("/backfill-sessions", handler=handler, scheduler=scheduler)
-    second = _run_with_scheduler("/backfill-sessions", handler=handler, scheduler=scheduler)
-    resume_output = _run_with_scheduler(
-        "/resume legacy-title", handler=handler, scheduler=scheduler
-    )
-
-    assert "backfill_sessions:" in first
-    assert "migrated: 1" in first
-    assert "legacy-title" in first
-    assert "migrated: 0" in second
-    assert resume_output == "session_switch:legacy-session"
-    assert asyncio.run(session_factory("legacy-session").get_title()) == "legacy-title"
-    with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("select migrated_sessions from migration_status").fetchone()[0] == 1
 
 
 def test_live_branch_command_reports_dirty_state_and_creates_branches(tmp_path, monkeypatch):
@@ -476,27 +325,6 @@ def test_live_rewind_and_history_show_only_the_task_of_a_structured_first_turn(
     assert asyncio.run(session.get_prompt_layout()) is None
 
 
-def test_live_magic_docs_command_lists_and_refreshes_marker_docs(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    docs = project / "docs"
-    docs.mkdir(parents=True)
-    (project / "AGENTS.md").write_text("# Project\n", encoding="utf-8")
-    magic_doc = docs / "runtime.md"
-    magic_doc.write_text("# MAGIC DOC: Runtime\n\nBody\n", encoding="utf-8")
-    monkeypatch.chdir(project)
-
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-
-    status_output = _run("/magic-docs", handler=handler)
-    refresh_output = _run("/magic-docs refresh", handler=handler)
-
-    assert "magic_docs:" in status_output
-    assert "docs/runtime.md: Runtime" in status_output
-    assert "magic_docs: refresh" in refresh_output
-    assert "updated: 1" in refresh_output
-    assert "## Koder Session Notes" in magic_doc.read_text(encoding="utf-8")
-
-
 def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / ".zshrc").write_text('export PS1="project:\\W\\$ "\n', encoding="utf-8")
@@ -542,7 +370,6 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     permissions_output = _run("/permissions", handler=handler)
     theme_output = _run("/theme", handler=handler)
     model_output = _run("/model", handler=handler)
-    files_output = _run("/files", handler=handler)
     diff_output = _run("/diff", handler=handler)
     branch_output = _run("/branch", handler=handler)
     plan_output = _run("/plan", handler=handler)
@@ -551,21 +378,17 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     login_output = _run("/login", handler=handler)
     logout_output = _run("/logout", handler=handler)
     review_output = _run("/review", handler=handler)
-    release_notes_output = _run("/release-notes", handler=handler)
     doctor_output = _run("/doctor", handler=handler)
     usage_output = _run("/usage", handler=handler)
     effort_output = _run("/effort", handler=handler)
-    version_output = _run("/version", handler=handler)
     env_output = _run("/env", handler=handler)
     add_dir_output = _run("/add-dir", handler=handler)
     agents_output = _run("/agents", handler=handler)
     fork_output = _run("/fork", handler=handler)
     pr_comments_output = _run("/pr_comments", handler=handler)
     peers_output = _run("/peers", handler=handler)
-    feedback_output = _run("/feedback", handler=handler)
     statusline_output = _run("/statusline", handler=handler)
-    color_output = _run("/color", handler=handler)
-    ctx_viz_output = _run("/ctx_viz", handler=handler)
+    context_details_output = _run("/context details", handler=handler)
     sandbox_output = _run("/sandbox", handler=handler)
     security_repo = tmp_path / "security-review-repo"
     security_repo.mkdir()
@@ -607,7 +430,6 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     assert "mode:" in permissions_output
     assert "theme: adaptive" in theme_output
     assert "model:" in model_output
-    assert files_output
     assert "## Diff" in diff_output
     assert "### Uncommitted changes" in diff_output
     assert branch_output
@@ -617,7 +439,6 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     assert login_output  # /login was removed; returns unknown-command message
     assert logout_output  # /logout was removed; returns unknown-command message
     assert "review" in review_output.lower() or "No changes" in review_output
-    assert release_notes_output
     assert "python:" in doctor_output
     assert "installation_type:" in doctor_output
     assert "invoked_binary:" in doctor_output
@@ -626,23 +447,16 @@ def test_live_harness_commands_return_runtime_backed_output(tmp_path, monkeypatc
     assert "ripgrep_path:" in doctor_output
     assert "requests:" in usage_output
     assert "effort level" in effort_output.lower()
-    assert version_output.startswith("version: ")
-    assert "package: koder" in version_output
-    assert "cli_banner:" in version_output
-    assert "python:" not in version_output
     assert "cwd:" in env_output
     assert "active_project_dir:" in add_dir_output
     assert "agents:" in agents_output
     assert "fork:" in fork_output
     assert "## Comments" in pr_comments_output
     assert "peers:" in peers_output
-    assert "feedback:" in feedback_output
-    assert "repo:" in feedback_output
     assert "statusline: configured from" in statusline_output
     saved_statusline = json.loads(home_settings.read_text(encoding="utf-8"))
     assert saved_statusline["statusLine"]["type"] == "command"
-    assert "Please provide a color." in color_output
-    assert "Working directory:" in ctx_viz_output
+    assert "Working directory:" in context_details_output
     assert "sandbox_enabled:" in sandbox_output
     assert "backend: unix-local" in sandbox_output
     assert "# Security Review" in security_review_output
@@ -653,68 +467,6 @@ def test_plan_command_returns_harness_owned_response():
     handler = HarnessInteractiveCommandHandler()
     output = _run("/plan", handler=handler)
     assert "plan" in output.lower()
-
-
-def test_feedback_command_persists_redacted_event(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    repo = tmp_path / "repo"
-    home.mkdir()
-    repo.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("KODER_FEEDBACK_SECRET", "feedback-secret-token-123456")
-    monkeypatch.chdir(repo)
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, text=True)
-    subprocess.run(
-        ["git", "config", "user.email", "koder@example.invalid"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Koder Test"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    (repo / "sample.txt").write_text("initial\n", encoding="utf-8")
-    subprocess.run(["git", "add", "sample.txt"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "initial"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    empty_output = _run("/feedback", handler=handler)
-    assert "saved: false" in empty_output
-    assert "usage: /feedback <message>" in empty_output
-    assert "cwd:" in empty_output
-
-    output = _run(
-        "/feedback please keep api_key=feedback-secret-token-123456",
-        handler=handler,
-    )
-    assert "feedback: saved" in output
-    assert "message: please keep api_key=[REDACTED]" in output
-    assert "repo: No git remote configured." in output
-    assert "branch:" in output
-    assert "cwd:" in output
-    assert "path:" in output
-    assert "feedback-secret-token-123456" not in output
-
-    feedback_path = home / ".koder" / "feedback" / "feedback.jsonl"
-    content = feedback_path.read_text(encoding="utf-8")
-    record = json.loads(content.splitlines()[-1])
-    assert record["message"] == "please keep api_key=[REDACTED]"
-    assert record["cwd"] == str(repo)
-    assert record["repo"] == "No git remote configured."
-    assert record["branch"]
-    assert "git_status" in record
-    assert "feedback-secret-token-123456" not in content
 
 
 def test_plan_command_toggles_permission_mode_and_blocks_mutations():
@@ -764,13 +516,13 @@ def test_help_command_uses_registry_descriptions_without_execute_placeholders():
 
     assert "Command Catalog:" in output
     assert "/hooks" in output
-    assert "List configured runtime hooks" in output
+    assert "List and manage trust approvals for runtime hooks" in output
     assert "/agents" in output
     assert "List, inspect, create, and manage local agents" in output
     assert "Execute /" not in output
     for command_name in handler.registry.list_names():
         assert f"/{command_name}" in output
-    assert command_output == "/hooks: List configured runtime hooks"
+    assert command_output == "/hooks: List and manage trust approvals for runtime hooks"
     assert missing_output == "help: unknown command /nope\nUse /help to list commands."
 
 
@@ -802,9 +554,8 @@ def test_local_semantic_gap_commands_are_runtime_backed(tmp_path, monkeypatch, s
 
     keybindings_output = _run("/keybindings", handler=handler)
     keybinding_set_output = _run("/keybindings set submit c-m", handler=handler)
-    output_style_output = _run("/output-style status", handler=handler)
-    thinkback_output = _run_with_scheduler("/thinkback", handler=handler, scheduler=scheduler)
-    replay_output = _run_with_scheduler("/thinkback-play", handler=handler, scheduler=scheduler)
+    history_output = _run_with_scheduler("/session history", handler=handler, scheduler=scheduler)
+    replay_output = _run_with_scheduler("/session transcript", handler=handler, scheduler=scheduler)
     tool_output = _run_with_scheduler("/debug-tool-call", handler=handler, scheduler=scheduler)
     tool_detail_output = _run_with_scheduler(
         "/debug-tool-call show 1", handler=handler, scheduler=scheduler
@@ -814,10 +565,8 @@ def test_local_semantic_gap_commands_are_runtime_backed(tmp_path, monkeypatch, s
     assert "- submit:" in keybindings_output
     assert "keybindings: set" in keybinding_set_output
     assert "action: submit" in keybinding_set_output
-    assert "output-style:" in output_style_output
-    assert "controls: /theme, /color, /statusline, /vim" in output_style_output
-    assert "session: recent prompts" in thinkback_output
-    assert "inspect sample failure" in thinkback_output
+    assert "session: recent prompts" in history_output
+    assert "inspect sample failure" in history_output
     assert "session: replaying" in replay_output
     assert "assistant: checking it" in replay_output
     assert "debug-tool-call:" in tool_output
@@ -935,7 +684,7 @@ def test_schedule_command_lists_cron_registry_and_edges(tmp_path, monkeypatch):
     try:
         empty_output = _run("/schedule", handler=handler)
         assert "No loop jobs" in empty_output
-        assert "Usage: /loop" in _run("/schedule delete fixture", handler=handler)
+        assert "not found" in _run("/schedule delete fixture", handler=handler).lower()
 
         first = json.loads(cron_module.cron_create("0 9 * * *", "morning standup"))
         second = json.loads(
@@ -1132,16 +881,16 @@ def test_local_setup_and_diagnostic_gap_commands_are_runtime_backed(
 
     mcp_output = _run("/mcp", handler=handler)
     mcp_invalid_output = _run("/mcp now", handler=handler)
-    assistant_output = _run_with_scheduler("/assistant", handler=handler, scheduler=scheduler)
-    assistant_list_output = _run("/assistant list", handler=handler)
+    agents_output = _run_with_scheduler("/agents", handler=handler, scheduler=scheduler)
+    agents_list_output = _run("/agents list", handler=handler)
     status_output = _run_with_scheduler("/status", handler=handler, scheduler=scheduler)
 
     assert mcp_output == "No MCP servers configured."
     assert mcp_invalid_output == "Usage: /mcp"
-    assert "agents:" in assistant_output
+    assert "agents:" in agents_output
     assert "active_profile: general-purpose" in status_output
-    assert assistant_output == assistant_list_output
-    assert "general-purpose" in assistant_list_output
+    assert agents_output == agents_list_output
+    assert "general-purpose" in agents_list_output
 
 
 def test_init_command_dispatches_repository_aware_skill_without_template_writes(
@@ -1151,11 +900,6 @@ def test_init_command_dispatches_repository_aware_skill_without_template_writes(
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "pyproject.toml").write_text("[project]\nname = 'fixture'\n", encoding="utf-8")
-    (repo / "docs").mkdir()
-    (repo / "docs" / "runtime-notes.md").write_text(
-        "# MAGIC DOC: Runtime Notes\n\nKeep this fixture current.\n",
-        encoding="utf-8",
-    )
     monkeypatch.chdir(repo)
     handler = HarnessInteractiveCommandHandler(emit_console=False)
 
@@ -1170,81 +914,7 @@ def test_init_command_dispatches_repository_aware_skill_without_template_writes(
     assert "uv run black" not in prompt
     agents_md = repo / "AGENTS.md"
     assert not agents_md.exists()  # The model/tool loop owns writes, not the slash handler.
-    agents_md.write_text("# Existing human guide\n", encoding="utf-8")
-    assert (
-        _run_with_scheduler("/init-explore tests", handler=handler, scheduler=scheduler)
-        == "repository-aware guide"
-    )
-    assert scheduler.handle.await_args.args[0] == prompt
-    assert agents_md.read_text(encoding="utf-8") == "# Existing human guide\n"
     assert "Usage: /init" in _run("/init --help", handler=handler)
-
-
-def test_advisor_command_runs_local_review_with_current_session_and_repo(
-    tmp_path, monkeypatch, session_factory
-):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, text=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    tracked = repo / "auth.py"
-    tracked.write_text("def auth():\n    return 'ok'\n", encoding="utf-8")
-    subprocess.run(["git", "add", "auth.py"], cwd=repo, check=True, capture_output=True, text=True)
-    subprocess.run(
-        ["git", "commit", "-m", "seed"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    tracked.write_text("def auth(user_input):\n    return user_input\n", encoding="utf-8")
-    monkeypatch.chdir(repo)
-
-    session = session_factory("advisor-live-session", db_path=str(tmp_path / "koder.db"))
-    asyncio.run(
-        session.add_items(
-            [
-                {"role": "user", "content": "Please review auth changes."},
-                {"role": "assistant", "content": "I updated auth and tests."},
-            ]
-        )
-    )
-    scheduler = SimpleNamespace(session=session)
-    captured: dict[str, object] = {}
-
-    async def _fake_completion(messages, model=None, **kwargs):
-        captured["messages"] = messages
-        captured["model"] = model
-        return "# Advisor Review\n\n## Recommended Next Steps\n- Add a regression test."
-
-    monkeypatch.setattr("koder_agent.harness.commands.advisor.llm_completion", _fake_completion)
-
-    handler = HarnessInteractiveCommandHandler(emit_console=False)
-    output = _run_with_scheduler(
-        "/advisor focus on auth regressions", handler=handler, scheduler=scheduler
-    )
-
-    assert output.startswith("# Advisor Review")
-    assert "regression test" in output
-    assert str(captured["model"]).endswith("gpt-5.5")
-    prompt = captured["messages"][-1]["content"]
-    assert "Please review auth changes." in prompt
-    assert "focus on auth regressions" in prompt.lower()
-    assert "return user_input" in prompt
 
 
 def test_brief_command_toggles_runtime_mode(tmp_path, monkeypatch):
@@ -1265,7 +935,7 @@ def test_retired_buddy_command_is_not_registered():
     assert "Unknown command 'buddy'" in _run("/buddy", handler=handler)
 
 
-def test_ctx_viz_command_reports_session_snapshot_when_scheduler_present(
+def test_context_details_command_reports_session_snapshot_when_scheduler_present(
     tmp_path, monkeypatch, session_factory
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -1281,7 +951,7 @@ def test_ctx_viz_command_reports_session_snapshot_when_scheduler_present(
     scheduler = SimpleNamespace(session=session)
     handler = HarnessInteractiveCommandHandler(emit_console=False)
 
-    output = _run_with_scheduler("/ctx_viz", handler=handler, scheduler=scheduler)
+    output = _run_with_scheduler("/context details", handler=handler, scheduler=scheduler)
 
     assert "Working directory:" in output
     assert "Session messages: 2" in output
@@ -1872,69 +1542,6 @@ def test_export_command_summarizes_and_writes_session_content(tmp_path, monkeypa
     assert "assistant: world" in exported_markdown
 
 
-def test_files_command_lists_files_already_in_session_context(tmp_path):
-    handler = HarnessInteractiveCommandHandler()
-
-    tracked_one = tmp_path / "src" / "auth.py"
-    tracked_two = tmp_path / "docs" / "guide.md"
-    tracked_notebook = tmp_path / "notebooks" / "analysis.ipynb"
-    missing_file = tmp_path / "missing.md"
-    tracked_one.parent.mkdir(parents=True)
-    tracked_two.parent.mkdir(parents=True)
-    tracked_notebook.parent.mkdir(parents=True)
-    tracked_one.write_text("print('auth')\n", encoding="utf-8")
-    tracked_two.write_text("# guide\n", encoding="utf-8")
-    tracked_notebook.write_text('{"cells": []}\n', encoding="utf-8")
-
-    class _Session:
-        session_id = "files-context-demo"
-
-        async def get_items(self):
-            return [
-                {
-                    "type": "function_call",
-                    "name": "read_file",
-                    "arguments": json.dumps({"path": str(tracked_one)}),
-                },
-                {
-                    "tool_calls": [
-                        {
-                            "function": {
-                                "name": "write_file",
-                                "arguments": json.dumps({"file_path": str(tracked_two)}),
-                            }
-                        }
-                    ]
-                },
-                {
-                    "type": "function_call",
-                    "name": "read_file",
-                    "arguments": json.dumps({"path": str(tracked_one)}),
-                },
-                {
-                    "type": "function_call",
-                    "name": "edit_file",
-                    "arguments": json.dumps({"path": str(missing_file)}),
-                },
-                {
-                    "type": "function_call",
-                    "name": "notebook_edit",
-                    "arguments": json.dumps({"notebook_path": str(tracked_notebook)}),
-                },
-            ]
-
-    scheduler = SimpleNamespace(session=_Session())
-
-    files_output = _run_with_scheduler("/files", handler=handler, scheduler=scheduler)
-
-    assert files_output.startswith("Files in context:\n")
-    assert "src/auth.py (exists)" in files_output
-    assert "docs/guide.md (exists)" in files_output
-    assert "notebooks/analysis.ipynb (exists)" in files_output
-    assert "missing.md (missing)" in files_output
-    assert files_output.count("src/auth.py") == 1
-
-
 def test_context_consumers_ignore_invalid_persisted_tool_targets(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     decoy = tmp_path / "safe-decoy.ipynb"
@@ -1985,14 +1592,12 @@ def test_context_consumers_ignore_invalid_persisted_tool_targets(tmp_path, monke
     )
     handler = HarnessInteractiveCommandHandler(emit_console=False)
 
-    files_output = _run_with_scheduler("/files", handler=handler, scheduler=scheduler)
     context_output = _run_with_scheduler("/context", handler=handler, scheduler=scheduler)
     insights_output = _run_with_scheduler("/insights", handler=handler, scheduler=scheduler)
 
-    assert files_output == "No files in context"
     assert "### Files in context" not in context_output
     assert "Files in context: 0" in insights_output
-    for output in (files_output, context_output, insights_output):
+    for output in (context_output, insights_output):
         assert decoy.name not in output
         assert actual.name not in output
 

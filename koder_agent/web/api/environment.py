@@ -390,7 +390,7 @@ CATALOGUE: tuple[tuple[str, tuple[tuple[str, str, str | None], ...]], ...] = (
                 None,
             ),
             ("KODER_TUI_RUN_ID", "Run id written into that record.", None),
-            ("KODER_BUILD_TIME", "Build time printed by /version.", None),
+            ("KODER_BUILD_TIME", "Build time reported in runtime version metadata.", None),
         ),
     ),
 )

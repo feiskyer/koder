@@ -53,7 +53,6 @@ MENU_PRIORITY: tuple[str, ...] = (
 # only left out of the ``/`` menu and the help overview.
 HIDDEN_MENU_COMMANDS: frozenset[str] = frozenset(
     {
-        "backfill-sessions",
         "debug-tool-call",
     }
 )

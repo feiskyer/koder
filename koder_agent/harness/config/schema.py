@@ -25,8 +25,6 @@ class HarnessRuntimeConfig(BaseModel):
 
     permission_mode: str = Field(default="default")
     teammate_mode: Literal["auto", "tmux", "in-process"] = Field(default="auto")
-    last_release_notes_seen: str | None = Field(default=None)
-    advisor_model: str | None = Field(default=None)
     brief_mode_enabled: bool = Field(default=False)
     reasoning_display: ReasoningDisplayMode = Field(default="off")
     auto_dream_write_mode: Literal["off", "review", "automatic"] = Field(default="review")

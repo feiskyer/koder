@@ -54,9 +54,6 @@ def _isolate_brief_agent_factory(monkeypatch, tmp_path):
             },
         },
     )
-    monkeypatch.setattr(
-        "koder_agent.agentic.agent.load_active_output_style_body", lambda _cwd: None
-    )
 
 
 # ---------------------------------------------------------------------------
