@@ -520,8 +520,13 @@ def test_help_command_uses_registry_descriptions_without_execute_placeholders():
     assert "/agents" in output
     assert "List, inspect, create, and manage local agents" in output
     assert "Execute /" not in output
+    from koder_agent.harness.commands.next_view import HIDDEN_MENU_COMMANDS
+
     for command_name in handler.registry.list_names():
-        assert f"/{command_name}" in output
+        if command_name in HIDDEN_MENU_COMMANDS:
+            assert f"/{command_name}" not in output
+        else:
+            assert f"/{command_name}" in output
     assert command_output == "/hooks: List and manage trust approvals for runtime hooks"
     assert missing_output == "help: unknown command /nope\nUse /help to list commands."
 
@@ -627,9 +632,10 @@ def test_insights_command_reports_session_counts(tmp_path, monkeypatch, session_
     assert "User messages: 1" in output
     assert "Assistant messages: 1" in output
     assert "Tool results: 1" in output
-    assert "Tool calls: 1" in output
+    assert "Tool calls: 2" in output
     assert "Tool usage:" in output
     assert "- read_file: 1" in output
+    assert "- write_file: 1" in output
     assert "Files in context: 2" in output
     assert "- AGENTS.md" in output
     assert "- docs/runtime-notes.md" in output

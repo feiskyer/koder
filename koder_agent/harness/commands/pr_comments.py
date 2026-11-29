@@ -154,19 +154,33 @@ def _parse_pr_metadata(raw: str | None) -> tuple[int, str, str] | None:
     if not isinstance(data, dict):
         return None
     number = data.get("number")
-    head_repo = data.get("headRepository") or {}
-    owner = (head_repo.get("owner") or {}).get("login")
-    repo = head_repo.get("name")
-    if not isinstance(number, int) or not owner or not repo:
+    if not isinstance(number, int):
+        return None
+    # Prefer the PR's base repository from its canonical URL (works for fork PRs).
+    url = str(data.get("url") or "").strip()
+    if url:
+        from urllib.parse import urlparse
+
+        path_parts = [part for part in urlparse(url).path.split("/") if part]
+        if len(path_parts) >= 4 and path_parts[2] == "pull":
+            return number, path_parts[0], path_parts[1]
+    base_repo = data.get("baseRepository") or data.get("headRepository") or {}
+    owner = (base_repo.get("owner") or {}).get("login")
+    repo = base_repo.get("name")
+    if not owner or not repo:
         return None
     return number, str(owner), str(repo)
 
 
-async def run_pr_comments(*, cwd: Path | None = None) -> str:
-    """Fetch and format comments for the current pull request via gh."""
+async def run_pr_comments(*, cwd: Path | None = None, pr_ref: str | None = None) -> str:
+    """Fetch and format comments for a pull request via gh."""
 
     repo_cwd = (cwd or Path.cwd()).resolve()
-    pr_view = await _run_gh("pr", "view", "--json", "number,headRepository", cwd=repo_cwd)
+    view_args = ["pr", "view"]
+    if pr_ref:
+        view_args.append(pr_ref)
+    view_args.extend(["--json", "number,url,headRepository"])
+    pr_view = await _run_gh(*view_args, cwd=repo_cwd)
     metadata = _parse_pr_metadata(pr_view)
     if metadata is None:
         return "pr-comments: unable to resolve current PR via gh."

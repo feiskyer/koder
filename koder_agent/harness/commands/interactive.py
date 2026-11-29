@@ -61,7 +61,11 @@ from koder_agent.harness.commands.agents_view import (
     render_agents_overview,
 )
 from koder_agent.harness.commands.brief import run_brief
-from koder_agent.harness.commands.next_view import render_help, render_status_card
+from koder_agent.harness.commands.next_view import (
+    HIDDEN_MENU_COMMANDS,
+    render_help,
+    render_status_card,
+)
 from koder_agent.harness.commands.pr_comments import run_pr_comments
 from koder_agent.harness.commands.registry import CommandRegistry
 from koder_agent.harness.commands.review_context import session_transcript_from_items
@@ -117,6 +121,7 @@ from koder_agent.harness.session_env import (
     set_session_env_var,
 )
 from koder_agent.harness.statusline_settings import (
+    resolve_statusline_config,
     update_user_statusline_config,
 )
 from koder_agent.harness.statusline_setup import auto_configure_statusline_from_shell_prompt
@@ -446,6 +451,8 @@ class HarnessInteractiveCommandHandler:
         command_list: list[tuple[str, str]] = []
         for name in self.commands:
             spec = self.registry.get(name)
+            if spec is not None and not spec.enabled:
+                continue
             description = spec.help_text if spec else f"Execute /{name}"
             command_list.append((name, description))
         for skill in self._user_visible_skills().values():
@@ -499,10 +506,11 @@ class HarnessInteractiveCommandHandler:
         if not self.is_slash_command(user_input):
             return None
 
-        if user_input.strip() == "/":
+        stripped = user_input.strip()
+        if stripped == "/":
             return await self._show_command_selection()
 
-        parts = user_input[1:].split()
+        parts = stripped[1:].split()
         if not parts:
             return await self._show_command_selection()
 
@@ -522,28 +530,37 @@ class HarnessInteractiveCommandHandler:
             else raw_command_name.lower()
         )
         args = parts[1:]
-        if command_name not in self.commands and exact_mcp_prompt is None:
-            command_name, args = self.registry.resolve(command_name, args)
+        registry = getattr(self, "registry", None)
+        if command_name not in self.commands and exact_mcp_prompt is None and registry is not None:
+            command_name, args = registry.resolve(command_name, args)
 
-        if command_name == "sandbox" and (
-            args[:1] in (["setup"], ["bridge"])
-            or (len(args) >= 3 and args[0] == "node" and args[2] in {"setup", "bridge"})
+        spec = registry.get(command_name) if registry is not None else None
+        command_enabled = spec is None or spec.enabled
+
+        if (
+            command_enabled
+            and command_name == "sandbox"
+            and (
+                args[:1] in (["setup"], ["bridge"])
+                or (len(args) >= 3 and args[0] == "node" and args[2] in {"setup", "bridge"})
+            )
         ):
             import shlex
 
             try:
-                args = shlex.split(user_input[1:])[1:]
+                args = shlex.split(stripped[1:])[1:]
             except ValueError as error:
                 return f"Invalid /sandbox {args[2] if args[0] == 'node' else args[0]} arguments: {error}"
 
-        if command_name not in self.commands:
+        if command_name not in self.commands or not command_enabled:
             if exact_mcp_prompt is not None:
                 with _command_usage_scope(scheduler, command_name):
                     return await self._execute_mcp_prompt(exact_mcp_prompt, scheduler, args)
             skills = self._user_visible_skills()
-            if command_name in skills:
-                with _command_usage_scope(scheduler, command_name):
-                    return await self._execute_dynamic_skill(skills[command_name], scheduler, args)
+            matched_skill = skills.get(raw_command_name) or skills.get(command_name)
+            if matched_skill is not None:
+                with _command_usage_scope(scheduler, matched_skill.name):
+                    return await self._execute_dynamic_skill(matched_skill, scheduler, args)
             # Check MCP prompt commands
             if command_name.startswith("mcp__"):
                 from koder_agent.mcp.prompts import get_prompt_registry
@@ -555,7 +572,11 @@ class HarnessInteractiveCommandHandler:
                 if prompt is not None:
                     with _command_usage_scope(scheduler, command_name):
                         return await self._execute_mcp_prompt(prompt, scheduler, args)
-            available = ", ".join(self.commands.keys())
+            available = ", ".join(
+                name
+                for name in self.commands
+                if (self.registry.get(name) is None or self.registry.get(name).enabled)
+            )
             return f"❌ Unknown command '{command_name}'. Available commands: {available}"
 
         try:
@@ -579,48 +600,59 @@ class HarnessInteractiveCommandHandler:
             return
 
     async def _show_command_selection(self) -> str:
+        visible_commands = [
+            (name, description)
+            for name, description in self.get_command_list()
+            if name not in HIDDEN_MENU_COMMANDS
+        ]
         command_lines = ["Available Slash Commands"]
-        for name, description in self.get_command_list():
+        for name, description in visible_commands:
             command_lines.append(f"/{name}: {description}")
         plain_text = "\n".join(command_lines)
 
         if not self.emit_console:
             return plain_text
 
-        command_list = self.get_command_list()
         table = Table(
             title="📋 Available Slash Commands",
             show_header=True,
             header_style="bold cyan",
             caption=(
-                f"Showing {min(len(command_list), 24)} of {len(command_list)} commands. "
+                f"Showing {min(len(visible_commands), 24)} of {len(visible_commands)} commands. "
                 "Keep typing after / to filter."
             ),
         )
         table.add_column("Command", style="cyan", width=16)
         table.add_column("Description", style="white")
-        for name, description in command_list[:24]:
+        for name, description in visible_commands[:24]:
             table.add_row(f"/{name}", description)
         print_reflowable(console, table)
         return ""
 
     async def _execute_help(self, _scheduler, _args: list[str]) -> str:
         catalog_lines = [
-            f"/{name:<20} {self.registry.get(name).help_text}"
+            f"/{name:<20} {spec.help_text}"
             for name in sorted(self.registry.list_names())
-            if self.registry.get(name) is not None
+            if name not in HIDDEN_MENU_COMMANDS
+            and (spec := self.registry.get(name)) is not None
+            and spec.enabled
         ]
         if _args:
             command_name = _args[0].lstrip("/")
             spec = self.registry.get(command_name)
-            if spec is None:
-                return f"help: unknown command /{command_name}\nUse /help to list commands."
-            aliases = (
-                f"\naliases: {', '.join('/' + alias for alias in spec.aliases)}"
-                if spec.aliases
-                else ""
-            )
-            return f"/{spec.name}: {spec.help_text}{aliases}"
+            if spec is not None and spec.enabled:
+                aliases = (
+                    f"\naliases: {', '.join('/' + alias for alias in spec.aliases)}"
+                    if spec.aliases
+                    else ""
+                )
+                return f"/{spec.name}: {spec.help_text}{aliases}"
+            skills = self._user_visible_skills()
+            skill = skills.get(command_name) or skills.get(command_name.lower())
+            if skill is not None:
+                hint = f" {skill.argument_hint}" if skill.argument_hint else ""
+                return f"/{skill.name}: {skill.description or 'Execute skill'}{hint}"
+            return f"help: unknown command /{command_name}\nUse /help to list commands."
 
         command_catalog = "\n".join(catalog_lines)
         if not self.emit_console:
@@ -720,10 +752,32 @@ Koder understands your codebase, edits files with your permission, and runs loca
             f"Working directory: {os.getcwd()}"
         )
 
+    @staticmethod
+    def _redact_config_secrets(data: object) -> object:
+        if isinstance(data, dict):
+            redacted: dict[object, object] = {}
+            for key, value in data.items():
+                key_lower = str(key).lower()
+                if (
+                    isinstance(value, str)
+                    and value
+                    and any(
+                        marker in key_lower for marker in ("api_key", "secret", "token", "password")
+                    )
+                ):
+                    redacted[key] = "[REDACTED]"
+                else:
+                    redacted[key] = HarnessInteractiveCommandHandler._redact_config_secrets(value)
+            return redacted
+        if isinstance(data, list):
+            return [HarnessInteractiveCommandHandler._redact_config_secrets(item) for item in data]
+        return data
+
     async def _execute_config(self, _scheduler, _args: list[str]) -> str:
         config = get_config()
+        dumped = self._redact_config_secrets(config.model_dump(exclude_none=False))
         rendered = yaml.safe_dump(
-            config.model_dump(exclude_none=False),
+            dumped,
             sort_keys=False,
             allow_unicode=True,
         ).strip()
@@ -747,9 +801,13 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return False
 
     async def _execute_model(self, _scheduler, _args: list[str]) -> str:
+        if _args and _args[0] in {"-h", "--help", "help"}:
+            return "Usage: /model [provider/model-name]"
         manager = get_config_manager()
         config = manager.load()
         if _args:
+            if len(_args) != 1:
+                return "Usage: /model [provider/model-name]"
             selected = _args[0].strip()
             provider, model_name, env_model = _normalize_model_selection(
                 selected,
@@ -1700,7 +1758,10 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 item
                 for item in items
                 if isinstance(item, dict)
-                and item.get("role") in {"user", "assistant", "system", "tool"}
+                and (
+                    item.get("role") in {"user", "assistant", "system", "tool"}
+                    or item.get("type") in {"function_call", "function_call_output"}
+                )
             ]
             conversation_tokens = estimate_messages_tokens(conversation_items)
             context_files = self._collect_context_file_paths(items)
@@ -1769,9 +1830,18 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     ("assistant", "assistant messages"),
                     ("tool", "tool results"),
                 ):
-                    tokens = estimate_messages_tokens(
-                        [item for item in conversation_items if item.get("role") == role]
-                    )
+                    if role == "tool":
+                        role_items = [
+                            item
+                            for item in conversation_items
+                            if item.get("role") == "tool"
+                            or item.get("type") in {"function_call", "function_call_output"}
+                        ]
+                    else:
+                        role_items = [
+                            item for item in conversation_items if item.get("role") == role
+                        ]
+                    tokens = estimate_messages_tokens(role_items)
                     pct = tokens / max_context * 100 if max_context else 0.0
                     lines.append(f"{label}: {tokens:,} ({pct:.1f}%) {self._context_usage_bar(pct)}")
                 if percentage >= 80:
@@ -1855,7 +1925,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                         candidate_id,
                         memory_store=memory_store,
                         skill_store=skill_store,
-                        skill_draft_dir=Path.home() / ".koder" / "skill-drafts",
+                        skill_draft_dir=harness_home_dir() / "skill-drafts",
                     )
                     noun = "memory candidate" if result.kind == "memory" else "skill draft"
                     return f"{noun} approved\nstatus: {result.status}\npath: {result.output_path}"
@@ -1874,7 +1944,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
 
         memory_dirs = [
             Path.cwd() / ".koder" / "memory",
-            Path.home() / ".koder" / "memory",
+            harness_home_dir() / "memory",
         ]
 
         files_found = []
@@ -2119,13 +2189,21 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 )
             self.current_theme = requested
             settings_path = _save_output_theme(self.current_theme)
+            from koder_agent.ui.theme import reset_theme
+
+            reset_theme()
         else:
             self.current_theme = _load_output_theme()
             settings_path = _output_style_settings_path()
         return f"theme: {self.current_theme}\nsettings_path: {settings_path}"
 
+    def _sync_live_keybindings(self) -> None:
+        kb_manager = getattr(self.interactive_prompt, "keybinding_manager", None)
+        if kb_manager is not None and hasattr(kb_manager, "load"):
+            kb_manager.load()
+
     async def _execute_keybindings(self, _scheduler, args: list[str]) -> str:
-        config_path = Path.home() / ".koder" / "keybindings.json"
+        config_path = harness_home_dir() / "keybindings.json"
         manager = KeybindingManager(config_path=config_path)
 
         if not args or args[0] in {"list", "status"}:
@@ -2159,6 +2237,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
             except ValueError as exc:
                 return f"keybindings: invalid key\nkey: {key}\nerror: {exc}"
             manager.save()
+            self._sync_live_keybindings()
             return (
                 "keybindings: set\n"
                 f"action: {binding_action}\n"
@@ -2174,6 +2253,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 return "keybindings: unknown action\nvalid_actions: " + ", ".join(valid_actions)
             manager.set_override(binding_action, None)
             manager.save()
+            self._sync_live_keybindings()
             return f"keybindings: unset\naction: {binding_action}\nsettings_path: {config_path}"
 
         if action == "reset":
@@ -2182,11 +2262,13 @@ Koder understands your codebase, edits files with your permission, and runs loca
             binding_action = args[1]
             if binding_action == "all":
                 config_path.unlink(missing_ok=True)
+                self._sync_live_keybindings()
                 return f"keybindings: reset all\nsettings_path: {config_path}"
             if binding_action not in DEFAULT_KEYBINDINGS:
                 return "keybindings: unknown action\nvalid_actions: " + ", ".join(valid_actions)
             manager.reset(binding_action)
             manager.save()
+            self._sync_live_keybindings()
             return f"keybindings: reset\naction: {binding_action}\nsettings_path: {config_path}"
 
         return "Usage: /keybindings [list|set <action> <key>|unset <action>|reset <action|all>]"
@@ -2452,6 +2534,19 @@ Koder understands your codebase, edits files with your permission, and runs loca
         for item in items:
             if not isinstance(item, dict):
                 continue
+            item_type = str(item.get("type", "")).strip().lower()
+            if item_type == "function_call":
+                tool_name = str(item.get("name") or "tool")
+                args_text = str(item.get("arguments") or "")
+                transcript_records.append(
+                    {"role": "tool_call", "content": f"{tool_name}({args_text})"}
+                )
+                continue
+            if item_type == "function_call_output":
+                output_text = self._flatten_session_text(item.get("output"))
+                if output_text:
+                    transcript_records.append({"role": "tool", "content": output_text})
+                continue
             role = str(item.get("role", "")).strip().lower()
             text = self._flatten_session_text(item.get("content"))
             if role not in {"user", "assistant", "system", "tool"} or not text:
@@ -2539,7 +2634,7 @@ Koder understands your codebase, edits files with your permission, and runs loca
             options = parse_review_arguments(_args)
         except ReviewArgumentError as exc:
             return f"{REVIEW_USAGE}\n{exc}"
-        transcript, _ = session_transcript_from_items(await self._get_session_items(_scheduler))
+        transcript, _ = session_transcript_from_items(await self._session_display_items(_scheduler))
         result = await run_review(
             **options,
             cwd=Path.cwd(),
@@ -2920,7 +3015,35 @@ Koder understands your codebase, edits files with your permission, and runs loca
         return "__EXIT__"
 
     async def _execute_plan(self, _scheduler, _args: list[str]) -> str:
-        if self.plan_mode_service.is_plan_mode():
+        action = _args[0].strip().lower() if _args else "toggle"
+        if len(_args) > 1 or action not in {"toggle", "on", "off", "status"}:
+            return "Usage: /plan [on|off|status]"
+
+        in_plan = self.plan_mode_service.is_plan_mode()
+        if action == "status":
+            return "\n".join(
+                [
+                    f"plan_mode: {'enabled' if in_plan else 'disabled'}",
+                    f"permission_mode: {self.permission_service.mode.value}",
+                ]
+            )
+        if action == "on" and in_plan:
+            return "\n".join(
+                [
+                    "Already in plan mode (read-only).",
+                    "mode: plan",
+                    f"permission_mode: {self.permission_service.mode.value}",
+                ]
+            )
+        if action == "off" and not in_plan:
+            return "\n".join(
+                [
+                    "Plan mode is not active.",
+                    f"permission_mode: {self.permission_service.mode.value}",
+                ]
+            )
+
+        if in_plan:
             result = self.plan_mode_service.exit_plan_mode()
             self.permission_service.mode = self._pre_plan_permission_mode
             return "\n".join(
@@ -3169,7 +3292,12 @@ Koder understands your codebase, edits files with your permission, and runs loca
         if session_vars:
             lines.append("session_env:")
             for key, value in sorted(session_vars.items()):
-                lines.append(f"- {key}={value}")
+                key_upper = key.upper()
+                if any(marker in key_upper for marker in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+                    display_value = "[REDACTED]" if value else ""
+                else:
+                    display_value = value
+                lines.append(f"- {key}={display_value}")
         else:
             lines.append("session_env: none")
         return "\n".join(lines)
@@ -3223,7 +3351,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     target_dir = project_agents_dir(Path.cwd())
                 else:
                     return "agents: scope must be project or user"
-                name = _args[2]
+                name = _args[2].strip()
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name) or ".." in name:
+                    return f"agents: invalid agent name '{name}' (use letters, digits, '.', '_' or '-')"
                 description = " ".join(_args[3:]).strip()
                 target_dir.mkdir(parents=True, exist_ok=True)
                 target_file = target_dir / f"{name}.md"
@@ -3244,7 +3374,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
             if action == "delete":
                 if len(_args) < 2:
                     return "agents: usage /agents delete <name>"
-                name = _args[1]
+                name = _args[1].strip()
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name) or ".." in name:
+                    return f"agents: invalid agent name '{name}'"
                 candidates = [
                     project_agents_dir(Path.cwd()) / f"{name}.md",
                     user_agents_dir() / f"{name}.md",
@@ -3294,6 +3426,21 @@ Koder understands your codebase, edits files with your permission, and runs loca
         service = self.team_service
         if _args:
             action = _args[0]
+            if action == "list":
+                team_ids = (
+                    sorted(
+                        entry.name
+                        for entry in service.teams_root.iterdir()
+                        if entry.is_dir() and (entry / "config.json").is_file()
+                    )
+                    if service.teams_root.is_dir()
+                    else []
+                )
+                if not team_ids:
+                    return f"peers: no teams found\nteams_root: {service.teams_root}"
+                return "\n".join(
+                    [f"peers: teams ({len(team_ids)})", *(f"- {tid}" for tid in team_ids)]
+                )
             if action == "create":
                 if len(_args) < 2:
                     return "peers: usage /peers create <team-name>"
@@ -3807,18 +3954,29 @@ Koder understands your codebase, edits files with your permission, and runs loca
                         ]
                     )
                 return "peers: usage /peers task <create|claim|complete|list> <team-id> [...]"
-        team_id = service.create_team("peers")
+            return (
+                f"peers: unknown subcommand '{_args[0]}'\n"
+                "commands: list, create, show, spawn, send, inbox, history, task, memory, mode, plan, shutdown, cleanup"
+            )
         return (
             "peers: available\n"
-            f"sample_team_id: {team_id}\n"
             f"teammate_mode: {mode}\n"
             f"effective_teammate_mode: {execution_mode}\n"
-            "commands: create, show, spawn, send, inbox, history, task, memory, mode, plan, shutdown, cleanup\n"
+            "commands: list, create, show, spawn, send, inbox, history, task, memory, mode, plan, shutdown, cleanup\n"
             f"teams_root: {service.teams_root}\n"
             f"tasks_root: {service.tasks_root}"
         )
 
     async def _execute_statusline(self, scheduler, _args: list[str]) -> str:
+        if _args and _args[0].strip().lower() in {"status", "show"} and len(_args) == 1:
+            statusline = resolve_statusline_config(Path.cwd())
+            if statusline is None:
+                return "statusline: not configured"
+            return (
+                f"statusline: {statusline.command}\n"
+                f"padding: {statusline.padding}\n"
+                f"source: {statusline.source_path}"
+            )
         if _args and _args[0].strip().lower() in {"clear", "delete", "remove", "off", "disable"}:
             settings_path = update_user_statusline_config(None)
             return f"statusline: removed custom status line from {settings_path}"
@@ -3850,24 +4008,14 @@ Koder understands your codebase, edits files with your permission, and runs loca
             return "Usage: /btw <question>"
 
         transcript_lines: list[str] = []
-        if (
-            _scheduler is not None
-            and hasattr(_scheduler, "session")
-            and hasattr(_scheduler.session, "get_items")
-        ):
-            try:
-                items = await _scheduler.session.get_items()
-            except Exception:
-                items = []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                role = str(item.get("role", "")).strip().lower()
-                if role not in {"user", "assistant"}:
-                    continue
-                text = self._flatten_session_text(item.get("content"))
-                if text:
-                    transcript_lines.append(f"{role}: {text}")
+        items = await self._session_display_items(_scheduler)
+        for item in items:
+            role = str(item.get("role", "")).strip().lower()
+            if role not in {"user", "assistant"}:
+                continue
+            text = self._flatten_session_text(item.get("content"))
+            if text:
+                transcript_lines.append(f"{role}: {text}")
 
         prompt_parts = []
         if transcript_lines:
@@ -3964,7 +4112,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
         )
 
         permission_token = set_tool_permission_context(
-            scheduler.permission_service, approver=scheduler.approver
+            getattr(scheduler, "permission_service", None)
+            or getattr(self, "permission_service", None),
+            approver=getattr(scheduler, "approver", None),
         )
         try:
             with input_port_scope(host.input_port) if host is not None else nullcontext():
@@ -4053,7 +4203,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
             )
 
             token = set_tool_permission_context(
-                _scheduler.permission_service, approver=_scheduler.approver
+                getattr(_scheduler, "permission_service", None)
+                or getattr(self, "permission_service", None),
+                approver=getattr(_scheduler, "approver", None),
             )
 
             async def archived_options():
@@ -4305,7 +4457,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 )
 
                 permission_token = set_tool_permission_context(
-                    _scheduler.permission_service, approver=_scheduler.approver
+                    getattr(_scheduler, "permission_service", None)
+                    or getattr(self, "permission_service", None),
+                    approver=getattr(_scheduler, "approver", None),
                 )
                 try:
                     with selected_scope():
@@ -4371,7 +4525,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
 
             host = getattr(self.interactive_prompt, "_terminal_host", None)
             token = set_tool_permission_context(
-                _scheduler.permission_service, approver=_scheduler.approver
+                getattr(_scheduler, "permission_service", None)
+                or getattr(self, "permission_service", None),
+                approver=getattr(_scheduler, "approver", None),
             )
             try:
                 with (
@@ -4413,7 +4569,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 )
 
                 token = set_tool_permission_context(
-                    _scheduler.permission_service, approver=_scheduler.approver
+                    getattr(_scheduler, "permission_service", None)
+                    or getattr(self, "permission_service", None),
+                    approver=getattr(_scheduler, "approver", None),
                 )
                 try:
                     if _args[0] == "fresh":
@@ -4601,7 +4759,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 if len(_args) < 2:
                     return "Usage: /sandbox skill <name> [arguments]"
                 token = set_tool_permission_context(
-                    _scheduler.permission_service, approver=_scheduler.approver
+                    getattr(_scheduler, "permission_service", None)
+                    or getattr(self, "permission_service", None),
+                    approver=getattr(_scheduler, "approver", None),
                 )
                 try:
                     await sandbox.prepare()
@@ -4684,7 +4844,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
                 _scheduler.sandbox = sandbox
                 _scheduler._sandbox_checked = True
             permission_token = set_tool_permission_context(
-                _scheduler.permission_service, approver=_scheduler.approver
+                getattr(_scheduler, "permission_service", None)
+                or getattr(self, "permission_service", None),
+                approver=getattr(_scheduler, "approver", None),
             )
             try:
                 if subcommand == "memory":
@@ -4934,12 +5096,20 @@ Koder understands your codebase, edits files with your permission, and runs loca
 
         if not args:
             return "fork: provide a prompt to run in a background subagent."
+        if args[0] in {"-h", "--help"}:
+            return (
+                "Usage: /fork [--context isolated|fork] [agent_type] <prompt>\n"
+                "       /fork --resume <agent_id> <prompt>"
+            )
         if args[0] == "--resume":
             if len(args) < 3:
                 return "fork: usage /fork --resume <agent_id> <prompt>"
             agent_id = args[1]
             prompt = " ".join(args[2:]).strip()
-            record = self.agent_service.get(agent_id)
+            try:
+                record = self.agent_service.get(agent_id)
+            except KeyError:
+                return f"fork: agent not found: {agent_id}"
             try:
                 origin_cwd = resolve_agent_record_origin(record)
                 execution_cwd = resolve_agent_record_execution_cwd(record)
@@ -5046,11 +5216,54 @@ Koder understands your codebase, edits files with your permission, and runs loca
         )
 
     async def _execute_pr_comments(self, _scheduler, _args: list[str]) -> str:
+        if _args and _args[0] in {"-h", "--help"}:
+            return "Usage: /pr-comments [pr-number-or-url]"
+        if len(_args) > 1:
+            return "Usage: /pr-comments [pr-number-or-url]"
+        pr_ref = _args[0].lstrip("#") if _args else None
+        if pr_ref is not None:
+            return await run_pr_comments(cwd=Path.cwd(), pr_ref=pr_ref)
         return await run_pr_comments(cwd=Path.cwd())
 
     def _collect_tool_call_records(self, items: list[dict]) -> list[dict[str, str]]:
         records: list[dict[str, str]] = []
+        call_names_by_id: dict[str, str] = {}
         for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("type", "")).strip().lower()
+            if item_type == "function_call":
+                call_id = str(item.get("call_id") or item.get("id") or "unknown")
+                call_name = str(item.get("name") or "unknown")
+                call_names_by_id[call_id] = call_name
+                records.append(
+                    {
+                        "kind": "call",
+                        "id": call_id,
+                        "name": call_name,
+                        "preview": self._truncate_prompt_preview(
+                            _redact_sensitive_debug_text(str(item.get("arguments") or "")),
+                            limit=140,
+                        ),
+                    }
+                )
+                continue
+            if item_type == "function_call_output":
+                call_id = str(item.get("call_id") or item.get("id") or "unknown")
+                records.append(
+                    {
+                        "kind": "output",
+                        "id": call_id,
+                        "name": call_names_by_id.get(call_id, str(item.get("name") or "tool")),
+                        "preview": self._truncate_prompt_preview(
+                            _redact_sensitive_debug_text(
+                                self._flatten_session_text(item.get("output"))
+                            ),
+                            limit=140,
+                        ),
+                    }
+                )
+                continue
             role = str(item.get("role", "")).strip().lower()
             if role == "assistant" and isinstance(item.get("tool_calls"), list):
                 for call in item["tool_calls"]:
@@ -5059,11 +5272,14 @@ Koder understands your codebase, edits files with your permission, and runs loca
                     function = (
                         call.get("function") if isinstance(call.get("function"), dict) else {}
                     )
+                    call_id = str(call.get("id") or "unknown")
+                    call_name = str(function.get("name") or call.get("name") or "unknown")
+                    call_names_by_id[call_id] = call_name
                     records.append(
                         {
                             "kind": "call",
-                            "id": str(call.get("id") or "unknown"),
-                            "name": str(function.get("name") or call.get("name") or "unknown"),
+                            "id": call_id,
+                            "name": call_name,
                             "preview": self._truncate_prompt_preview(
                                 _redact_sensitive_debug_text(
                                     function.get("arguments") or call.get("arguments") or ""
@@ -5073,11 +5289,12 @@ Koder understands your codebase, edits files with your permission, and runs loca
                         }
                     )
             if role == "tool":
+                call_id = str(item.get("tool_call_id") or "unknown")
                 records.append(
                     {
                         "kind": "output",
-                        "id": str(item.get("tool_call_id") or "unknown"),
-                        "name": str(item.get("name") or "tool"),
+                        "id": call_id,
+                        "name": str(item.get("name") or call_names_by_id.get(call_id) or "tool"),
                         "preview": self._truncate_prompt_preview(
                             _redact_sensitive_debug_text(
                                 self._flatten_session_text(item.get("content"))
@@ -5115,7 +5332,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
             return "Usage: /debug-tool-call [list|show <number>]"
 
         lines = [f"debug-tool-call: {len(records)} recorded item(s)"]
-        for index, record in enumerate(records[-10:], start=1):
+        recent = records[-10:]
+        start_index = len(records) - len(recent) + 1
+        for index, record in enumerate(recent, start=start_index):
             lines.append(
                 f"{index}. {record['kind']} {record['name']} id={record['id']} preview={record['preview']}"
             )
@@ -5150,6 +5369,9 @@ Koder understands your codebase, edits files with your permission, and runs loca
             config.voice.provider = provider_arg
             self.config_service.save(config)
             return f"Voice provider set to: {provider_arg}"
+
+        if _args:
+            return "Usage: /voice [status|provider <openai|chatgpt|google|gemini|azure|clear>]"
 
         config = self.config_service.load()
         provider = resolve_voice_provider(
