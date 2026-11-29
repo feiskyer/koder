@@ -131,10 +131,10 @@ koder --continue
 Inside a project, run these commands before asking for large edits:
 
 ```bash
-/onboarding
+/doctor
 /status
 /model
-/files
+/context
 /permissions
 ```
 

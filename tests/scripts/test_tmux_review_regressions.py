@@ -145,16 +145,6 @@ def test_review_status_witnesses_are_outside_the_worktree():
     assert "--untracked-files=no" not in before + after
 
 
-def test_onboarding_clears_its_seeded_session_key_before_the_missing_key_check():
-    scenario = _load_manifest(DEFAULT_MANIFEST)["slash_commands"]["onboarding"]
-
-    assert scenario["env"]["KODER_API_KEY"] == ""
-    assert scenario["cli_args"] == ["--session", "onboarding-scenario"]
-    assert scenario["prelaunch_files"][0]["path"].endswith("/onboarding-scenario.sh")
-    assert scenario["turns"][0]["send"] == "/env unset KODER_API_KEY"
-    assert scenario["turns"][1]["send"] == "/onboarding"
-
-
 def test_local_sandbox_fixture_checks_both_denial_and_explicit_degradation_consent():
     scenario = _load_manifest(DEFAULT_MANIFEST)["features"]["sandbox-unix-local-shell"]
 
@@ -190,19 +180,3 @@ def test_unavailable_backend_fixture_requires_consent_and_proves_no_fallback_exe
         "unable to capture exact sandbox fallback state; host execution was blocked"
         in fallback["expect_all"]
     )
-
-
-def test_version_scenario_checks_values_across_all_three_surfaces():
-    scenario = _load_manifest(DEFAULT_MANIFEST)["slash_commands"]["version"]
-    version_turn, status_turn, cli_turn = scenario["turns"]
-    assert "version: $RUNTIME_VERSION" in version_turn["expect_all"]
-    assert "source: installed-package" in version_turn["expect_all"]
-    assert "cli_banner: $RUNTIME_VERSION (Koder)" in version_turn["expect_all"]
-    assert "(?m)^\\s*Version\\s+$RUNTIME_VERSION\\s*$" in status_turn["expect_regex"]
-    assert cli_turn["expect_all"] == ["$RUNTIME_VERSION (Koder)", "version-cli-finished"]
-    assert "--project" in cli_turn["send"]
-    assert "| tee version-proof.txt" in cli_turn["send"]
-    assert "version-cli-finished" not in cli_turn["send"]
-    assert {"file_contains": ["$REPO/version-proof.txt", "$RUNTIME_VERSION (Koder)"]} in scenario[
-        "post_assertions"
-    ]

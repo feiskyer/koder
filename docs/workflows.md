@@ -43,18 +43,16 @@ Fix the high-severity issues first and run the focused tests.
 Do not edit yet. Explain which review findings are real and which are false positives.
 ```
 
-## Planning And Advice
+## Planning And Brief Mode
 
 Use planning commands when you want structure before implementation:
 
 ```bash
-/advisor local fixture
 /brief
 /plan
 ```
 
-`/advisor` reviews session and Git context with an advisor model route. `/brief`
-toggles concise responses. `/plan` enters read-only planning mode; describe
+`/brief` toggles concise responses. `/plan` enters read-only planning mode; describe
 what to explore or plan so the agent can inspect the repository with its tools.
 
 Use `/goal` for long-running implementation objectives that should keep status, token budget, and continuation state across turns.
@@ -66,7 +64,6 @@ Use these commands around commits and branches:
 ```bash
 /branch
 /diff
-/release-notes
 ```
 
 Ask Koder to inspect, stage, and commit the intended changes when ready.

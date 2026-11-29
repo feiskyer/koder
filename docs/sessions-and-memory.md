@@ -92,19 +92,18 @@ Use these commands to understand what the active session contains:
 /session history
 /usage
 /usage details
-/files
 /context
 /context details
 ```
 
 `/session summary` combines session, usage, and Git information. `/usage details`
 adds transcript roles, tool activity, context files, and per-model statistics.
-`/summary`, `/insights`, `/cost`, and `/ctx_viz` remain compatibility aliases;
+`/summary`, `/insights`, and `/cost` remain compatibility aliases;
 they do not have separate implementations.
 
 ## Legacy Session Import
 
-Legacy `ctx` histories, also importable with `/backfill-sessions`, are copied with
+Legacy `ctx` histories are copied automatically on startup with
 their completion marker in one database transaction. Failed writes do not leave
 a partial import marked complete. A retry preserves an already-imported history
 prefix, any newer messages, and user-renamed titles. Conflicting or malformed
@@ -112,8 +111,7 @@ histories abort the import with an error instead of silently merging or skipping
 them; the original `ctx` records remain intact for inspection and repair.
 
 During automatic startup import, these legacy-data errors produce a warning on
-stderr and defer the import without blocking unrelated modern sessions. The
-explicit `/backfill-sessions` command still reports the import failure. Database
+stderr and defer the import without blocking unrelated modern sessions. Database
 I/O errors, unexpected failures, and cancellation are not silently ignored.
 
 ## Goals
@@ -274,7 +272,7 @@ turn, and is recorded under the `memory_extraction` operation in
 
 `/session history [count]` shows recent prompts and message counts without a
 model request. `/session transcript [count]` replays recent turns; use `/export`
-for the full transcript. `/thinkback` and `/thinkback-play` remain aliases.
+for the full transcript.
 
 ## AutoDream
 

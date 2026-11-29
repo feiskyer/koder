@@ -71,7 +71,7 @@ Useful first commands:
 /status
 /model
 /config
-/files
+/context
 /diff
 /usage
 /permissions
@@ -82,14 +82,14 @@ Command families:
 | Family | Examples |
 |---|---|
 | Session | `/session`, `/resume`, `/rename`, `/clear`, `/export` |
-| Model and UI | `/model`, `/effort`, `/theme`, `/color`, `/vim`, `/statusline`, `/output-style` |
-| Context | `/files`, `/context`, `/context details`, `/usage details`, `/doctor` |
-| Workflows | `/init`, `/review`, `/review --mode security`, `/advisor`, `/brief`, `/branch` |
+| Model and UI | `/model`, `/effort`, `/theme`, `/vim`, `/statusline` |
+| Context | `/context`, `/context details`, `/usage details`, `/doctor` |
+| Workflows | `/init`, `/review`, `/review --mode security`, `/brief`, `/branch` |
 | Memory and goals | `/memory`, `/remember`, `/session history`, `/session transcript`, `/compact`, `/rewind`, `/goal` |
 | Agents and loops | `/agents`, `/fork`, `/peers`, `/tasks`, `/loop`, `/loop list` |
-| Extensions | `/skills`, `/plugin`, `/reload-plugins`, `/mcp`, `/channels`, `/magic-docs` |
+| Extensions | `/skills`, `/plugin`, `/mcp`, `/channels` |
 | Permissions | `/permissions`, `/sandbox`, `/add-dir` |
-| GitHub | `/pr-comments`, `/release-notes`; ask Koder to use `gh` for other operations |
+| GitHub | `/pr-comments`; ask Koder to use `gh` for other operations |
 
 See [Command Reference](commands.md) for the complete catalog.
 
@@ -119,13 +119,11 @@ Use `@` to mention available workspace files, agents, and MCP resources. Mention
 Helpful context commands:
 
 ```bash
-/files
 /context
 /context details
-/magic-docs
 ```
 
-`/files` shows tracked session files. `/context` shows context usage;
+`/context` shows context usage and tracked session files;
 `/context details` also shows project context, per-role estimates, and recent transcript lines.
 
 ## Status And Usage
@@ -167,10 +165,9 @@ You can customize terminal style with:
 
 ```bash
 /theme dark
-/color blue
 /vim on
+/statusline status
 /statusline clear
-/output-style
 ```
 
 ## Voice Input

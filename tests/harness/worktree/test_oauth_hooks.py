@@ -49,7 +49,7 @@ async def test_nested_agent_worktree_hooks_refresh_and_close_on_parent_loop(
     monkeypatch.setattr(aiohttp, "ClientSession", bounded_session)
     loops, worktrees = [], []
 
-    async def hook_agent(tools, *, name, model_override=None):
+    async def hook_agent(tools, *, name, model_override=None, **_kwargs):
         assert current_workspace_owner() is binding.sandbox
         loops.append(asyncio.get_running_loop())
         return Agent(name=name, model=RetryingLitellmModel(model=model_override), tools=tools)

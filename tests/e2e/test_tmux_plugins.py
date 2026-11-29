@@ -290,8 +290,8 @@ def test_tmux_plugin_uninstall(tmp_path):
 # ── Test: reload-plugins picks up new plugins ──────────────────────────────
 
 
-def test_tmux_reload_plugins(tmp_path):
-    """/reload-plugins discovers newly installed plugins."""
+def test_tmux_plugin_discovers_new_plugins(tmp_path):
+    """/plugin discovers newly installed plugins dynamically."""
     home = tmp_path / "home"
     plugins_dir = home / ".koder" / "plugins"
     plugins_dir.mkdir(parents=True)
@@ -300,17 +300,17 @@ def test_tmux_reload_plugins(tmp_path):
     _launch(session, home)
 
     # No plugins initially
-    _send_keys(session, "/reload-plugins")
-    output = _wait_for_text(session, "Reloaded 0 plugins", timeout=5)
-    assert "0 plugins" in output
+    _send_keys(session, "/plugin")
+    output = _wait_for_text(session, "No installed plugins", timeout=5)
+    assert "No installed plugins" in output
 
     # Add a plugin to the filesystem
     _make_plugin(plugins_dir / "new-plugin", "new-plugin")
 
-    # Reload should find it
-    _send_keys(session, "/reload-plugins")
-    output = _wait_for_text(session, "Reloaded 1 plugins", timeout=5)
-    assert "1 plugins" in output
+    # /plugin should find it automatically
+    _send_keys(session, "/plugin")
+    output = _wait_for_text(session, "new-plugin", timeout=5)
+    assert "new-plugin" in output
 
 
 # ── Test: plugin hook fires on session start ───────────────────────────────
