@@ -28,7 +28,7 @@ def test_menu_hides_internal_and_duplicate_commands():
     commands = [(name, "d") for name in (*HIDDEN_MENU_COMMANDS, "pr-comments", "help")]
     ordered = [name for name, _ in order_menu_commands(commands)]
     assert ordered == ["help", "pr-comments"]
-    assert {"backfill-sessions", "debug-tool-call"} <= HIDDEN_MENU_COMMANDS
+    assert {"debug-tool-call"} <= HIDDEN_MENU_COMMANDS
 
 
 def test_menu_priority_has_no_duplicates_or_hidden_entries():

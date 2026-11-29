@@ -78,7 +78,6 @@ async def test_legacy_data_error_defers_import_without_blocking_agent(
         captured = capsys.readouterr()
         assert captured.out == ""
         assert captured.err.count("Legacy session import deferred") == 1
-        assert "/backfill-sessions" in captured.err
         assert "private legacy marker" not in captured.err
     finally:
         modern.close()

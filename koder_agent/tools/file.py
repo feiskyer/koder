@@ -453,14 +453,6 @@ def read_file(path: str, offset: Optional[int] = None, limit: Optional[int] = No
 
         content = "\n".join(numbered_lines)
 
-        if p.suffix.lower() == ".md":
-            try:
-                from koder_agent.harness.magic_docs import register_magic_doc
-
-                register_magic_doc(p, "".join(lines))
-            except Exception:
-                logger.debug("Failed to register magic doc", exc_info=True)
-
         # Apply token truncation if needed. If the display content is actually
         # truncated, here or afterwards by the function_tool wrapper's
         # tool-output character cap, the model never saw the whole file even for

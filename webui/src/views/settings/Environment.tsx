@@ -171,7 +171,7 @@ const ZH: Record<string, string> = {
   KODER_TUI_RESIZE_REFLOW: "覆盖“终端在调整大小时是否重新折行”的判断。",
   KODER_TUI_PROBE_PATH: "终端界面记录首帧的绝对路径。",
   KODER_TUI_RUN_ID: "写入该记录的运行 ID。",
-  KODER_BUILD_TIME: "/version 显示的构建时间。",
+  KODER_BUILD_TIME: "运行时版本元数据中显示的构建时间。",
 };
 
 const GROUP_IDS = ["model", "auth", "behaviour", "paths", "web", "debugging"] as const;

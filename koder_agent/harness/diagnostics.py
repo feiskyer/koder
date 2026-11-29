@@ -61,21 +61,28 @@ async def collect_doctor_report() -> dict[str, object]:
     `koder doctor` subcommand so both surfaces stay in sync.
     """
     from koder_agent.config import get_config
+    from koder_agent.harness.onboarding import check_onboarding_state, get_onboarding_steps
+    from koder_agent.harness.paths import harness_home_dir
     from koder_agent.mcp.server_manager import MCPServerManager
 
     config = get_config()
     mcp_manager = MCPServerManager()
     servers = await mcp_manager.list_servers(cwd=os.getcwd())
     rg_working, rg_mode, rg_path = detect_ripgrep_status()
+    setup_state = check_onboarding_state(Path(os.getcwd()))
+    setup_steps = get_onboarding_steps(setup_state)
     return {
         "cwd": os.getcwd(),
         "python": sys.executable,
         "installation_type": detect_installation_type(),
         "invoked_binary": detect_invoked_binary(),
-        "config_path": str(Path.home() / ".koder" / "config.yaml"),
+        "config_path": str(harness_home_dir() / "config.yaml"),
         "model": config.model.name,
         "provider": config.model.provider,
         "permission_mode": config.harness.permission_mode,
+        "auth_configured": setup_state.api_key_configured,
+        "workspace_trusted": setup_state.workspace_trusted,
+        "setup_steps": setup_steps,
         "mcp_servers": len(servers),
         "ripgrep_working": rg_working,
         "ripgrep_mode": rg_mode,
@@ -85,20 +92,27 @@ async def collect_doctor_report() -> dict[str, object]:
 
 def render_doctor_text(report: dict[str, object]) -> str:
     """Render the doctor report as the human-readable key: value text block."""
-    return (
-        f"cwd: {report['cwd']}\n"
-        f"python: {report['python']}\n"
-        f"installation_type: {report['installation_type']}\n"
-        f"invoked_binary: {report['invoked_binary']}\n"
-        f"config_path: {report['config_path']}\n"
-        f"model: {report['model']}\n"
-        f"provider: {report['provider']}\n"
-        f"permission_mode: {report['permission_mode']}\n"
-        f"mcp_servers: {report['mcp_servers']}\n"
-        f"ripgrep_working: {str(report['ripgrep_working']).lower()}\n"
-        f"ripgrep_mode: {report['ripgrep_mode']}\n"
-        f"ripgrep_path: {report['ripgrep_path']}"
-    )
+    lines = [
+        f"cwd: {report['cwd']}",
+        f"python: {report['python']}",
+        f"installation_type: {report['installation_type']}",
+        f"invoked_binary: {report['invoked_binary']}",
+        f"config_path: {report['config_path']}",
+        f"model: {report['model']}",
+        f"provider: {report['provider']}",
+        f"permission_mode: {report['permission_mode']}",
+        f"auth_configured: {str(report.get('auth_configured', False)).lower()}",
+        f"workspace_trusted: {str(report.get('workspace_trusted', False)).lower()}",
+        f"mcp_servers: {report['mcp_servers']}",
+        f"ripgrep_working: {str(report['ripgrep_working']).lower()}",
+        f"ripgrep_mode: {report['ripgrep_mode']}",
+        f"ripgrep_path: {report['ripgrep_path']}",
+    ]
+    setup_steps = report.get("setup_steps")
+    if isinstance(setup_steps, list) and setup_steps:
+        lines.append("setup_steps:")
+        lines.extend(f"  - {step}" for step in setup_steps)
+    return "\n".join(lines)
 
 
 def redact_doctor_report(report: dict[str, object]) -> dict[str, object]:

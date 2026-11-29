@@ -1193,8 +1193,7 @@ class AgentScheduler:
                 # Keep diagnostics off stdout so JSON/JSONL output stays valid.
                 print(
                     "Legacy session import deferred: old records need repair or conflict "
-                    "with existing history. No histories were changed. "
-                    "Run /backfill-sessions for details.",
+                    "with existing history. No histories were changed.",
                     file=sys.stderr,
                 )
             self._migration_done = True
@@ -1788,8 +1787,6 @@ class AgentScheduler:
                 )
                 return owned_goal_turn.output
 
-        turn_user_input = user_input
-
         await self._await_cancelled_stream_settlement()
 
         # Ensure agent is initialized with MCP servers and the legacy import checked
@@ -2050,8 +2047,6 @@ class AgentScheduler:
 
         # History is automatically saved by the session
         # No manual save needed!
-
-        await self._refresh_magic_docs_after_turn(turn_user_input, response)
 
         return response
 
@@ -2324,7 +2319,6 @@ class AgentScheduler:
         else:
             final_response = str(final_response)
         filtered_response = self._filter_output(final_response)
-        await self._refresh_magic_docs_after_turn(user_input, filtered_response)
         return filtered_response
 
     def _goal_cumulative_tokens(self) -> int:
@@ -2384,21 +2378,6 @@ class AgentScheduler:
             )
         except Exception:
             logger.debug("Goal turn accounting failed", exc_info=True)
-
-    async def _refresh_magic_docs_after_turn(self, user_input: str, response: str) -> None:
-        """Best-effort Magic Doc refresh after a completed Koder turn."""
-
-        try:
-            from ..harness.magic_docs import refresh_tracked_magic_docs
-
-            await asyncio.to_thread(
-                refresh_tracked_magic_docs,
-                user_input,
-                response,
-                cwd=Path(os.getcwd()),
-            )
-        except Exception:
-            logger.debug("Magic Doc refresh failed", exc_info=True)
 
     async def _handle_streaming(
         self,

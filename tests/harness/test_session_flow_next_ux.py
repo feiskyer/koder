@@ -73,7 +73,7 @@ def test_git_branch_follows_worktree_gitdir_file(tmp_path):
 def test_startup_issue_line_collapses_to_one_line():
     assert session_flow._startup_issue_line([], 0) is None
     one = _text(session_flow._startup_issue_line(["Trust workspace: init"], 0))
-    assert one == "⚠ 1 startup issue · /onboarding"
+    assert one == "⚠ 1 startup issue · /doctor"
     many = _text(session_flow._startup_issue_line(["a", "b"], 2))
     assert many == "⚠ 4 startup issues · /mcp"
     assert "\n" not in many
@@ -268,7 +268,7 @@ async def test_real_session_flow_startup_presentation(monkeypatch, tmp_path, cap
             # with an early-mounted composer it is a host section. Never both.
             printed = capsys.readouterr().out
             assert printed.count("Koder v") + sum("Koder v" in text for text in texts) == 1
-            assert sum("⚠ 1 startup issue · /onboarding" in text for text in texts) == 1
+            assert sum("⚠ 1 startup issue · /doctor" in text for text in texts) == 1
             assert not any(type(p).__name__ == "Panel" for p in panels)
             assert not any("Setup Recommended" in text for text in texts)
             pipe.send_text("exit\r")

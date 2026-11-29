@@ -16,7 +16,6 @@ import pytest
 
 from koder_agent.auth import oauth_routing
 from koder_agent.core.usage_collector import (
-    ADVISOR,
     AUXILIARY,
     COMPACTION,
     SESSION_NAME,
@@ -117,13 +116,12 @@ def provider(monkeypatch):
         ("/btw what was the auth note?", SIDE_QUESTION, "<summary>auth-notes</summary>"),
         ("/rename", SESSION_NAME, "Session renamed to: "),
         ("/compact", COMPACTION, "compacted, context size"),
-        ("/advisor focus on auth", ADVISOR, "<summary>auth-notes</summary>"),
     ],
 )
 def test_command_model_calls_record_their_operation_for_the_session(
     provider, monkeypatch, tmp_path, command, operation_kind, expected_output
 ):
-    monkeypatch.chdir(tmp_path)  # No git work: /advisor reviews the session alone.
+    monkeypatch.chdir(tmp_path)
     scheduler = _scheduler()
     handler = HarnessInteractiveCommandHandler(emit_console=False)
 
@@ -150,14 +148,14 @@ def test_commands_without_a_named_operation_record_as_auxiliary(monkeypatch):
     handler = HarnessInteractiveCommandHandler(emit_console=False)
     seen = []
 
-    async def version(_scheduler, _args):
+    async def status(_scheduler, _args):
         scope = current_usage_scope()
         seen.append((scope.operation_kind, scope.owner.tracker, scope.run))
         return "ok"
 
-    handler.commands["version"] = version
+    handler.commands["status"] = status
 
-    assert asyncio.run(handler.handle_slash_input("/version", scheduler=scheduler)) == "ok"
+    assert asyncio.run(handler.handle_slash_input("/status", scheduler=scheduler)) == "ok"
     # Its own scope, outside any agent run, for this session's tracker.
     assert seen == [(AUXILIARY, scheduler.usage_tracker, None)]
     assert current_usage_scope() is None

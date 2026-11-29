@@ -137,12 +137,6 @@ export const CONFIG_META: Record<string, KeyMeta> = {
       implicit_prefix: { en: "Implicit prefix", zh: "隐式前缀" },
     },
   },
-  "harness.advisor_model": {
-    en: ["Advisor model", "The second opinion /advisor consults."],
-    zh: ["顾问模型", "/advisor 征求第二意见时使用的模型。"],
-    mono: true,
-    placeholder: "provider default",
-  },
   "cli.session": {
     en: ["Default session name", "The session the terminal opens when none is named."],
     zh: ["默认会话名", "终端未指定会话时打开的会话。"],
@@ -208,7 +202,6 @@ export const CONFIG_META: Record<string, KeyMeta> = {
     en: ["Delegated tasks at once", "How many delegated tasks run together; at most the number above."],
     zh: ["并行委派任务数", "同时运行的委派任务数，不超过上一项。"],
   },
-  "harness.last_release_notes_seen": { en: ["Release notes seen"], zh: ["已读更新说明"], hidden: true },
   "skills.enabled": {
     en: ["Skills", "Offer skills to the model and as slash commands."],
     zh: ["技能", "向模型提供技能，并可作为斜杠命令调用。"],

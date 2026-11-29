@@ -17,4 +17,5 @@ from koder_agent.harness.commands.registry import CommandRegistry
 
 def test_plugin_commands_are_registered():
     registry = CommandRegistry.with_defaults()
-    assert {"channels", "plugin", "reload-plugins", "skills", "mcp"} <= set(registry.list_names())
+    assert {"channels", "plugin", "skills", "mcp"} <= set(registry.list_names())
+    assert "reload-plugins" not in registry.list_names()

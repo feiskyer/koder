@@ -49,7 +49,6 @@ from ..core.working_indicator import working_indicator
 from ..harness.agents.definitions import get_agent_definitions
 from ..harness.execution_context import get_execution_cwd
 from ..harness.memory.budget import ContextPreflightError, estimate_model_request_preflight
-from ..harness.output_styles import load_active_output_style_body
 from ..harness.reasoning_display import normalize_reasoning_display_mode
 from ..litellm_cost_map import get_litellm
 from ..mcp import MCPServerSet, close_mcp_servers, load_mcp_servers
@@ -1671,17 +1670,6 @@ async def create_dev_agent(
     )
     if brief_enabled:
         system_prompt = f"{system_prompt.rstrip()}\n\n{_BRIEF_MODE_INSTRUCTION}"
-
-    # Inject the active output-style persona body into the system prompt.
-    # Only for the main agent — subagents that pass a full instructions_override
-    # already carry their own persona/instructions.
-    if instructions_override is None:
-        try:
-            persona_body = load_active_output_style_body(get_execution_cwd())
-        except Exception:
-            persona_body = None
-        if persona_body:
-            system_prompt = f"{system_prompt.rstrip()}\n\n{persona_body.strip()}"
 
     agent_factory = Agent if sandbox is None else sandbox.agent
     dev_agent = agent_factory(

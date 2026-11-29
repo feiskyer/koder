@@ -23,8 +23,9 @@ def test_help_command_has_alias():
 def test_all_commands_registry_includes_debug_commands():
     registry = CommandRegistry.with_all_commands()
     names = set(registry.list_names())
-    assert "version" in names
+    assert "debug-tool-call" in names
     assert "env" in names
     # debug commands are only in with_all_commands, not with_defaults
     defaults = set(CommandRegistry.with_defaults().list_names())
-    assert "version" not in defaults
+    assert "debug-tool-call" not in defaults
+    assert "env" in defaults

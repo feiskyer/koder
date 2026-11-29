@@ -167,17 +167,14 @@ def test_reasoning_commands_compare_with_live_agent_not_config(select_provider, 
     _assert_rebuild_sends_live_settings(scheduler)
 
 
-def test_instruction_change_still_reloads_agent_on_litellm_provider(select_provider, tmp_path):
+def test_instruction_change_still_reloads_agent_on_litellm_provider(select_provider):
     select_provider(LITELLM_PROVIDER)
-    styles_dir = tmp_path / ".koder" / "output-styles"
-    styles_dir.mkdir(parents=True)
-    (styles_dir / "pirate.md").write_text("---\nname: pirate\n---\nTalk like a pirate.\n")
     scheduler = _ResettableScheduler(dev_agent=object(), _agent_initialized=True, reset_count=0)
     handler = HarnessInteractiveCommandHandler(emit_console=False)
 
-    output = _run("/output-style set pirate", handler=handler, scheduler=scheduler)
+    output = _run("/brief", handler=handler, scheduler=scheduler)
 
-    assert "agent_reloaded: True" in output
+    assert "Brief-only mode enabled" in output
     assert scheduler.reset_count == 1
 
 

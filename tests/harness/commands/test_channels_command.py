@@ -29,8 +29,8 @@ def test_channels_command_reports_empty_runtime_state():
     assert "channels:" in output
     assert "enabled: false" in output
     assert "configured: 0" in output
-    assert "usage: uv run koder --channels server:<name>" in output
-    assert "plugin_usage: uv run koder --channels plugin:<name>@<marketplace>" in output
+    assert "usage: koder --channels server:<name>" in output
+    assert "plugin_usage: koder --channels plugin:<name>@<marketplace>" in output
 
 
 def test_channels_command_lists_server_and_plugin_entries():

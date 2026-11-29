@@ -12,11 +12,6 @@ def test_mcp_reconnection_wired():
     assert "reconnect" in src.lower() or "retry" in src.lower() or "ReconnectionManager" in src
 
 
-def test_magic_docs_wired():
-    src = _source("koder_agent/harness/commands/interactive.py")
-    assert "magic_doc" in src or "find_magic_docs" in src
-
-
 def test_auto_dream_wired():
     src1 = _source("koder_agent/harness/session_flow.py")
     src2 = _source("koder_agent/core/interactive.py")
