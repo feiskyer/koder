@@ -140,7 +140,6 @@ Inside the TUI:
 
 ```bash
 /plugin
-/reload-plugins
 /skills
 ```
 
@@ -294,22 +293,3 @@ they do not authenticate a sender. Their registrations reject duplicate pending
 IDs and keep old unsubscribe handles from retiring new requests, but those
 properties alone are not an authorization protocol. Model tool calls still
 use the normal permission service and configured approval path.
-
-## Magic Docs
-
-Magic Docs are markdown files whose first line is:
-
-```markdown
-# MAGIC DOC: Project Runtime Notes
-```
-
-An optional italic line directly after the header becomes refresh guidance. When Koder reads a Magic Doc through `read_file`, it tracks the file and refreshes a managed `## Koder Session Notes` section after completed turns.
-
-Commands:
-
-```bash
-/magic-docs
-/magic-docs refresh
-```
-
-Use Magic Docs for local project notes that should stay current across a Koder session. The refresh is local and deterministic; it preserves the header and guidance line and replaces only the managed section.

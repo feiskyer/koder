@@ -46,118 +46,6 @@
         }
       ]
     },
-    "advisor": {
-      "validation_level": "acceptance",
-      "purpose": "Run an advisor review through a deterministic OpenAI-compatible fixture with session transcript, focus, git diff, advisor model routing, and no-context short-circuit coverage.",
-      "env": {
-        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
-        "OPENAI_API_KEY": "advisor-secret-token"
-      },
-      "fake_openai": {
-        "port": 0,
-        "response": "# Advisor Review\n\n## Assessment\nadvisor-fixture: add regression coverage.",
-        "log_file": "$HOME/fake-openai-advisor.log",
-        "ready_file": "$HOME/fake-openai-advisor.ready"
-      },
-      "acceptance_criteria": [
-        "the tmux runner starts a deterministic OpenAI-compatible fixture before Koder launches",
-        "a deterministic session transcript can be seeded into the active session",
-        "focused /advisor renders the provider's markdown advisor review without leaking credentials",
-        "the fake provider request log proves focus, current model, advisor model, session transcript, git status, and diff content were sent",
-        "after committing the fixture diff and clearing to a new session, /advisor short-circuits without a provider call",
-        "the provider log contains exactly one advisor request"
-      ],
-      "acceptance_artifacts": [
-        "fake provider ready-file capture",
-        "session transcript seed capture",
-        "provider-backed advisor review capture",
-        "fake provider request log",
-        "clean commit and /clear captures",
-        "no-context short-circuit capture",
-        "single-call provider log proof"
-      ],
-      "turns": [
-        {
-          "send": "!test -f \"$HOME/fake-openai-advisor.ready\" && cat \"$HOME/fake-openai-advisor.ready\"",
-          "expect_all": [
-            "ready $FAKE_OPENAI_URL"
-          ]
-        },
-        {
-          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python -c 'import asyncio,sqlite3; from pathlib import Path; from koder_agent.core.session import EnhancedSQLiteSession; db=Path.home()/\".koder\"/\"koder.db\"; conn=sqlite3.connect(db); sid=conn.execute(\"select session_id from session_metadata order by updated_at desc limit 1\").fetchone()[0]; items=[{\"role\":\"user\",\"content\":\"advisor seeded user request: review validation plan\"},{\"role\":\"assistant\",\"content\":\"advisor seeded assistant answer: verify tmux evidence\"}]; asyncio.run(EnhancedSQLiteSession(sid).add_items(items)); Path(\"advisor-seed.txt\").write_text(\"seeded advisor transcript\\n\", encoding=\"utf-8\"); print(\"advisor-fixture\", sid)'",
-          "expect_all": [
-            "advisor-fixture"
-          ]
-        },
-        {
-          "send": "/advisor focus on tmux validation",
-          "expect_all": [
-            "# Advisor Review",
-            "advisor-fixture: add regression coverage."
-          ],
-          "expect_not": [
-            "advisor-secret-token"
-          ]
-        },
-        {
-          "send": "!grep -qF 'FOCUS:' \"$HOME/fake-openai-advisor.log\" && grep -qF 'focus on tmux validation' \"$HOME/fake-openai-advisor.log\" && grep -qF 'CURRENT MODEL:' \"$HOME/fake-openai-advisor.log\" && grep -qF 'gpt-4.1' \"$HOME/fake-openai-advisor.log\" && grep -qF 'ADVISOR MODEL:' \"$HOME/fake-openai-advisor.log\" && grep -qF 'gpt-5.5' \"$HOME/fake-openai-advisor.log\" && grep -qF 'advisor seeded user request: review validation plan' \"$HOME/fake-openai-advisor.log\" && grep -qF 'sample.txt' \"$HOME/fake-openai-advisor.log\" && grep -qF '+changed' \"$HOME/fake-openai-advisor.log\" && echo advisor-log-ok",
-          "expect_all": [
-            "advisor-log-ok"
-          ]
-        },
-        {
-          "send": "!git add sample.txt && git commit -m advisor-clean && echo advisor-clean-fixture",
-          "expect_all": [
-            "advisor-clean",
-            "advisor-clean-fixture"
-          ]
-        },
-        {
-          "send": "/clear",
-          "expect_all": [
-            "Cleared · new session"
-          ]
-        },
-        {
-          "send": "/advisor",
-          "expect_all": [
-            "advisor: no current session or pending changes to review."
-          ]
-        },
-        {
-          "send": "!test \"$(wc -l < \"$HOME/fake-openai-advisor.log\" | tr -d ' ')\" = 1 && echo advisor-single-call-ok",
-          "expect_all": [
-            "advisor-single-call-ok"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/advisor-seed.txt",
-            "seeded advisor transcript"
-          ]
-        },
-        {
-          "file_contains": [
-            "$HOME/fake-openai-advisor.log",
-            [
-              "/v1/chat/completions",
-              "Advisor Review",
-              "focus on tmux validation",
-              "advisor seeded user request",
-              "sample.txt"
-            ]
-          ]
-        },
-        {
-          "file_not_contains": [
-            "$HOME/fake-openai-advisor.log",
-            "advisor-secret-token"
-          ]
-        }
-      ]
-    },
     "agents": {
       "validation_level": "acceptance",
       "purpose": "List project agents, report malformed files, create and inspect a project agent, verify runtime summary output, and delete the agent.",
@@ -255,80 +143,6 @@
         },
         {
           "path_not_exists": "$REPO/.koder/agents/scenario-agent.md"
-        }
-      ]
-    },
-    "backfill-sessions": {
-      "validation_level": "acceptance",
-      "purpose": "Migrate legacy ctx sessions, list migrated metadata, and prove the command is idempotent.",
-      "acceptance_criteria": [
-        "legacy ctx rows can be seeded into the runtime database",
-        "backfill migrates legacy rows into session metadata",
-        "migrated sessions are listed with titles",
-        "a second backfill reports zero newly migrated rows",
-        "migrated titles can be resumed",
-        "migration status is persisted"
-      ],
-      "acceptance_artifacts": [
-        "legacy fixture shell capture",
-        "backfill command captures",
-        "resume command capture",
-        "SQLite migration and metadata rows"
-      ],
-      "turns": [
-        {
-          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python -c 'import json, sqlite3; from pathlib import Path; db=Path.home()/\".koder\"/\"koder.db\"; db.parent.mkdir(parents=True, exist_ok=True); conn=sqlite3.connect(db); conn.execute(\"create table if not exists ctx (sid text primary key, msgs text, title text)\"); conn.execute(\"insert or replace into ctx values (?, ?, ?)\", (\"legacy-session\", json.dumps([{\"role\":\"user\",\"content\":\"legacy hello\"}]), \"legacy-title\")); conn.commit(); print(\"legacy-fixture\")'",
-          "expect_all": [
-            "legacy-fixture"
-          ]
-        },
-        {
-          "send": "/backfill-sessions",
-          "expect_all": [
-            "backfill_sessions:",
-            "migrated: 1",
-            "legacy-session",
-            "legacy-title"
-          ]
-        },
-        {
-          "send": "/backfill-sessions",
-          "expect_all": [
-            "backfill_sessions:",
-            "migrated: 0",
-            "legacy-session",
-            "legacy-title"
-          ]
-        },
-        {
-          "send": "/resume legacy-title",
-          "expect_all": [
-            "Switched to session: legacy-session"
-          ]
-        },
-        {
-          "send": "/session",
-          "expect_all": [
-            "session_id: legacy-session",
-            "display_name: legacy-title",
-            "title: legacy-title"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "sqlite_contains": [
-            "$HOME/.koder/koder.db",
-            "select title from session_metadata where session_id = 'legacy-session'",
-            "legacy-title"
-          ]
-        },
-        {
-          "sqlite_contains": [
-            "$HOME/.koder/koder.db",
-            "select migrated_sessions from migration_status",
-            "1"
-          ]
         }
       ]
     },
@@ -599,8 +413,8 @@
             "configured: 3",
             "development_channels: true",
             "runtime: MCP servers that declare channel capability can deliver messages into the active session.",
-            "usage: uv run koder --channels server:<name>",
-            "plugin_usage: uv run koder --channels plugin:<name>@<marketplace>",
+            "usage: koder --channels server:<name>",
+            "plugin_usage: koder --channels plugin:<name>@<marketplace>",
             "entries:",
             "- server:test-channel",
             "- plugin:team-chat@local",
@@ -751,83 +565,6 @@
             "$HOME/.koder/koder.db",
             "select title from session_metadata where title = 'clear-source'",
             "clear-source"
-          ]
-        }
-      ]
-    },
-    "color": {
-      "validation_level": "acceptance",
-      "purpose": "Set, display, persist, reject invalid, and reset the active session color.",
-      "acceptance_criteria": [
-        "missing color renders available-color guidance",
-        "invalid colors are rejected without changing state",
-        "valid colors are stored on the active session",
-        "/session renders the session color",
-        "/output-style reflects the same color",
-        "reset returns output-style and persisted metadata to default"
-      ],
-      "acceptance_artifacts": [
-        "color command captures",
-        "session command capture",
-        "output-style command captures",
-        "SQLite session metadata row"
-      ],
-      "turns": [
-        {
-          "send": "/color",
-          "expect_all": [
-            "Please provide a color",
-            "Available colors:"
-          ]
-        },
-        {
-          "send": "/color chartreuse",
-          "expect_all": [
-            "Invalid color \"chartreuse\"",
-            "Available colors:"
-          ]
-        },
-        {
-          "send": "/color red",
-          "expect_all": [
-            "Session color set to: red"
-          ]
-        },
-        {
-          "send": "/session",
-          "expect_all": [
-            "session_id:",
-            "display_name:",
-            "color: red"
-          ]
-        },
-        {
-          "send": "/output-style",
-          "expect_all": [
-            "output-style:",
-            "color: red"
-          ]
-        },
-        {
-          "send": "/color default",
-          "expect_all": [
-            "Session color reset to default"
-          ]
-        },
-        {
-          "send": "/output-style",
-          "expect_all": [
-            "output-style:",
-            "color: default"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "sqlite_contains": [
-            "$HOME/.koder/koder.db",
-            "select coalesce(color, '<none>') from session_metadata order by updated_at desc limit 1",
-            "<none>"
           ]
         }
       ]
@@ -1017,7 +754,7 @@
     },
     "context": {
       "validation_level": "acceptance",
-      "purpose": "Render deterministic context-token categories for instructions, seeded conversation, and seeded files, with /ctx_viz cross-checks.",
+      "purpose": "Render deterministic context-token categories for instructions, seeded conversation, and seeded files, with /context details cross-checks.",
       "env": {
         "KODER_CONTEXT_MARKER": "context-fixture-ok",
         "KODER_API_KEY": "synthetic-context-key",
@@ -1028,13 +765,13 @@
         "a deterministic conversation and file context can be seeded from the TUI shell",
         "/context reports exact conversation, file, and instruction token rows for the fixture",
         "/context lists the seeded files and instruction source",
-        "/ctx_viz agrees on session message count, files, and recent transcript"
+        "/context details agrees on session message count, files, and recent transcript"
       ],
       "acceptance_artifacts": [
         "fresh /context capture",
         "seed shell capture",
         "seeded /context capture",
-        "/ctx_viz cross-check capture",
+        "/context details cross-check capture",
         "context seed marker file"
       ],
       "turns": [
@@ -1069,7 +806,7 @@
           ]
         },
         {
-          "send": "/ctx_viz",
+          "send": "/context details",
           "expect_all": [
             "Session messages: 2",
             "### Files in context",
@@ -1280,13 +1017,12 @@
         "/doctor renders cwd, Python, installation, binary, config, model, provider, permission, MCP, and ripgrep diagnostics",
         "diagnostic values match the scenario repo and configured model",
         "the same TUI session can still run shell checks after diagnostics",
-        "/version remains available and reports package metadata",
-        "/status agrees on version and working-directory visibility"
+        "/status agrees on version and working-directory visibility",
+        "onboarding readiness (auth_configured and workspace_trusted) is reported in /doctor"
       ],
       "acceptance_artifacts": [
         "visible /doctor capture",
         "shell cwd/model cross-check capture",
-        "/version capture",
         "/status capture"
       ],
       "turns": [
@@ -1305,7 +1041,9 @@
             "ripgrep_working:",
             "ripgrep_mode:",
             "ripgrep_path:",
-            "invoked_binary: $RUNTIME_CLI"
+            "invoked_binary: $RUNTIME_CLI",
+            "auth_configured:",
+            "workspace_trusted:"
           ],
           "expect_regex": [
             "cwd: .*/repo",
@@ -1319,15 +1057,6 @@
           "send": "!test \"$(basename \"$PWD\")\" = repo && test \"$KODER_MODEL\" = gpt-4.1 && echo \"$KODER_DOCTOR_MARKER\"",
           "expect_all": [
             "doctor-shell-ok"
-          ]
-        },
-        {
-          "send": "/version",
-          "expect_all": [
-            "version:",
-            "package: koder",
-            "cli_banner:",
-            "(Koder)"
           ]
         },
         {
@@ -1751,159 +1480,6 @@
         }
       ]
     },
-    "feedback": {
-      "validation_level": "acceptance",
-      "purpose": "Capture a redacted feedback event with repository context and durable local storage.",
-      "env": {
-        "KODER_FEEDBACK_SECRET": "feedback-secret-token-123456"
-      },
-      "acceptance_criteria": [
-        "empty feedback input reports usage without saving",
-        "feedback text is redacted before display",
-        "feedback output includes repo, branch, cwd, and storage path",
-        "feedback is appended to the local feedback JSONL store",
-        "the backing store does not contain the raw secret value"
-      ],
-      "acceptance_artifacts": [
-        "empty-input capture",
-        "saved feedback capture",
-        "feedback JSONL capture",
-        "persisted feedback JSONL"
-      ],
-      "turns": [
-        {
-          "send": "/feedback",
-          "expect_all": [
-            "feedback:",
-            "saved: false",
-            "usage: /feedback <message>",
-            "repo:",
-            "branch:",
-            "cwd:"
-          ]
-        },
-        {
-          "send": "/feedback scenario feedback api_key=feedback-secret-token-123456",
-          "expect_all": [
-            "feedback: saved",
-            "message: scenario feedback api_key=[REDACTED]",
-            "repo:",
-            "branch:",
-            "cwd:",
-            "path:"
-          ]
-        },
-        {
-          "send": "!cat \"$HOME/.koder/feedback/feedback.jsonl\"",
-          "expect_all": [
-            "\"message\": \"scenario feedback api_key=[REDACTED]\"",
-            "\"cwd\":",
-            "\"repo\":",
-            "\"branch\":",
-            "\"git_status\":"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$HOME/.koder/feedback/feedback.jsonl",
-            [
-              "\"message\": \"scenario feedback api_key=[REDACTED]\"",
-              "\"cwd\":",
-              "\"repo\":",
-              "\"branch\":",
-              "\"git_status\":"
-            ]
-          ]
-        },
-        {
-          "file_not_contains": [
-            "$HOME/.koder/feedback/feedback.jsonl",
-            "feedback-secret-token-123456"
-          ]
-        }
-      ]
-    },
-    "files": {
-      "validation_level": "acceptance",
-      "purpose": "Report seeded session context files with exact relative paths, de-duplication, and exists/missing status.",
-      "acceptance_criteria": [
-        "empty sessions report no files in context",
-        "a deterministic session can be seeded with read/write/edit file tool calls",
-        "relative context paths are rendered exactly",
-        "duplicate file references are de-duplicated",
-        "existing files are marked exists",
-        "missing files are marked missing",
-        "seed fixture and missing-file state are durable after the run"
-      ],
-      "acceptance_artifacts": [
-        "empty files capture",
-        "seed fixture capture",
-        "files listing capture",
-        "context capture",
-        "files-seed.txt",
-        "missing-file post assertion"
-      ],
-      "turns": [
-        {
-          "send": "/files",
-          "expect_all": [
-            "No files in context"
-          ]
-        },
-        {
-          "send": "/session",
-          "expect_all": [
-            "session_id:"
-          ]
-        },
-        {
-          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python -c 'import asyncio,json,sqlite3; from pathlib import Path; from koder_agent.core.session import EnhancedSQLiteSession; db=Path.home()/\".koder\"/\"koder.db\"; conn=sqlite3.connect(db); sid=conn.execute(\"select session_id from session_metadata order by updated_at desc limit 1\").fetchone()[0]; s=EnhancedSQLiteSession(sid); items=[{\"type\":\"function_call\",\"name\":\"read_file\",\"arguments\":json.dumps({\"path\":\"AGENTS.md\"})},{\"type\":\"function_call\",\"name\":\"write_file\",\"arguments\":json.dumps({\"file_path\":\"docs/runtime-notes.md\"})},{\"type\":\"function_call\",\"name\":\"edit_file\",\"arguments\":json.dumps({\"path\":\"missing-context.md\"})},{\"type\":\"function_call\",\"name\":\"read_file\",\"arguments\":json.dumps({\"path\":\"AGENTS.md\"})}]; asyncio.run(s.add_items(items)); Path(\"files-seed.txt\").write_text(\"seeded files context\\n\", encoding=\"utf-8\"); print(\"files-fixture\", sid)'",
-          "expect_all": [
-            "files-fixture"
-          ]
-        },
-        {
-          "send": "/files",
-          "expect_all": [
-            "Files in context:",
-            "- AGENTS.md (exists)",
-            "- docs/runtime-notes.md (exists)",
-            "- missing-context.md (missing)"
-          ],
-          "expect_not": [
-            "AGENTS.md (exists)\n- AGENTS.md (exists)"
-          ]
-        },
-        {
-          "send": "/context",
-          "expect_all": [
-            "Context Usage",
-            "Files in context",
-            "AGENTS.md",
-            "docs/runtime-notes.md"
-          ]
-        },
-        {
-          "send": "!test ! -f missing-context.md && cat files-seed.txt",
-          "expect_all": [
-            "seeded files context"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/files-seed.txt",
-            "seeded files context"
-          ]
-        },
-        {
-          "path_not_exists": "$REPO/missing-context.md"
-        }
-      ]
-    },
     "fork": {
       "validation_level": "acceptance",
       "purpose": "Launch background subagents with usage guidance, isolated default context, explicit fork context, inherited model/base URL/reasoning config, and redacted runtime records.",
@@ -2281,7 +1857,7 @@
           ]
         },
         {
-          "send": "/init-explore commands",
+          "send": "/init commands",
           "expect_all": [
             "init-guide-written"
           ],
@@ -2404,118 +1980,6 @@
           "file_not_contains": [
             "$HOME/.koder/keybindings.json",
             "definitely-not-a-key"
-          ]
-        }
-      ]
-    },
-    "magic-docs": {
-      "validation_level": "acceptance",
-      "purpose": "List Magic Docs, refresh the managed section, verify file content, remove the header, and prove the tracked record is cleaned up.",
-      "env": {
-        "KODER_MAGIC_DOC_MARKER": "magic-doc-content-ok",
-        "KODER_MAGIC_DOC_REMOVED": "magic-doc-header-removed"
-      },
-      "acceptance_criteria": [
-        "status lists the discovered Magic Doc with tracked count zero",
-        "invalid arguments return usage guidance",
-        "refresh registers and updates the discovered doc",
-        "status reflects the tracked refreshed document",
-        "the managed refresh section is written to the backing file",
-        "removing the Magic Doc header is detected on refresh",
-        "final status shows no discovered or tracked docs"
-      ],
-      "acceptance_artifacts": [
-        "initial Magic Docs status capture",
-        "usage edge capture",
-        "refresh capture",
-        "post-refresh status capture",
-        "managed-section grep capture",
-        "header-removal capture",
-        "removed refresh capture",
-        "final status capture",
-        "docs/runtime-notes.md"
-      ],
-      "turns": [
-        {
-          "send": "/magic-docs",
-          "expect_all": [
-            "magic_docs:",
-            "discovered: 1",
-            "tracked: 0",
-            "docs/runtime-notes.md: Runtime Notes (discovered)"
-          ]
-        },
-        {
-          "send": "/magic-docs nope",
-          "expect_all": [
-            "Usage: /magic-docs [status|refresh]"
-          ]
-        },
-        {
-          "send": "/magic-docs refresh",
-          "expect_all": [
-            "magic_docs: refresh",
-            "checked: 1",
-            "updated: 1",
-            "docs/runtime-notes.md: updated",
-            "managed section refreshed"
-          ]
-        },
-        {
-          "send": "/magic-docs",
-          "expect_all": [
-            "magic_docs:",
-            "discovered: 1",
-            "tracked: 1",
-            "docs/runtime-notes.md: Runtime Notes (tracked, refreshed"
-          ]
-        },
-        {
-          "send": "!grep -F 'koder-magic-docs:auto-refresh-start' docs/runtime-notes.md && grep -F 'Manual /magic-docs refresh' docs/runtime-notes.md && grep -F 'Koder refreshed tracked Magic Docs from the current TUI session.' docs/runtime-notes.md && echo \"$KODER_MAGIC_DOC_MARKER\"",
-          "expect_all": [
-            "koder-magic-docs:auto-refresh-start",
-            "Manual /magic-docs refresh",
-            "Koder refreshed tracked Magic Docs from the current TUI session.",
-            "magic-doc-content-ok"
-          ]
-        },
-        {
-          "send": "!printf '%s\\n' '# Runtime Notes' 'No longer a Magic Doc.' > docs/runtime-notes.md && echo \"$KODER_MAGIC_DOC_REMOVED\"",
-          "expect_all": [
-            "magic-doc-header-removed"
-          ]
-        },
-        {
-          "send": "/magic-docs refresh",
-          "expect_all": [
-            "magic_docs: refresh",
-            "checked: 1",
-            "updated: 0",
-            "docs/runtime-notes.md: removed",
-            "header missing"
-          ]
-        },
-        {
-          "send": "/magic-docs",
-          "expect_all": [
-            "magic_docs:",
-            "discovered: 0",
-            "tracked: 0",
-            "docs: none"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/docs/runtime-notes.md",
-            "No longer a Magic Doc."
-          ]
-        },
-        {
-          "file_not_contains": [
-            "$REPO/docs/runtime-notes.md",
-            "# MAGIC DOC:"
           ]
         }
       ]
@@ -2873,234 +2337,6 @@
               "\"model_name\": \"litellm/anthropic/claude-sonnet-4-6\"",
               "\"model_override\": \"inherit\""
             ]
-          ]
-        }
-      ]
-    },
-    "onboarding": {
-      "validation_level": "acceptance",
-      "purpose": "Validate onboarding checklist against real API-key, model, and workspace state transitions.",
-      "env": {
-        "KODER_API_KEY": "",
-        "OPENAI_API_KEY": "",
-        "ANTHROPIC_API_KEY": "",
-        "GOOGLE_API_KEY": "",
-        "GEMINI_API_KEY": "",
-        "AZURE_API_KEY": "",
-        "OPENROUTER_API_KEY": ""
-      },
-      "cli_args": [
-        "--session",
-        "onboarding-scenario"
-      ],
-      "prelaunch_files": [
-        {
-          "path": "$HOME/.koder/session-env/onboarding-scenario.sh",
-          "content": "export KODER_API_KEY=synthetic-onboarding-bootstrap-key\n"
-        }
-      ],
-      "acceptance_criteria": [
-        "a private session credential permits startup and is then explicitly removed",
-        "missing API key renders API-key guidance while model and workspace are detected",
-        "session-scoped KODER_API_KEY makes setup complete without restarting the TUI",
-        "removing .koder makes workspace guidance appear while API key remains configured",
-        "restoring .koder returns setup to complete",
-        "clearing the session-scoped key removes persisted key material"
-      ],
-      "acceptance_artifacts": [
-        "initial checklist capture",
-        "session env set/unset captures",
-        "complete-state captures",
-        "workspace-missing capture",
-        "restored .koder directory",
-        "session env file"
-      ],
-      "turns": [
-        {
-          "send": "/env unset KODER_API_KEY",
-          "expect_all": [
-            "env: removed KODER_API_KEY from this session."
-          ]
-        },
-        {
-          "send": "/onboarding",
-          "expect_all": [
-            "Setup checklist:",
-            "Configure API key: Set KODER_API_KEY",
-            "Completed: API key=✗, Model=✓, Workspace=✓"
-          ]
-        },
-        {
-          "send": "/env KODER_API_KEY=scenario-onboarding-key",
-          "expect_all": [
-            "env: set KODER_API_KEY for this session."
-          ]
-        },
-        {
-          "send": "/onboarding",
-          "expect_all": [
-            "✓ Setup complete! All configuration is in place."
-          ]
-        },
-        {
-          "send": "!mv .koder .koder-onboarding-hidden && echo onboarding-workspace-hidden",
-          "expect_all": [
-            "onboarding-workspace-hidden"
-          ]
-        },
-        {
-          "send": "/onboarding",
-          "expect_all": [
-            "Setup checklist:",
-            "Trust workspace: Initialize .koder/ directory in your project",
-            "Completed: API key=✓, Model=✓, Workspace=✗"
-          ]
-        },
-        {
-          "send": "!mv .koder-onboarding-hidden .koder && test -d .koder/skills/demo-skill && echo onboarding-workspace-restored",
-          "expect_all": [
-            "onboarding-workspace-restored"
-          ]
-        },
-        {
-          "send": "/onboarding",
-          "expect_all": [
-            "✓ Setup complete! All configuration is in place."
-          ]
-        },
-        {
-          "send": "/env unset KODER_API_KEY",
-          "expect_all": [
-            "env: removed KODER_API_KEY from this session."
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "path_exists": "$REPO/.koder/skills/demo-skill/SKILL.md"
-        },
-        {
-          "path_glob_exists": "$HOME/.koder/session-env/*.sh"
-        },
-        {
-          "file_glob_not_contains": [
-            "$HOME/.koder/session-env/*.sh",
-            "scenario-onboarding-key"
-          ]
-        }
-      ]
-    },
-    "output-style": {
-      "validation_level": "acceptance",
-      "purpose": "Inspect, update, and reset terminal output style controls across theme, color, vim, statusline, and persisted settings.",
-      "acceptance_criteria": [
-        "default output-style status reports theme, color, vim, statusline, and control commands",
-        "theme updates are delegated through output-style and persisted",
-        "color updates are delegated through output-style and reflected in status",
-        "vim mode updates are delegated through output-style and persisted",
-        "statusline settings are resolved from the user settings file",
-        "output-style reset restores theme, color, vim, and statusline defaults",
-        "settings and vim state files contain the reset defaults"
-      ],
-      "acceptance_artifacts": [
-        "default output-style capture",
-        "theme/color/vim mutation captures",
-        "statusline fixture",
-        "configured output-style capture",
-        "reset output-style capture",
-        "settings.json",
-        "vim_state.json"
-      ],
-      "turns": [
-        {
-          "send": "/output-style",
-          "expect_all": [
-            "output-style:",
-            "theme: adaptive",
-            "color: default",
-            "vim_mode: false",
-            "statusline: not configured",
-            "controls: /theme, /color, /statusline, /vim"
-          ]
-        },
-        {
-          "send": "/output-style theme dark",
-          "expect_all": [
-            "theme: dark",
-            "settings_path:"
-          ]
-        },
-        {
-          "send": "/output-style color cyan",
-          "expect_all": [
-            "Session color set to: cyan"
-          ]
-        },
-        {
-          "send": "/output-style vim on",
-          "expect_all": [
-            "vim: enabled",
-            "settings_path:"
-          ]
-        },
-        {
-          "send": "!mkdir -p \"$HOME/.koder\" && printf '%s\\n' '{' '  \"outputStyle\": {\"theme\": \"dark\"},' '  \"statusLine\": {\"type\": \"command\", \"command\": \"printf style-ready\", \"padding\": 0}' '}' > \"$HOME/.koder/settings.json\" && echo output-style-fixture",
-          "expect_all": [
-            "output-style-fixture"
-          ]
-        },
-        {
-          "send": "/output-style",
-          "expect_all": [
-            "output-style:",
-            "theme: dark",
-            "color: cyan",
-            "vim_mode: true",
-            "statusline: printf style-ready",
-            "controls: /theme, /color, /statusline, /vim"
-          ]
-        },
-        {
-          "send": "/output-style reset",
-          "expect_all": [
-            "output-style: reset",
-            "theme: adaptive",
-            "color: default",
-            "vim_mode: false",
-            "theme_settings_path:",
-            "vim_settings_path:",
-            "statusline_settings_path:"
-          ]
-        },
-        {
-          "send": "!cat \"$HOME/.koder/settings.json\" && printf '\\n---vim---\\n' && cat \"$HOME/.koder/vim_state.json\"",
-          "expect_all": [
-            "\"outputStyle\"",
-            "\"theme\": \"adaptive\"",
-            "\"vim_enabled\": false"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$HOME/.koder/settings.json",
-            [
-              "\"outputStyle\"",
-              "\"theme\": \"adaptive\""
-            ]
-          ]
-        },
-        {
-          "file_not_contains": [
-            "$HOME/.koder/settings.json",
-            "\"statusLine\""
-          ]
-        },
-        {
-          "file_contains": [
-            "$HOME/.koder/vim_state.json",
-            "\"vim_enabled\": false"
           ]
         }
       ]
@@ -3599,177 +2835,6 @@
               "api /repos/octo/demo/pulls/123/comments"
             ]
           ]
-        }
-      ]
-    },
-    "release-notes": {
-      "validation_level": "acceptance",
-      "purpose": "Seed cached changelog state before launch, render filtered release notes, persist last-seen version, and cross-check runtime version.",
-      "prelaunch_files": [
-        {
-          "path": "$HOME/.koder/cache/changelog.md",
-          "content": "# Changelog\n\n## 0.4.13 - 2026-04-09\n- Added configurable statusline setup\n- Improved release notes command\n\n## 0.4.12 - 2026-04-01\n- Older performance improvements\n"
-        },
-        {
-          "path": "$HOME/.koder/config.yaml",
-          "content": "harness:\n  last_release_notes_seen: 0.4.12\n"
-        }
-      ],
-      "acceptance_criteria": [
-        "a deterministic changelog cache and last-seen config are present before Koder starts",
-        "/release-notes reads the local cache instead of relying on network output",
-        "release output is filtered to versions newer than last_release_notes_seen",
-        "the command persists last_release_notes_seen to the current runtime version",
-        "/version agrees with the current runtime version"
-      ],
-      "acceptance_artifacts": [
-        "prelaunch changelog cache fixture",
-        "prelaunch config fixture",
-        "release-notes command capture",
-        "config persistence shell capture",
-        "version command capture",
-        "cached changelog file",
-        "config.yaml last-seen field"
-      ],
-      "turns": [
-        {
-          "send": "/release-notes",
-          "expect_all": [
-            "Version 0.4.13:",
-            "· Added configurable statusline setup",
-            "· Improved release notes command"
-          ],
-          "expect_not": [
-            "Version 0.4.12:",
-            "Older performance improvements"
-          ]
-        },
-        {
-          "send": "!current=\"$(uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python -c 'from koder_agent.harness.version_info import resolve_runtime_version; print(resolve_runtime_version())')\" && grep -F \"last_release_notes_seen: $current\" \"$HOME/.koder/config.yaml\" && grep -F 'Added configurable statusline setup' \"$HOME/.koder/cache/changelog.md\" && { marker=\"release-\"; marker=\"${marker}config-ok\"; echo \"$marker\"; }",
-          "expect_all": [
-            "last_release_notes_seen: $RUNTIME_VERSION",
-            "Added configurable statusline setup",
-            "release-config-ok"
-          ]
-        },
-        {
-          "send": "/version",
-          "expect_all": [
-            "version: $RUNTIME_VERSION",
-            "package: koder"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$HOME/.koder/config.yaml",
-            "last_release_notes_seen: $RUNTIME_VERSION"
-          ]
-        },
-        {
-          "file_contains": [
-            "$HOME/.koder/cache/changelog.md",
-            "Improved release notes command"
-          ]
-        }
-      ]
-    },
-    "reload-plugins": {
-      "validation_level": "acceptance",
-      "purpose": "Reload plugin registry after adding and removing a plugin during the TUI session, proving plugin and skill visibility update.",
-      "env": {
-        "KODER_RELOAD_PLUGIN_MARKER": "reload-plugin-fixture-ok",
-        "KODER_RELOAD_PLUGIN_REMOVED": "reload-plugin-removed-ok"
-      },
-      "acceptance_criteria": [
-        "initial reload sees the baseline plugin registry",
-        "a new plugin with a manual skill can be added under the scenario HOME while Koder is running",
-        "reload reports the increased plugin count",
-        "plugin list shows the new plugin metadata",
-        "skills list exposes the new namespaced plugin skill",
-        "removing the plugin and reloading returns to the baseline count",
-        "skills list no longer shows the removed plugin skill",
-        "post assertions prove the removed plugin directory is gone"
-      ],
-      "acceptance_artifacts": [
-        "initial reload capture",
-        "plugin fixture seed capture",
-        "second reload capture",
-        "plugin list capture",
-        "skills list capture",
-        "plugin removal capture",
-        "final reload capture",
-        "final skills list capture",
-        "plugin directory state"
-      ],
-      "turns": [
-        {
-          "send": "/reload-plugins",
-          "expect_all": [
-            "Reloaded 1 plugins."
-          ]
-        },
-        {
-          "send": "!mkdir -p \"$HOME/.koder/plugins/reload-plugin/skills/reload-skill\" && printf '%s\\n' '{\"name\": \"reload-plugin\", \"version\": \"1.0.0\"}' > \"$HOME/.koder/plugins/reload-plugin/plugin.json\" && printf '%s\\n' '---' 'name: reload-skill' 'description: Reloaded plugin skill fixture' 'disable-model-invocation: true' '---' 'Reloaded plugin skill body.' > \"$HOME/.koder/plugins/reload-plugin/skills/reload-skill/SKILL.md\" && echo \"$KODER_RELOAD_PLUGIN_MARKER\"",
-          "expect_all": [
-            "reload-plugin-fixture-ok"
-          ]
-        },
-        {
-          "send": "/reload-plugins",
-          "expect_all": [
-            "Reloaded 2 plugins."
-          ]
-        },
-        {
-          "send": "/plugin",
-          "expect_all": [
-            "- demo-plugin v1.0.0 [user] (enabled) [skills]",
-            "- reload-plugin v1.0.0 [user] (enabled) [skills]"
-          ]
-        },
-        {
-          "send": "/skills",
-          "capture": "visible",
-          "expect_all": [
-            "[plugin] reload-plugin:reload-skill",
-            "Reloaded plugin skill fixture"
-          ]
-        },
-        {
-          "send": "!rm -rf \"$HOME/.koder/plugins/reload-plugin\" && echo \"$KODER_RELOAD_PLUGIN_REMOVED\"",
-          "expect_all": [
-            "reload-plugin-removed-ok"
-          ]
-        },
-        {
-          "send": "/reload-plugins",
-          "expect_all": [
-            "Reloaded 1 plugins."
-          ]
-        },
-        {
-          "send": "/clear",
-          "expect_all": [
-            "Cleared · new session"
-          ]
-        },
-        {
-          "send": "/skills",
-          "capture": "visible",
-          "expect_all": [
-            "[plugin] demo-plugin:plugin-skill"
-          ],
-          "expect_not": [
-            "reload-plugin:reload-skill",
-            "Reloaded plugin skill fixture"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "path_not_exists": "$HOME/.koder/plugins/reload-plugin"
         }
       ]
     },
@@ -4409,12 +3474,6 @@
           ]
         },
         {
-          "send": "/reload-plugins",
-          "expect_all": [
-            "Reloaded 1 plugins."
-          ]
-        },
-        {
           "send": "/clear",
           "expect_all": [
             "Cleared · new session"
@@ -4440,12 +3499,6 @@
           "send": "/plugin enable demo-plugin",
           "expect_all": [
             "Enabled demo-plugin"
-          ]
-        },
-        {
-          "send": "/reload-plugins",
-          "expect_all": [
-            "Reloaded 1 plugins."
           ]
         },
         {
@@ -4573,7 +3626,7 @@
         "a deterministic shell PS1 fixture is written under the scenario HOME",
         "/statusline imports the shell prompt into user settings",
         "the generated command is visible and stable",
-        "/output-style resolves the configured statusline command",
+        "/statusline status resolves the configured statusline command",
         "/statusline clear removes the user statusline config",
         "post assertions prove the shell fixture remains and settings no longer contain statusLine"
       ],
@@ -4602,11 +3655,11 @@
           ]
         },
         {
-          "send": "/output-style",
+          "send": "/statusline status",
           "expect_all": [
-            "output-style:",
             "statusline: printf 'koder:%s'",
-            "controls: /theme, /color, /statusline, /vim"
+            "padding:",
+            "source:"
           ]
         },
         {
@@ -4743,10 +3796,10 @@
           ]
         },
         {
-          "send": "/output-style",
+          "send": "/theme",
           "expect_all": [
-            "output-style:",
-            "theme: dark"
+            "theme: dark",
+            "settings_path:"
           ]
         },
         {
@@ -4882,66 +3935,6 @@
         }
       ]
     },
-    "version": {
-      "validation_level": "acceptance",
-      "purpose": "Render detailed runtime version information and compare it with status and CLI version output.",
-      "env": {
-        "KODER_BUILD_TIME": "scenario-build"
-      },
-      "acceptance_criteria": [
-        "/version reports the resolved runtime version",
-        "/version reports package and source metadata",
-        "/version reports build time from the environment",
-        "/version reports the same CLI banner shape as koder --version",
-        "/status exposes runtime version in the TUI",
-        "the top-level CLI version command remains available"
-      ],
-      "acceptance_artifacts": [
-        "version command capture",
-        "status command capture",
-        "koder --version visible shell capture",
-        "version-proof.txt CLI output"
-      ],
-      "turns": [
-        {
-          "send": "/version",
-          "expect_all": [
-            "version: $RUNTIME_VERSION",
-            "package: koder",
-            "source: installed-package",
-            "build_time: scenario-build",
-            "cli_banner: $RUNTIME_VERSION (Koder)"
-          ],
-          "expect_not": [
-            "python:"
-          ]
-        },
-        {
-          "send": "/status",
-          "expect_regex": [
-            "(?m)^Status\\s*$",
-            "(?m)^\\s*Version\\s+$RUNTIME_VERSION\\s*$",
-            "(?m)^\\s*Commands\\s+\\d+\\s*$"
-          ]
-        },
-        {
-          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync --no-env-file koder --version | tee version-proof.txt && printf '%s%s\\n' 'version-cli-' 'finished'",
-          "capture": "visible",
-          "expect_all": [
-            "$RUNTIME_VERSION (Koder)",
-            "version-cli-finished"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/version-proof.txt",
-            "$RUNTIME_VERSION (Koder)"
-          ]
-        }
-      ]
-    },
     "vim": {
       "validation_level": "acceptance",
       "purpose": "Toggle vim input mode, prove persistence, reject invalid input, and reset state.",
@@ -4972,13 +3965,6 @@
           "send": "!cat \"$HOME/.koder/vim_state.json\"",
           "expect_all": [
             "\"vim_enabled\": true"
-          ]
-        },
-        {
-          "send": "/output-style",
-          "expect_all": [
-            "output-style:",
-            "vim_mode: true"
           ]
         },
         {
@@ -5689,7 +4675,7 @@
           ]
         },
         {
-          "send": "/peers spawn pane-scenario general-purpose pane-worker-b /version",
+          "send": "/peers spawn pane-scenario general-purpose pane-worker-b /theme",
           "expect_all": [
             "peers: teammate spawned in tmux",
             "name: pane-worker-b",
@@ -5698,7 +4684,7 @@
           "expect_tmux_panes_min": 3,
           "expect_tmux_any_pane_all": [
             "Command Response",
-            "version:"
+            "theme: adaptive"
           ]
         },
         {
@@ -5882,7 +4868,7 @@
           ]
         },
         {
-          "send": "/peers spawn inproc-discussion general-purpose coordinator /version",
+          "send": "/peers spawn inproc-discussion general-purpose coordinator /model",
           "expect_all": [
             "peers: teammate spawned",
             "name: coordinator",
@@ -5890,7 +4876,7 @@
           ]
         },
         {
-          "send": "/peers spawn inproc-discussion general-purpose proposer-a /version",
+          "send": "/peers spawn inproc-discussion general-purpose proposer-a /model",
           "expect_all": [
             "peers: teammate spawned",
             "name: proposer-a",
@@ -6089,12 +5075,6 @@
           ]
         },
         {
-          "send": "/reload-plugins",
-          "expect_all": [
-            "Reloaded 1 plugins."
-          ]
-        },
-        {
           "send": "/skills",
           "capture": "visible",
           "expect_all": [
@@ -6118,12 +5098,6 @@
           "send": "/plugin enable demo-plugin",
           "expect_all": [
             "Enabled demo-plugin"
-          ]
-        },
-        {
-          "send": "/reload-plugins",
-          "expect_all": [
-            "Reloaded 1 plugins."
           ]
         },
         {
@@ -6448,7 +5422,7 @@
       "purpose": "Exercise the persistent compact command loop without leaking fragment representations or input chrome into history.",
       "acceptance_criteria": [
         "the actual next renderer is attested before commands are sent",
-        "version and shell results render as readable text rather than Python fragment lists",
+        "theme and shell results render as readable text rather than Python fragment lists",
         "unsubmitted CJK draft survives narrow/wide resize and transcript browsing",
         "ordinary command results do not use legacy full-width result panels",
         "retained final history contains each command result exactly once and zero legacy chrome copies, excluding echoed submitted input from positive counts"
@@ -6487,13 +5461,13 @@
           ]
         },
         {
-          "send": "/version",
+          "send": "/theme",
           "expect_all": [
-            "version: $RUNTIME_VERSION",
-            "package: koder"
+            "theme: adaptive",
+            "settings_path:"
           ],
           "expect_regex": [
-            "(?m)^version: [0-9]+\\.[0-9]+\\.[0-9]+$"
+            "(?m)^theme: adaptive$"
           ],
           "expect_not": [
             "[('",
@@ -6649,19 +5623,17 @@
           "wait": 0,
           "capture": "history",
           "expect_occurrences": {
-            "version: $RUNTIME_VERSION": 1,
-            "package: koder": 1,
             "next-layout-ok": 1,
             "Command Response": 0,
             "Shell Mode": 0,
             "| ⚡ Koder |": 0,
             "│>": 0,
             "Build the project": 0,
-            "[('": 0
+            "[('": 0,
+            "theme: adaptive": 1
           },
           "expect_order": [
-            "version: $RUNTIME_VERSION",
-            "package: koder",
+            "theme: adaptive",
             "next-layout-ok"
           ],
           "expect_all": [
@@ -9977,11 +8949,12 @@
           ]
         },
         {
-          "send": "/onboarding",
+          "send": "/doctor",
           "expect_all": [
-            "Setup checklist:",
-            "Configure API key: Set KODER_API_KEY",
-            "Completed: API key=✗, Model=✓, Workspace=✓"
+            "auth_configured: false",
+            "workspace_trusted: true",
+            "setup_steps:",
+            "Configure API key: Set KODER_API_KEY"
           ],
           "expect_not": [
             "synthetic-session-openrouter-key"
@@ -10005,7 +8978,7 @@
     },
     "onboarding-missing-credential-startup": {
       "validation_level": "acceptance",
-      "purpose": "Paired control for onboarding-session-env-startup: the same selected OpenRouter model without its session credential reports exactly one startup issue pointing at /onboarding.",
+      "purpose": "Paired control for onboarding-session-env-startup: the same selected OpenRouter model without its session credential reports exactly one startup issue pointing at /doctor.",
       "env": {
         "KODER_CONTEXT_WINDOW": "128000",
         "KODER_API_KEY": "",
@@ -10029,7 +9002,7 @@
       "acceptance_criteria": [
         "automatic startup reads the fixed session environment before onboarding",
         "an unrelated OpenAI key does not satisfy the selected OpenRouter provider",
-        "the missing credential is reported as one startup issue line pointing at /onboarding",
+        "the missing credential is reported as one startup issue line pointing at /doctor",
         "startup does not print the retired Setup Recommended panel",
         "explicit onboarding reports the same missing credential"
       ],
@@ -10043,7 +9016,7 @@
           "capture": "visible",
           "timeout": 15,
           "expect_all": [
-            "⚠ 1 startup issue · /onboarding"
+            "⚠ 1 startup issue · /doctor"
           ],
           "expect_not": [
             "Setup Recommended"
@@ -10054,11 +9027,12 @@
           "expect_tail_window": 2
         },
         {
-          "send": "/onboarding",
+          "send": "/doctor",
           "expect_all": [
-            "Setup checklist:",
-            "Configure API key: Set KODER_API_KEY",
-            "Completed: API key=✗, Model=✓, Workspace=✓"
+            "auth_configured: false",
+            "workspace_trusted: true",
+            "setup_steps:",
+            "Configure API key: Set KODER_API_KEY"
           ]
         }
       ],
@@ -11136,7 +10110,9 @@
         {
           "file_occurrences": [
             "$REPO/durable.txt",
-            {"run-state-once": 1}
+            {
+              "run-state-once": 1
+            }
           ]
         },
         {
@@ -12221,7 +11197,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared \u00b7 new session"
+            "Cleared · new session"
           ],
           "timeout": 30
         },
@@ -12343,7 +11319,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared \u00b7 new session"
+            "Cleared · new session"
           ],
           "timeout": 30
         },
@@ -12491,7 +11467,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared \u00b7 new session"
+            "Cleared · new session"
           ],
           "timeout": 30
         },
@@ -12783,7 +11759,10 @@
     },
     "sandbox-session-environment": {
       "validation_level": "acceptance",
-      "cli_args": ["--session", "sandbox-session-environment"],
+      "cli_args": [
+        "--session",
+        "sandbox-session-environment"
+      ],
       "purpose": "Verify /env set, update, clear and resumed values through actual model workspace commands.",
       "acceptance_criteria": [
         "new commands use the current session variable",
@@ -12791,7 +11770,11 @@
         "resuming the conversation reloads its current session environment",
         "the provider verifies correlated tool results before claiming success"
       ],
-      "acceptance_artifacts": ["visible TUI captures", "provider tool results", "session environment file"],
+      "acceptance_artifacts": [
+        "visible TUI captures",
+        "provider tool results",
+        "session environment file"
+      ],
       "env": {
         "KODER_MODEL": "openai/koder-fixture",
         "KODER_CONTEXT_WINDOW": "128000",
@@ -12807,38 +11790,191 @@
         "stream_delay": 0.01,
         "stream_lines": 1
       },
-      "prelaunch_files": [{
-        "path": "$REPO/.koder/settings.local.json",
-        "content": "{\"sandbox\":{\"enabled\":true,\"backend\":\"unix-local\",\"networkAccess\":true}}\n"
-      }],
+      "prelaunch_files": [
+        {
+          "path": "$REPO/.koder/settings.local.json",
+          "content": "{\"sandbox\":{\"enabled\":true,\"backend\":\"unix-local\",\"networkAccess\":true}}\n"
+        }
+      ],
       "turns": [
-        {"send": "/env WORKSPACE_INPUT=scenario-one", "expect_all": ["env: set WORKSPACE_INPUT for this session."], "timeout": 10},
-        {"send": "Read the session value. KODER_SANDBOX_ENV_ONE", "expect_all": ["initialize persistent sandbox", "sandbox degradation approval required"], "capture": "visible", "timeout": 20},
-        {"keys": ["y"], "expect_all": ["Allow this command?"], "capture": "visible", "timeout": 25},
-        {"keys": ["y"], "expect_all": ["sandbox environment ONE verified"], "timeout": 25},
-        {"send": "/env WORKSPACE_INPUT=scenario-two", "expect_all": ["env: set WORKSPACE_INPUT for this session."], "timeout": 10},
-        {"send": "Read the updated value. KODER_SANDBOX_ENV_TWO", "expect_all": ["Allow this command?"], "expect_not": ["Yes, always", "Yes, for this session"], "capture": "visible", "timeout": 25},
-        {"keys": ["y"], "expect_all": ["sandbox environment TWO verified"], "timeout": 25},
-        {"send": "/env clear", "expect_all": ["env: cleared session-scoped environment variables."], "timeout": 10},
-        {"send": "Read the cleared value. KODER_SANDBOX_ENV_UNSET", "expect_all": ["Allow this command?"], "capture": "visible", "timeout": 25},
-        {"keys": ["y"], "expect_all": ["sandbox environment UNSET verified"], "timeout": 25},
-        {"send": "/env WORKSPACE_INPUT=scenario-restored", "expect_all": ["env: set WORKSPACE_INPUT for this session."], "timeout": 10},
-        {"send": "/sandbox snapshot", "expect_all": ["Sandbox snapshot saved:"], "timeout": 20},
-        {"send": "/clear", "expect_all": ["Cleared · new session"], "timeout": 30},
-        {"send": "/resume sandbox-session-environment", "expect_all": ["Switched to session: sandbox-session-environment"], "timeout": 30},
-        {"send": "Read after resume. KODER_SANDBOX_ENV_RESTORED", "expect_all": ["initialize persistent sandbox", "sandbox degradation approval required"], "capture": "visible", "timeout": 20},
-        {"keys": ["y"], "expect_all": ["Allow this command?"], "capture": "visible", "timeout": 25},
-        {"keys": ["y"], "expect_all": ["sandbox environment RESTORED verified"], "timeout": 30},
-        {"send": "/exit", "expect_session_dead": true, "timeout": 30}
+        {
+          "send": "/env WORKSPACE_INPUT=scenario-one",
+          "expect_all": [
+            "env: set WORKSPACE_INPUT for this session."
+          ],
+          "timeout": 10
+        },
+        {
+          "send": "Read the session value. KODER_SANDBOX_ENV_ONE",
+          "expect_all": [
+            "initialize persistent sandbox",
+            "sandbox degradation approval required"
+          ],
+          "capture": "visible",
+          "timeout": 20
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "Allow this command?"
+          ],
+          "capture": "visible",
+          "timeout": 25
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "sandbox environment ONE verified"
+          ],
+          "timeout": 25
+        },
+        {
+          "send": "/env WORKSPACE_INPUT=scenario-two",
+          "expect_all": [
+            "env: set WORKSPACE_INPUT for this session."
+          ],
+          "timeout": 10
+        },
+        {
+          "send": "Read the updated value. KODER_SANDBOX_ENV_TWO",
+          "expect_all": [
+            "Allow this command?"
+          ],
+          "expect_not": [
+            "Yes, always",
+            "Yes, for this session"
+          ],
+          "capture": "visible",
+          "timeout": 25
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "sandbox environment TWO verified"
+          ],
+          "timeout": 25
+        },
+        {
+          "send": "/env clear",
+          "expect_all": [
+            "env: cleared session-scoped environment variables."
+          ],
+          "timeout": 10
+        },
+        {
+          "send": "Read the cleared value. KODER_SANDBOX_ENV_UNSET",
+          "expect_all": [
+            "Allow this command?"
+          ],
+          "capture": "visible",
+          "timeout": 25
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "sandbox environment UNSET verified"
+          ],
+          "timeout": 25
+        },
+        {
+          "send": "/env WORKSPACE_INPUT=scenario-restored",
+          "expect_all": [
+            "env: set WORKSPACE_INPUT for this session."
+          ],
+          "timeout": 10
+        },
+        {
+          "send": "/sandbox snapshot",
+          "expect_all": [
+            "Sandbox snapshot saved:"
+          ],
+          "timeout": 20
+        },
+        {
+          "send": "/clear",
+          "expect_all": [
+            "Cleared · new session"
+          ],
+          "timeout": 30
+        },
+        {
+          "send": "/resume sandbox-session-environment",
+          "expect_all": [
+            "Switched to session: sandbox-session-environment"
+          ],
+          "timeout": 30
+        },
+        {
+          "send": "Read after resume. KODER_SANDBOX_ENV_RESTORED",
+          "expect_all": [
+            "initialize persistent sandbox",
+            "sandbox degradation approval required"
+          ],
+          "capture": "visible",
+          "timeout": 20
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "Allow this command?"
+          ],
+          "capture": "visible",
+          "timeout": 25
+        },
+        {
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "sandbox environment RESTORED verified"
+          ],
+          "timeout": 30
+        },
+        {
+          "send": "/exit",
+          "expect_session_dead": true,
+          "timeout": 30
+        }
       ],
       "post_assertions": [
-        {"file_contains": ["$HOME/sandbox-env-provider.log", ["call_workspace_env_ONE", "call_workspace_env_TWO", "call_workspace_env_UNSET", "call_workspace_env_RESTORED", "scenario-one", "scenario-two", "scenario-restored"]]},
-        {"file_contains": ["$HOME/.koder/session-env/sandbox-session-environment.sh", "export WORKSPACE_INPUT=scenario-restored"]}
+        {
+          "file_contains": [
+            "$HOME/sandbox-env-provider.log",
+            [
+              "call_workspace_env_ONE",
+              "call_workspace_env_TWO",
+              "call_workspace_env_UNSET",
+              "call_workspace_env_RESTORED",
+              "scenario-one",
+              "scenario-two",
+              "scenario-restored"
+            ]
+          ]
+        },
+        {
+          "file_contains": [
+            "$HOME/.koder/session-env/sandbox-session-environment.sh",
+            "export WORKSPACE_INPUT=scenario-restored"
+          ]
+        }
       ]
     },
     "persistent-sandbox-workspace": {
       "validation_level": "acceptance",
-      "cli_args": ["--session", "persistent-sandbox-workspace"],
+      "cli_args": [
+        "--session",
+        "persistent-sandbox-workspace"
+      ],
       "purpose": "Drive real model tools in a persistent sandbox, then explicitly export the artifact to the host.",
       "acceptance_criteria": [
         "sandbox initialization requires explicit degradation consent",
@@ -12947,28 +12083,42 @@
         },
         {
           "send": "/sandbox snapshot",
-          "expect_all": ["Sandbox snapshot saved:"],
+          "expect_all": [
+            "Sandbox snapshot saved:"
+          ],
           "timeout": 20
         },
         {
           "send": "/clear",
-          "expect_all": ["Cleared · new session"],
+          "expect_all": [
+            "Cleared · new session"
+          ],
           "timeout": 30
         },
         {
           "send": "/resume persistent-sandbox-workspace",
-          "expect_all": ["Switched to session: persistent-sandbox-workspace"],
+          "expect_all": [
+            "Switched to session: persistent-sandbox-workspace"
+          ],
           "timeout": 30
         },
         {
           "send": "Read the restored artifact. KODER_SANDBOX_RESUME",
-          "expect_all": ["initialize persistent sandbox", "sandbox degradation approval required"],
+          "expect_all": [
+            "initialize persistent sandbox",
+            "sandbox degradation approval required"
+          ],
           "timeout": 20,
           "capture": "visible"
         },
         {
-          "keys": ["y"],
-          "expect_all": ["restored workspace fixture finished", "cat artifact.txt"],
+          "keys": [
+            "y"
+          ],
+          "expect_all": [
+            "restored workspace fixture finished",
+            "cat artifact.txt"
+          ],
           "timeout": 30
         },
         {
@@ -15821,7 +14971,7 @@
           },
           "capture": "visible",
           "expect_all": [
-            "/ctx_viz"
+            "/context"
           ],
           "expect_not": [
             "Window too small"
@@ -15841,7 +14991,7 @@
           },
           "capture": "visible",
           "expect_all": [
-            "/ctx_viz"
+            "/context"
           ],
           "expect_not": [
             "Window too small"
@@ -19913,84 +19063,6 @@
         }
       ]
     },
-    "alias-assistant": {
-      "validation_level": "acceptance",
-      "purpose": "Keep /assistant as an /agents alias and expose the active profile in /status.",
-      "acceptance_criteria": [
-        "assistant resolves to the canonical agents overview",
-        "profile listing includes project and built-in agent-backed profiles",
-        "show renders exact project profile metadata",
-        "missing profiles return a not-found message",
-        "invalid usage returns assistant usage guidance"
-      ],
-      "acceptance_artifacts": [
-        "assistant status capture",
-        "assistant list capture",
-        "assistant show capture",
-        "not-found and usage captures",
-        "project agent file"
-      ],
-      "turns": [
-        {
-          "send": "/assistant",
-          "expect_all": [
-            "agents:",
-            "project_agents_dir:",
-            "user_agents_dir:",
-            "Project agents:",
-            "Built-in agents:"
-          ]
-        },
-        {
-          "send": "/assistant list",
-          "expect_all": [
-            "agents:",
-            "reviewer",
-            "general-purpose"
-          ]
-        },
-        {
-          "send": "/assistant show reviewer",
-          "expect_all": [
-            "agents: reviewer",
-            "description: Reviews fixture changes",
-            "tools: Read, Bash",
-            "permission_mode: plan"
-          ]
-        },
-        {
-          "send": "/assistant show missing-profile",
-          "expect_all": [
-            "agents: not found missing-profile"
-          ]
-        },
-        {
-          "send": "/assistant nope",
-          "expect_all": [
-            "Usage: /agents"
-          ]
-        },
-        {
-          "send": "/status",
-          "expect_all": [
-            "Agent",
-            "general-purpose"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/.koder/agents/reviewer.md",
-            [
-              "name: reviewer",
-              "description: Reviews fixture changes",
-              "permissionMode: plan"
-            ]
-          ]
-        }
-      ]
-    },
     "alias-summary": {
       "validation_level": "acceptance",
       "purpose": "Summarize current session title, zero usage, git diff stat, and recent commits from deterministic local state.",
@@ -20059,180 +19131,6 @@
           "file_contains": [
             "$REPO/sample.txt",
             "changed"
-          ]
-        }
-      ]
-    },
-    "alias-thinkback": {
-      "validation_level": "acceptance",
-      "purpose": "Review deterministic local session counts, title, and limited recent prompts without model execution.",
-      "acceptance_criteria": [
-        "invalid limits return thinkback usage guidance",
-        "a deterministic session transcript can be seeded from the TUI",
-        "/thinkback reports the active persisted session title",
-        "/thinkback reports exact message, user, assistant, and tool-output counts",
-        "/thinkback respects the recent prompt limit and renders the latest prompts in order"
-      ],
-      "acceptance_artifacts": [
-        "invalid usage capture",
-        "rename capture",
-        "seed shell capture",
-        "/thinkback capture",
-        "thinkback seed marker file",
-        "session messages SQLite rows"
-      ],
-      "turns": [
-        {
-          "send": "/thinkback nope",
-          "expect_all": [
-            "Usage: /session history [recent-turn-count]"
-          ]
-        },
-        {
-          "send": "/rename thinkback-fixture",
-          "expect_all": [
-            "Session renamed to: thinkback-fixture"
-          ]
-        },
-        {
-          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python -c 'import asyncio,sqlite3; from pathlib import Path; from koder_agent.core.session import EnhancedSQLiteSession; db=Path.home()/\".koder\"/\"koder.db\"; conn=sqlite3.connect(db); sid=conn.execute(\"select session_id from session_metadata order by updated_at desc limit 1\").fetchone()[0]; items=[{\"role\":\"user\",\"content\":\"thinkback user prompt one\"},{\"role\":\"assistant\",\"content\":\"thinkback assistant answer one\"},{\"role\":\"tool\",\"content\":\"thinkback tool output one\"},{\"role\":\"user\",\"content\":\"thinkback user prompt two\"},{\"role\":\"assistant\",\"content\":\"thinkback assistant answer two\"},{\"role\":\"user\",\"content\":\"thinkback user prompt three\"}]; asyncio.run(EnhancedSQLiteSession(sid).add_items(items)); Path(\"thinkback-seed.txt\").write_text(\"seeded thinkback turns\\n\", encoding=\"utf-8\"); print(\"thinkback-fixture\", sid)'",
-          "expect_all": [
-            "thinkback-fixture"
-          ]
-        },
-        {
-          "send": "/thinkback 2",
-          "expect_all": [
-            "session: recent prompts",
-            "title: thinkback-fixture",
-            "messages: 6",
-            "user_turns: 3",
-            "assistant_turns: 2",
-            "tool_outputs: 1",
-            "recent_prompts:",
-            "1. thinkback user prompt two",
-            "2. thinkback user prompt three"
-          ],
-          "expect_not": [
-            "thinking...",
-            "AuthenticationError"
-          ]
-        },
-        {
-          "send": "/session history 2",
-          "expect_all": [
-            "session: recent prompts",
-            "title: thinkback-fixture",
-            "messages: 6",
-            "user_turns: 3",
-            "assistant_turns: 2",
-            "tool_outputs: 1",
-            "recent_prompts:",
-            "1. thinkback user prompt two",
-            "2. thinkback user prompt three"
-          ],
-          "expect_not": [
-            "thinking...",
-            "AuthenticationError"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/thinkback-seed.txt",
-            "seeded thinkback turns"
-          ]
-        },
-        {
-          "sqlite_contains": [
-            "$HOME/.koder/koder.db",
-            "select count(*) from agent_messages where session_id = (select session_id from session_metadata where title = 'thinkback-fixture')",
-            "6"
-          ]
-        }
-      ]
-    },
-    "alias-thinkback-play": {
-      "validation_level": "acceptance",
-      "purpose": "Replay deterministic local session turns with empty-state, invalid-limit, order, and limit checks.",
-      "acceptance_criteria": [
-        "empty sessions report no turns without invoking a model",
-        "invalid limits return thinkback-play usage guidance",
-        "a deterministic transcript can be seeded from the TUI",
-        "/thinkback-play respects the requested replay limit",
-        "replayed turns preserve role order and content"
-      ],
-      "acceptance_artifacts": [
-        "empty-state capture",
-        "invalid usage capture",
-        "seed shell capture",
-        "/thinkback-play replay capture",
-        "thinkback-play seed marker file",
-        "session messages SQLite rows"
-      ],
-      "turns": [
-        {
-          "send": "/thinkback-play",
-          "expect_all": [
-            "session: no transcript available"
-          ],
-          "expect_not": [
-            "thinking...",
-            "AuthenticationError"
-          ]
-        },
-        {
-          "send": "/thinkback-play nope",
-          "expect_all": [
-            "Usage: /session transcript [recent-turn-count]"
-          ]
-        },
-        {
-          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python -c 'import asyncio,sqlite3; from pathlib import Path; from koder_agent.core.session import EnhancedSQLiteSession; db=Path.home()/\".koder\"/\"koder.db\"; conn=sqlite3.connect(db); sid=conn.execute(\"select session_id from session_metadata order by updated_at desc limit 1\").fetchone()[0]; items=[{\"role\":\"user\",\"content\":\"play user first\"},{\"role\":\"assistant\",\"content\":\"play assistant second\"},{\"role\":\"tool\",\"content\":\"play tool third\"},{\"role\":\"user\",\"content\":\"play user fourth\"}]; asyncio.run(EnhancedSQLiteSession(sid).add_items(items)); Path(\"thinkback-play-seed.txt\").write_text(\"seeded thinkback-play turns\\n\", encoding=\"utf-8\"); print(\"thinkback-play-fixture\", sid)'",
-          "expect_all": [
-            "thinkback-play-fixture"
-          ]
-        },
-        {
-          "send": "/thinkback-play 3",
-          "expect_all": [
-            "session: replaying 3 turn(s)",
-            "assistant: play assistant second",
-            "tool: play tool third",
-            "user: play user fourth"
-          ],
-          "expect_not": [
-            "thinking...",
-            "AuthenticationError"
-          ]
-        },
-        {
-          "send": "/session transcript 3",
-          "expect_all": [
-            "session: replaying 3 turn(s)",
-            "assistant: play assistant second",
-            "tool: play tool third",
-            "user: play user fourth"
-          ],
-          "expect_not": [
-            "thinking...",
-            "AuthenticationError"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/thinkback-play-seed.txt",
-            "seeded thinkback-play turns"
-          ]
-        },
-        {
-          "sqlite_contains": [
-            "$HOME/.koder/koder.db",
-            "select count(*) from agent_messages where message_data like '%play user%' or message_data like '%play assistant%' or message_data like '%play tool%'",
-            "4"
           ]
         }
       ]
@@ -20445,101 +19343,6 @@
               "\"input_tokens\": 100",
               "totally-unknown-model-xyz-99999"
             ]
-          ]
-        }
-      ]
-    },
-    "alias-ctx_viz": {
-      "validation_level": "acceptance",
-      "purpose": "Render project context, exact session message counts, seeded session files, recent transcript lines, and /context cross-checks.",
-      "env": {
-        "KODER_CTX_VIZ_MARKER": "ctx-viz-fixture-ok"
-      },
-      "acceptance_criteria": [
-        "fresh /ctx_viz renders working directory, AGENTS.md content, and zero session messages",
-        "a deterministic session transcript and file context can be seeded from the TUI shell",
-        "/ctx_viz reports exact seeded user/assistant message count",
-        "/ctx_viz reports seeded session context files",
-        "/ctx_viz renders recent transcript lines",
-        "/context agrees that conversation, files, and instructions are present",
-        "estimated token usage is broken down by category with proportion bars"
-      ],
-      "acceptance_artifacts": [
-        "fresh /ctx_viz capture",
-        "seed shell capture",
-        "seeded /ctx_viz capture",
-        "/context cross-check capture",
-        "ctx-viz seed marker file"
-      ],
-      "turns": [
-        {
-          "send": "/ctx_viz",
-          "expect_all": [
-            "Working directory:",
-            "AGENTS.md content:",
-            "# Test project",
-            "Session messages: 0"
-          ]
-        },
-        {
-          "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python -c 'import asyncio,json,os,sqlite3; from pathlib import Path; from koder_agent.core.session import EnhancedSQLiteSession; db=Path.home()/\".koder\"/\"koder.db\"; conn=sqlite3.connect(db); sid=conn.execute(\"select session_id from session_metadata order by updated_at desc limit 1\").fetchone()[0]; items=[{\"role\":\"user\",\"content\":\"ctx viz user prompt\"},{\"role\":\"assistant\",\"content\":\"ctx viz assistant answer\"},{\"type\":\"function_call\",\"name\":\"read_file\",\"arguments\":json.dumps({\"path\":\"AGENTS.md\"})},{\"type\":\"function_call\",\"name\":\"write_file\",\"arguments\":json.dumps({\"file_path\":\"docs/runtime-notes.md\"})}]; asyncio.run(EnhancedSQLiteSession(sid).add_items(items)); Path(\"ctx-viz-seed.txt\").write_text(\"seeded ctx viz context\\n\", encoding=\"utf-8\"); print(os.environ[\"KODER_CTX_VIZ_MARKER\"], sid)'",
-          "expect_all": [
-            "ctx-viz-fixture-ok"
-          ]
-        },
-        {
-          "send": "/ctx_viz",
-          "expect_all": [
-            "Working directory:",
-            "AGENTS.md content:",
-            "Session messages: 2",
-            "### Files in context",
-            "- AGENTS.md",
-            "- docs/runtime-notes.md",
-            "Recent transcript:",
-            "user: ctx viz user prompt",
-            "assistant: ctx viz assistant answer",
-            "Context usage (estimated):",
-            "Instructions",
-            "Free space"
-          ]
-        },
-        {
-          "send": "/context",
-          "expect_all": [
-            "## Context Usage",
-            "Conversation",
-            "Files",
-            "Instructions",
-            "### Files in context",
-            "AGENTS.md",
-            "docs/runtime-notes.md",
-            "### Instructions"
-          ]
-        },
-        {
-          "send": "/context details",
-          "expect_all": [
-            "Working directory:",
-            "AGENTS.md content:",
-            "Session messages: 2",
-            "### Files in context",
-            "- AGENTS.md",
-            "- docs/runtime-notes.md",
-            "Recent transcript:",
-            "user: ctx viz user prompt",
-            "assistant: ctx viz assistant answer",
-            "Context usage (estimated):",
-            "Instructions",
-            "Free space"
-          ]
-        }
-      ],
-      "post_assertions": [
-        {
-          "file_contains": [
-            "$REPO/ctx-viz-seed.txt",
-            "seeded ctx viz context"
           ]
         }
       ]
@@ -20828,135 +19631,252 @@
         "retargeting a skill link changes its invoked body",
         "headless stream-json preserves explicit system override and append flags"
       ],
-      "acceptance_artifacts": ["wire log and correlated read results", "linked definition files", "headless JSONL", "terminal captures"],
+      "acceptance_artifacts": [
+        "wire log and correlated read results",
+        "linked definition files",
+        "headless JSONL",
+        "terminal captures"
+      ],
       "turns": [
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" setup",
-          "expect_all": ["shared-paths-setup-ok"]
+          "expect_all": [
+            "shared-paths-setup-ok"
+          ]
         },
         {
           "send": "/model gpt-4.1",
-          "expect_all": ["agent_reloaded: True"]
+          "expect_all": [
+            "agent_reloaded: True"
+          ]
         },
         {
           "send": "/skills",
-          "expect_all": ["[user] shared-global", "[project] shared-project", "[project] path-priority"]
+          "expect_all": [
+            "[user] shared-global",
+            "[project] shared-project",
+            "[project] path-priority"
+          ]
         },
         {
           "send": "SHARED_FIRST_REQUEST inspect sample.txt",
-          "expect_all": ["shared-paths-model-ok"],
+          "expect_all": [
+            "shared-paths-model-ok"
+          ],
           "timeout": 45
         },
         {
           "send": "SHARED_SECOND_REQUEST continue briefly",
-          "expect_all": ["shared-paths-model-ok"],
+          "expect_all": [
+            "shared-paths-model-ok"
+          ],
           "timeout": 45
         },
         {
           "send": "/path-priority check",
-          "expect_all": ["shared-paths-model-ok"],
+          "expect_all": [
+            "shared-paths-model-ok"
+          ],
           "timeout": 45
         },
         {
           "send": "/shared-project before",
-          "expect_all": ["shared-paths-model-ok"],
+          "expect_all": [
+            "shared-paths-model-ok"
+          ],
           "timeout": 45
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" retarget",
-          "expect_all": ["shared-paths-retarget-ok"]
+          "expect_all": [
+            "shared-paths-retarget-ok"
+          ]
         },
         {
           "send": "/shared-project after",
-          "expect_all": ["shared-paths-model-ok"],
+          "expect_all": [
+            "shared-paths-model-ok"
+          ],
           "timeout": 45
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync koder --session shared-headless --system-prompt SYS_OVERRIDE --append-system-prompt SYS_APPEND --output-format stream-json --verbose -p HEADLESS_SHARED_REQUEST > \"$HOME/headless-shared.jsonl\" && uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync koder --resume shared-headless -p RESUMED_SHARED_REQUEST",
-          "expect_all": ["shared-paths-model-ok"],
+          "expect_all": [
+            "shared-paths-model-ok"
+          ],
           "timeout": 60
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" check --log \"$HOME/shared-paths.log\"",
-          "expect_all": ["shared-paths-wire-ok"]
+          "expect_all": [
+            "shared-paths-wire-ok"
+          ]
         }
       ],
       "post_assertions": [
-        {"file_contains": ["$HOME/shared-paths.log", ["SHARED_BODY_ONE", "SHARED_BODY_TWO", "KODER_WINNER_BODY", "\"type\": \"function_call_output\""]]},
-        {"file_contains": ["$HOME/headless-shared.jsonl", ["\"type\": \"result\"", "shared-paths-model-ok"]]},
-        {"file_contains": ["$REPO/.agents/AGENTS.md", "PROJECT_AGENTS_MARKER"]}
+        {
+          "file_contains": [
+            "$HOME/shared-paths.log",
+            [
+              "SHARED_BODY_ONE",
+              "SHARED_BODY_TWO",
+              "KODER_WINNER_BODY",
+              "\"type\": \"function_call_output\""
+            ]
+          ]
+        },
+        {
+          "file_contains": [
+            "$HOME/headless-shared.jsonl",
+            [
+              "\"type\": \"result\"",
+              "shared-paths-model-ok"
+            ]
+          ]
+        },
+        {
+          "file_contains": [
+            "$REPO/.agents/AGENTS.md",
+            "PROJECT_AGENTS_MARKER"
+          ]
+        }
       ]
     },
     "linked-agent-definition": {
       "validation_level": "acceptance",
       "purpose": "Inspect and run an agent reached through a linked nested definition directory.",
-      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-linked-agent-key"},
+      "env": {
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-linked-agent-key"
+      },
       "fake_openai": {
-        "port": 0, "scenario": "streaming_tool_queue", "response": "linked-agent-model-ok",
-        "log_file": "$HOME/linked-agent.log", "ready_file": "$HOME/linked-agent.ready"
+        "port": 0,
+        "scenario": "streaming_tool_queue",
+        "response": "linked-agent-model-ok",
+        "log_file": "$HOME/linked-agent.log",
+        "ready_file": "$HOME/linked-agent.ready"
       },
       "acceptance_criteria": [
         "the linked project agent is discoverable and reports its actual entry path",
         "the real child request contains its definition prompt and restricted tool set",
         "isolated children retain task isolation rather than inheriting main-session context"
       ],
-      "acceptance_artifacts": ["agent definition path", "completed agent record", "child wire log"],
+      "acceptance_artifacts": [
+        "agent definition path",
+        "completed agent record",
+        "child wire log"
+      ],
       "turns": [
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" setup",
-          "expect_all": ["shared-paths-setup-ok"]
+          "expect_all": [
+            "shared-paths-setup-ok"
+          ]
         },
         {
           "send": "/agents show shared-linked",
-          "expect_all": ["agents: shared-linked", "shared-library/linked.md", "LINKED_AGENT_PROMPT"]
+          "expect_all": [
+            "agents: shared-linked",
+            "shared-library/linked.md",
+            "LINKED_AGENT_PROMPT"
+          ]
         },
         {
           "send": "/fork shared-linked LINKED_AGENT_REQUEST inspect sample.txt",
-          "expect_all": ["fork: launched background subagent", "agent_type: shared-linked"]
+          "expect_all": [
+            "fork: launched background subagent",
+            "agent_type: shared-linked"
+          ]
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" check-agent --log \"$HOME/linked-agent.log\"",
-          "expect_all": ["shared-paths-agent-ok"],
+          "expect_all": [
+            "shared-paths-agent-ok"
+          ],
           "timeout": 30
         }
       ],
       "post_assertions": [
-        {"file_glob_contains": ["$HOME/.koder/agents/agent-*.json", ["\"profile\": \"shared-linked\"", "\"state\": \"completed\""]]},
-        {"file_contains": ["$HOME/linked-agent.log", ["LINKED_AGENT_PROMPT", "\"type\": \"function_call_output\""]]}
+        {
+          "file_glob_contains": [
+            "$HOME/.koder/agents/agent-*.json",
+            [
+              "\"profile\": \"shared-linked\"",
+              "\"state\": \"completed\""
+            ]
+          ]
+        },
+        {
+          "file_contains": [
+            "$HOME/linked-agent.log",
+            [
+              "LINKED_AGENT_PROMPT",
+              "\"type\": \"function_call_output\""
+            ]
+          ]
+        }
       ]
     },
     "shared-context-bare": {
       "validation_level": "acceptance",
       "purpose": "Keep bare mode free of automatic shared instructions and skill discovery.",
-      "cli_args": ["--bare"],
-      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-bare-shared-key"},
+      "cli_args": [
+        "--bare"
+      ],
+      "env": {
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-bare-shared-key"
+      },
       "fake_openai": {
-        "port": 0, "scenario": "streaming_tool_queue", "response": "bare-shared-model-ok",
-        "log_file": "$HOME/bare-shared.log", "ready_file": "$HOME/bare-shared.ready"
+        "port": 0,
+        "scenario": "streaming_tool_queue",
+        "response": "bare-shared-model-ok",
+        "log_file": "$HOME/bare-shared.log",
+        "ready_file": "$HOME/bare-shared.ready"
       },
       "acceptance_criteria": [
         "shared linked files may exist without being auto-injected in bare mode",
         "the actual user and system request fields contain none of their instruction bodies"
       ],
-      "acceptance_artifacts": ["linked fixtures", "bare request log", "terminal captures"],
+      "acceptance_artifacts": [
+        "linked fixtures",
+        "bare request log",
+        "terminal captures"
+      ],
       "turns": [
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" setup",
-          "expect_all": ["shared-paths-setup-ok"]
+          "expect_all": [
+            "shared-paths-setup-ok"
+          ]
         },
         {
           "send": "BARE_SHARED_REQUEST inspect sample.txt",
-          "expect_all": ["bare-shared-model-ok"],
+          "expect_all": [
+            "bare-shared-model-ok"
+          ],
           "timeout": 45
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/shared_paths_scenario.py\" check-bare --log \"$HOME/bare-shared.log\"",
-          "expect_all": ["shared-paths-bare-ok"]
+          "expect_all": [
+            "shared-paths-bare-ok"
+          ]
         }
       ],
       "post_assertions": [
-        {"file_not_contains": ["$HOME/bare-shared.log", "GLOBAL_KODER_MARKER"]},
-        {"file_not_contains": ["$HOME/bare-shared.log", "GLOBAL_AGENTS_MARKER"]}
+        {
+          "file_not_contains": [
+            "$HOME/bare-shared.log",
+            "GLOBAL_KODER_MARKER"
+          ]
+        },
+        {
+          "file_not_contains": [
+            "$HOME/bare-shared.log",
+            "GLOBAL_AGENTS_MARKER"
+          ]
+        }
       ]
     },
     "builtin-catalog-cleanup": {
@@ -20974,36 +19894,65 @@
         "the reduced skill catalog loads without the retired entries",
         "brief-mode changes preserve obsolete companion data without reactivating it"
       ],
-      "acceptance_artifacts": ["catalog captures", "persisted config verification"],
+      "acceptance_artifacts": [
+        "catalog captures",
+        "persisted config verification"
+      ],
       "turns": [
         {
           "send": "/agents",
-          "expect_all": ["Built-in agents", "Explore", "general-purpose", "verification"],
-          "expect_not": ["statusline-setup", "- Plan", "Legacy"]
+          "expect_all": [
+            "Built-in agents",
+            "Explore",
+            "general-purpose",
+            "verification"
+          ],
+          "expect_not": [
+            "statusline-setup",
+            "- Plan",
+            "Legacy"
+          ]
         },
         {
           "send": "/agents show Plan",
-          "expect_all": ["alias_for: Explore", "permission_mode: plan"]
+          "expect_all": [
+            "alias_for: Explore",
+            "permission_mode: plan"
+          ]
         },
         {
           "send": "/skills",
-          "expect_all": ["[bundled] update-config", "[bundled] verify"],
-          "expect_not": ["[bundled] stuck:", "[bundled] fewer-permission-prompts:"]
+          "expect_all": [
+            "[bundled] update-config",
+            "[bundled] verify"
+          ],
+          "expect_not": [
+            "[bundled] stuck:",
+            "[bundled] fewer-permission-prompts:"
+          ]
         },
         {
           "send": "/brief",
-          "expect_all": ["Brief-only mode enabled"]
+          "expect_all": [
+            "Brief-only mode enabled"
+          ]
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" catalog",
-          "expect_all": ["builtin-cleanup-evidence-ok mode=catalog"]
+          "expect_all": [
+            "builtin-cleanup-evidence-ok mode=catalog"
+          ]
         }
       ],
       "post_assertions": [
         {
           "file_contains": [
             "$HOME/.koder/config.yaml",
-            ["name: Legacy", "companion_muted: false", "brief_mode_enabled: true"]
+            [
+              "name: Legacy",
+              "companion_muted: false",
+              "brief_mode_enabled: true"
+            ]
           ]
         }
       ]
@@ -21011,8 +19960,14 @@
     "builtin-explore-readonly": {
       "validation_level": "acceptance",
       "purpose": "Resolve the old --agent Plan selection and execute a real read-only model/tool roundtrip.",
-      "cli_args": ["--agent", "Plan"],
-      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-profile-key"},
+      "cli_args": [
+        "--agent",
+        "Plan"
+      ],
+      "env": {
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-profile-key"
+      },
       "fake_openai": {
         "port": 0,
         "scenario": "streaming_tool_queue",
@@ -21025,27 +19980,51 @@
         "actual provider schemas contain read/search tools only",
         "the tool result contains observed file content and the file is unchanged"
       ],
-      "acceptance_artifacts": ["read roundtrip log", "file witness", "terminal captures"],
+      "acceptance_artifacts": [
+        "read roundtrip log",
+        "file witness",
+        "terminal captures"
+      ],
       "turns": [
         {
           "send": "Inspect sample.txt and propose a plan without changing files.",
-          "expect_all": ["explore-readonly-complete"],
+          "expect_all": [
+            "explore-readonly-complete"
+          ],
           "timeout": 45
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" profile --log \"$HOME/profile.log\"",
-          "expect_all": ["builtin-cleanup-evidence-ok mode=profile"]
+          "expect_all": [
+            "builtin-cleanup-evidence-ok mode=profile"
+          ]
         }
       ],
       "post_assertions": [
-        {"file_contains": ["$REPO/sample.txt", "initial\nchanged\n"]},
-        {"file_contains": ["$HOME/profile.log", ["\"type\": \"function_call_output\"", "read_file"]]}
+        {
+          "file_contains": [
+            "$REPO/sample.txt",
+            "initial\nchanged\n"
+          ]
+        },
+        {
+          "file_contains": [
+            "$HOME/profile.log",
+            [
+              "\"type\": \"function_call_output\"",
+              "read_file"
+            ]
+          ]
+        }
       ]
     },
     "plan-fork-alias": {
       "validation_level": "acceptance",
       "purpose": "Run /fork Plan against a local synthetic provider and verify canonical persisted identity.",
-      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-fork-profile-key"},
+      "env": {
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-fork-profile-key"
+      },
       "fake_openai": {
         "port": 0,
         "scenario": "streaming_tool_queue",
@@ -21058,21 +20037,44 @@
         "the completed record stores Explore and built-in provenance",
         "the provider receives only read/search tools and returns a correlated real read"
       ],
-      "acceptance_artifacts": ["completed agent record", "provider log", "terminal captures"],
+      "acceptance_artifacts": [
+        "completed agent record",
+        "provider log",
+        "terminal captures"
+      ],
       "turns": [
         {
           "send": "/fork Plan inspect sample.txt and propose changes",
-          "expect_all": ["fork: launched background subagent", "agent_type: Explore", "permission_mode: plan"]
+          "expect_all": [
+            "fork: launched background subagent",
+            "agent_type: Explore",
+            "permission_mode: plan"
+          ]
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" profile --log \"$HOME/profile-fork.log\" --wait-for-agent",
-          "expect_all": ["builtin-cleanup-evidence-ok mode=profile"],
+          "expect_all": [
+            "builtin-cleanup-evidence-ok mode=profile"
+          ],
           "timeout": 30
         }
       ],
       "post_assertions": [
-        {"file_glob_contains": ["$HOME/.koder/agents/agent-*.json", ["\"profile\": \"Explore\"", "\"state\": \"completed\""]]},
-        {"file_contains": ["$REPO/sample.txt", "initial\nchanged\n"]}
+        {
+          "file_glob_contains": [
+            "$HOME/.koder/agents/agent-*.json",
+            [
+              "\"profile\": \"Explore\"",
+              "\"state\": \"completed\""
+            ]
+          ]
+        },
+        {
+          "file_contains": [
+            "$REPO/sample.txt",
+            "initial\nchanged\n"
+          ]
+        }
       ]
     },
     "statusline-config-skill": {
@@ -21102,31 +20104,62 @@
         "the settings update preserves the human field and deny rules",
         "output-style resolves the new command and the terminal stays usable"
       ],
-      "acceptance_artifacts": ["correlated file tool receipts", "merged settings", "terminal captures"],
+      "acceptance_artifacts": [
+        "correlated file tool receipts",
+        "merged settings",
+        "terminal captures"
+      ],
       "turns": [
         {
           "send": "/statusline display cleanup-statusline-ready",
-          "expect_all": ["statusline-configured-via-skill"],
+          "expect_all": [
+            "statusline-configured-via-skill"
+          ],
           "timeout": 45
         },
         {
-          "send": "/output-style",
-          "expect_all": ["statusline: printf cleanup-statusline-ready"]
+          "send": "/statusline status",
+          "expect_all": [
+            "statusline: printf cleanup-statusline-ready"
+          ]
         },
         {
           "send": "!uv --project \"$KODER_SCENARIO_SOURCE_ROOT\" run --no-sync python \"$KODER_SCENARIO_SOURCE_ROOT/tests/fixtures/assert_builtin_cleanup.py\" statusline --log \"$HOME/statusline-skill.log\"",
-          "expect_all": ["builtin-cleanup-evidence-ok mode=statusline"]
+          "expect_all": [
+            "builtin-cleanup-evidence-ok mode=statusline"
+          ]
         }
       ],
       "post_assertions": [
-        {"file_contains": ["$HOME/.koder/settings.json", ["\"human\": \"keep\"", "run_shell(rm *)", "printf cleanup-statusline-ready"]]},
-        {"file_contains": ["$HOME/statusline-skill.log", ["Update Koder configuration", "call_statusline_write", "\"type\": \"function_call_output\""]]}
+        {
+          "file_contains": [
+            "$HOME/.koder/settings.json",
+            [
+              "\"human\": \"keep\"",
+              "run_shell(rm *)",
+              "printf cleanup-statusline-ready"
+            ]
+          ]
+        },
+        {
+          "file_contains": [
+            "$HOME/statusline-skill.log",
+            [
+              "Update Koder configuration",
+              "call_statusline_write",
+              "\"type\": \"function_call_output\""
+            ]
+          ]
+        }
       ]
     },
     "optional-stuck-skill": {
       "validation_level": "acceptance",
       "purpose": "Install the optional stuck recipe with its reference and invoke it through the ordinary skill path.",
-      "env": {"KODER_BASE_URL": "$FAKE_OPENAI_URL", "KODER_API_KEY": "synthetic-stuck-key"},
+      "env": {
+        "KODER_BASE_URL": "$FAKE_OPENAI_URL",
+        "KODER_API_KEY": "synthetic-stuck-key"
+      },
       "fake_openai": {
         "port": 0,
         "scenario": "streaming_tool_queue",
@@ -21139,25 +20172,48 @@
         "its explicit invocation reaches the model and real read tool",
         "the installed reference path resolves inside the project skill"
       ],
-      "acceptance_artifacts": ["installed example", "reference file", "provider tool receipt"],
+      "acceptance_artifacts": [
+        "installed example",
+        "reference file",
+        "provider tool receipt"
+      ],
       "turns": [
         {
           "send": "!cp -R \"$KODER_SCENARIO_SOURCE_ROOT/examples/skills/stuck\" .koder/skills/stuck && printf '%s%s\\n' stuck- installed",
-          "expect_all": ["stuck-installed"]
+          "expect_all": [
+            "stuck-installed"
+          ]
         },
         {
           "send": "/skills",
-          "expect_all": ["[project] stuck"]
+          "expect_all": [
+            "[project] stuck"
+          ]
         },
         {
           "send": "/stuck inspect the failed fixture assumption",
-          "expect_all": ["optional-stuck-executed"],
+          "expect_all": [
+            "optional-stuck-executed"
+          ],
           "timeout": 45
         }
       ],
       "post_assertions": [
-        {"file_contains": ["$REPO/.koder/skills/stuck/references/rationalizations.md", "Red-flag rationalizations"]},
-        {"file_contains": ["$HOME/stuck.log", ["/.koder/skills/stuck/references/rationalizations.md", "\"type\": \"function_call_output\""]]}
+        {
+          "file_contains": [
+            "$REPO/.koder/skills/stuck/references/rationalizations.md",
+            "Red-flag rationalizations"
+          ]
+        },
+        {
+          "file_contains": [
+            "$HOME/stuck.log",
+            [
+              "/.koder/skills/stuck/references/rationalizations.md",
+              "\"type\": \"function_call_output\""
+            ]
+          ]
+        }
       ]
     },
     "retired-command-errors": {
@@ -21174,15 +20230,21 @@
       "turns": [
         {
           "send": "/buddy",
-          "expect_all": ["Unknown command 'buddy'"]
+          "expect_all": [
+            "Unknown command 'buddy'"
+          ]
         },
         {
           "send": "/stuck",
-          "expect_all": ["Unknown command 'stuck'"]
+          "expect_all": [
+            "Unknown command 'stuck'"
+          ]
         },
         {
           "send": "/fewer-permission-prompts",
-          "expect_all": ["Unknown command 'fewer-permission-prompts'"]
+          "expect_all": [
+            "Unknown command 'fewer-permission-prompts'"
+          ]
         },
         {
           "send": "/commit",
@@ -24547,7 +23609,7 @@
         {
           "send": "/clear",
           "expect_all": [
-            "Cleared \u00b7 new session"
+            "Cleared · new session"
           ],
           "timeout": 30
         },

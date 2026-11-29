@@ -506,7 +506,7 @@ metadata or pricing. Unknown custom model entries survive that installation.
 Provider initialization can still have its SDK's own effects; this is not a
 promise that importing every high-level model or CLI module is side-effect-free.
 
-The public package version, CLI banner and `/version` share installed distribution
+The public package version, CLI banner, and `/status` share installed distribution
 metadata. Without installed metadata, the resolver can read this checkout's static
 `pyproject.toml`; if neither source is available, it reports `unknown` rather than
 a stale hard-coded release. On supported Python versions, source parsing uses

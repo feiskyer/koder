@@ -42,14 +42,14 @@ Koder is organized around a few everyday jobs:
 - Track long-running work with `/goal` and run recurring local prompts with `/loop`.
 - Edit and inspect repositories with file tools, search tools, shell tools, Git helpers, review commands, and project instructions from `AGENTS.md`.
 - Delegate work to local background agents and teams while keeping teammate state, task records, and memory under Koder-owned local paths.
-- Extend the runtime with project skills, user skills, plugins, MCP servers, session channels, and Magic Docs.
+- Extend the runtime with project skills, user skills, plugins, MCP servers, and session channels.
 - Control risk with explicit permission rules, sandbox policy, managed settings, allowed workspace roots, and local privacy diagnostics.
 
 ## Choosing Your Path
 
 | I want to... | Start with |
 |---|---|
-| Try Koder safely in a new repository | [Getting Started](getting-started.md), then `/onboarding`, `/status`, `/permissions`, and a read-only prompt. |
+| Try Koder safely in a new repository | [Getting Started](getting-started.md), then `/doctor`, `/status`, `/permissions`, and a read-only prompt. |
 | Understand the terminal UI | [Interactive TUI](interactive-tui.md), then `/help`, `/keybindings`, `/theme`, `/voice status`, and shell mode. |
 | Configure a model or endpoint | [Configuration Guide](configuration.md), then `/model`, `/effort`, `/reasoning`, and `koder config show`. |
 | Keep project context across sessions | [Sessions and Memory](sessions-and-memory.md), then `/session`, `/goal`, `/resume`, `/compact`, `/memory`, and `/session history`. |
@@ -65,10 +65,10 @@ Koder is organized around a few everyday jobs:
 Use these commands when you are exploring a new workspace:
 
 ```bash
-koder /onboarding
+koder /doctor
 koder /status
 koder /model
-koder /files
+koder /context
 koder /permissions
 koder /skills
 koder /agents

@@ -7,34 +7,29 @@ user-invocable skills; compatibility spellings resolve to the same handlers
 without adding duplicate menu rows. Some diagnostic commands are hidden from
 the menu but remain callable.
 
-Runtime slash commands: `58`. CLI subcommands are separate entrypoints.
+Runtime slash commands: `47`. CLI subcommands are separate entrypoints.
 
 ## Runtime Commands
 
 | Command | Example | Purpose |
 |---|---|---|
 | `/add-dir` | `/add-dir` | Add a workspace directory to the active session |
-| `/advisor` | `/advisor` | Run an advisor review over session and git context |
 | `/agents` | `/agents show Explore` | List, inspect, create, and manage local agents |
-| `/backfill-sessions` | `/backfill-sessions` | Backfill legacy session metadata |
 | `/branch` | `/branch` | Inspect or create working branches |
 | `/brief` | `/brief` | Toggle brief-only assistant responses |
 | `/btw` | `/btw` | Ask a quick side question using session context |
 | `/channels` | `/channels` | Inspect configured MCP/plugin channels |
 | `/clear` | `/clear` | Clear current workflow state |
-| `/color` | `/color` | Set the current session color |
 | `/compact` | `/compact` | Compact the active conversation state |
 | `/config` | `/config` | Inspect and update runtime configuration |
 | `/context` | `/context details` | Inspect injected context; details includes the recent transcript |
 | `/debug-tool-call` | `/debug-tool-call` | Inspect recorded tool-call context |
 | `/diff` | `/diff` | Show pending diffs |
-| `/doctor` | `/doctor` | Run environment diagnostics |
+| `/doctor` | `/doctor` | Run environment and setup diagnostics |
 | `/effort` | `/effort` | Show or change reasoning effort |
 | `/env` | `/env` | Inspect selected environment state |
 | `/exit` | `/exit` | Exit the active workflow |
 | `/export` | `/export` | Export session artifacts |
-| `/feedback` | `/feedback` | Capture feedback with repository context |
-| `/files` | `/files` | Inspect workspace files |
 | `/fork` | `/fork` | Launch or resume a background subagent |
 | `/goal` | `/goal` | Set or view the goal for a long-running task |
 | `/help` | `/help` | Show help for commands |
@@ -42,20 +37,15 @@ Runtime slash commands: `58`. CLI subcommands are separate entrypoints.
 | `/init` | `/init` | Create or update AGENTS.md from verified repository instructions |
 | `/keybindings` | `/keybindings` | Inspect and update interactive keybindings |
 | `/loop` | `/loop 5m check the build` | Create, list, and delete scheduled loop jobs |
-| `/magic-docs` | `/magic-docs` | Inspect or refresh tracked Magic Docs |
 | `/mcp` | `/mcp` | Inspect MCP integration settings |
 | `/memory` | `/memory` | Inspect memories and review AutoDream candidates |
 | `/model` | `/model` | Show or change the active model |
-| `/onboarding` | `/onboarding` | Show local setup checklist status |
-| `/output-style` | `/output-style` | Inspect and update terminal output styling |
 | `/peers` | `/peers` | Create and manage local agent teams |
 | `/permissions` | `/permissions` | Inspect permissions · session: list session approvals · revoke <n> |
 | `/plan` | `/plan` | Enter read-only plan mode |
 | `/plugin` | `/plugin` | Inspect and manage installed plugins |
 | `/pr-comments` | `/pr-comments` | Render GitHub PR comments for the current branch |
 | `/reasoning` | `/reasoning` | Show or change reasoning display |
-| `/release-notes` | `/release-notes` | Show recent Koder release notes or commits |
-| `/reload-plugins` | `/reload-plugins` | Reload installed plugins |
 | `/rename` | `/rename` | Rename the active session |
 | `/resume` | `/resume` | Resume a previous session |
 | `/review` | `/review --mode security` | Review a diff with a read-only agent; modes: code, security, spec |
@@ -64,11 +54,10 @@ Runtime slash commands: `58`. CLI subcommands are separate entrypoints.
 | `/session` | `/session history 5` | Inspect the current session; summary, history, or transcript shows details |
 | `/skills` | `/skills` | Inspect available skills |
 | `/status` | `/status` | Show runtime status |
-| `/statusline` | `/statusline` | Configure or clear the terminal status line |
+| `/statusline` | `/statusline` | Configure, inspect, or clear the terminal status line |
 | `/tasks` | `/tasks` | Inspect active runtime tasks |
 | `/theme` | `/theme` | Change terminal theme settings |
 | `/usage` | `/usage details` | Show token and cost totals; details includes tool and per-model activity |
-| `/version` | `/version` | Show detailed runtime version info |
 | `/vim` | `/vim` | Toggle vim input mode |
 | `/voice` | `/voice` | Configure or toggle provider-backed voice mode |
 
@@ -92,24 +81,17 @@ cache share as `N% cached` and marks a partial cost with `+`.
 
 ## Compatibility Aliases
 
-Arguments follow the mapped prefix. For example, `/thinkback 3` is
-`/session history 3`, and `/security-review --base main` is
-`/review --mode security --base main`.
+Arguments follow the mapped prefix. For example, `/security-review --base main`
+is `/review --mode security --base main`.
 
 | Alias | Canonical command |
 |---|---|
-| `/assistant` | `/agents` |
 | `/new` | `/clear` |
 | `/reset` | `/clear` |
 | `/settings` | `/config` |
-| `/ctx_viz` | `/context details` |
 | `/quit` | `/exit` |
-| `/bug` | `/feedback` |
 | `/?` | `/help` |
-| `/init-explore` | `/init` |
-| `/schedule` | `/loop list` |
-| `/magic_docs` | `/magic-docs` |
-| `/allowed-tools` | `/permissions` |
+| `/schedule` | `/loop` |
 | `/pr_comments` | `/pr-comments` |
 | `/continue` | `/resume` |
 | `/code-review` | `/review` |
@@ -117,8 +99,6 @@ Arguments follow the mapped prefix. For example, `/thinkback 3` is
 | `/review-spec` | `/review --mode spec` |
 | `/checkpoint` | `/rewind` |
 | `/summary` | `/session summary` |
-| `/thinkback` | `/session history` |
-| `/thinkback-play` | `/session transcript` |
 | `/cost` | `/usage` |
 | `/insights` | `/usage details` |
 
