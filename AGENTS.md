@@ -13,6 +13,8 @@ uv run ruff format
 uv run ruff check --fix
 bash scripts/test.sh -q                   # Unit and non-E2E integration tests
 bash scripts/test.sh --test tests/core -q  # Focused tests; --test is repeatable
+npm --prefix webui install                # Install web client dependencies
+npm --prefix webui run build              # Type-check and rebuild koder_agent/web/static/
 ```
 
 Use `uv run` for Python commands and Ruff for formatting/linting, not Black.
