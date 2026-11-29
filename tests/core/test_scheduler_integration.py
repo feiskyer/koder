@@ -175,51 +175,49 @@ async def test_session_memory_manager_instantiation():
 
 
 @pytest.mark.asyncio
-async def test_session_memory_extraction_check(tmp_path):
-    """Test that session memory extraction trigger is checked after turns."""
+async def test_nonstream_tool_calls_trigger_session_memory_extraction(tmp_path):
+    from agents import Agent, function_tool
+    from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
+    from agents.usage import Usage
+
     from koder_agent.core.scheduler import AgentScheduler
 
+    @function_tool
+    def ping() -> str:
+        return "pong"
+
+    def reply(text: str) -> ModelStep:
+        return ModelStep(
+            output=[assistant_message(text)],
+            usage=Usage(requests=1, input_tokens=9_999, output_tokens=1, total_tokens=10_000),
+        )
+
+    model = ScriptedModel(
+        [
+            [function_call("ping", {}, call_id="one"), function_call("ping", {}, call_id="two")],
+            reply("first"),
+            [function_call("ping", {}, call_id="three")],
+            reply("second"),
+        ]
+    )
+    agent = Agent(name="test", model=model, tools=[ping])
     with (
-        patch("koder_agent.core.scheduler.EnhancedSQLiteSession") as mock_session_cls,
-        patch("koder_agent.core.scheduler.migrate_legacy_sessions", new_callable=AsyncMock),
-        patch("koder_agent.core.scheduler.create_dev_agent", new_callable=AsyncMock) as mock_create,
-        patch("koder_agent.core.scheduler.Runner") as mock_runner,
+        patch("koder_agent.core.scheduler.get_all_tools", return_value=[ping]),
+        patch("koder_agent.core.scheduler.create_dev_agent", return_value=agent),
+        patch("koder_agent.core.scheduler.get_model_name", return_value="gpt-4o"),
     ):
-        # Setup mocks
-        mock_session = AsyncMock()
-        mock_session.get_items = AsyncMock(return_value=[])
-        mock_session.db_path = tmp_path / "session-memory.db"
-        mock_session_cls.return_value = mock_session
-
-        mock_agent = AsyncMock()
-        mock_agent.mcp_servers = []
-        mock_agent._koder_mcp_servers = None
-        mock_create.return_value = mock_agent
-
-        mock_result = Mock()
-        mock_result.final_output = "Test response"
-        mock_result.context_wrapper = Mock()
-        mock_result.context_wrapper.usage = Mock()
-        mock_result.context_wrapper.usage.input_tokens = 15000
-        mock_result.context_wrapper.usage.output_tokens = 500
-        mock_result.context_wrapper.usage.request_usage_entries = [Mock(total_tokens=15500)]
-
-        mock_runner.run = AsyncMock(return_value=mock_result)
-
-        scheduler = AgentScheduler(session_id="test-session-memory-check", streaming=False)
-
-        # Mock SessionMemoryManager
-        scheduler._session_memory = Mock()
-        scheduler._session_memory.should_extract = Mock(return_value=True)
-
+        scheduler = AgentScheduler(
+            session_id="test-session-memory-check", streaming=False, project_root=tmp_path
+        )
         try:
-            # TODO: Need to track tool call count to test this properly
-            # For now, just verify the manager exists
-            with patch("koder_agent.core.scheduler.get_model_name", return_value="gpt-4o"):
-                await scheduler.handle("Test input", render_output=False)
-
-                # Verify the session memory manager is present
-                assert scheduler._session_memory is not None
+            await scheduler.session.add_items([{"role": "user", "content": "Prior turn"}])
+            with patch.object(scheduler, "_run_session_memory_extraction") as extract:
+                assert await scheduler.handle("Ping twice", render_output=False) == "first"
+                assert scheduler._session_memory_task is None
+                assert await scheduler.handle("Ping once more", render_output=False) == "second"
+                assert scheduler._session_memory_task is not None
+                await scheduler._session_memory_task
+                extract.assert_awaited_once_with(10_000, 3)
         finally:
             await scheduler.cleanup()
 
